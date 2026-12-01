@@ -14,7 +14,10 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM node:24-alpine AS runtime
-RUN apk add --no-cache tini
+# util-linux provides the `flock` command the OS publisher lock requires
+# (P0-R17, kernel-held exclusive lock on a stable inode). BusyBox flock
+# is not relied on.
+RUN apk add --no-cache tini util-linux
 WORKDIR /app
 RUN addgroup -S bot && adduser -S bot -G bot \
   && mkdir -p /app/data /backups \

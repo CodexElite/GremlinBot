@@ -72,21 +72,25 @@ live deployment on his PC, both reported with screenshots.
 
 Single command: `npm test` — **9 test files, 46 tests, 46 passed, 0 failed.**
 (After corrective actions P0-R01–R05: 9 test files, 50 tests, 50 passed.
-After corrective actions P0-R10–R16: 11 test files, 78 tests, 78 passed —
-see "Corrective actions".)
+After corrective actions P0-R10–R16: 11 test files, 78 tests, 78 passed.
+After corrective actions P0-R17–R18 (Issue 2): 12 test files, 84 tests,
+84 passed — see "Corrective actions".)
 
 - Unit: env validation, settings policy enforcement, payload-hash
   (volatile-excluded), log redaction (incl. encryption-key fields,
   trace logging, Error message/stack preservation — P0-R15),
   scheduler sync/async failure handling (P0-R13), `/status`
   authorization + denial logging (P0-R12), Discord reconnect/resume
-  transitions (P0-R14).
+  transitions (P0-R14), shutdown manager idempotence / best-effort
+  cleanup / critical exit code (P0-R18).
 - Integration: migration 001 on empty DB, schema conformance vs frozen
   definition (exact 13-table match), instance-lock acquisition/takeover/
   epoch fencing (incl. terminal-loss guard, atomic epoch read, clean
-  release — P0-R11), OS-lock exclusivity (incl. spawned-process check,
-  stale-file cleanup, concurrent stale recovery with exactly one
-  winner — P0-R10).
+  release — P0-R11), OS-lock exclusivity via kernel flock on a stable
+  inode (P0-R17 — supersedes the P0-R10 heartbeat/rename-claim design,
+  which the Issue 2 reviewer showed was still nonexclusive: a live
+  suspended holder could be taken over, and a delayed contender could
+  rename a replacement live lock).
 - Recovery: dispatch race window, resumed-process detection, health
   evaluation (stale / DB-fail / lock-lost / fatal).
 
@@ -347,8 +351,116 @@ recorded in the follow-up commit below). No workflow files were
 changed in this round; the push is a doc/source-only snapshot, which
 the Muse GitHub App can push (Contents write verified by the Nov 30
 probe), unlike the earlier workflow-containing pushes that failed
-403 for the missing Workflows permission. The CI run on that commit
-is to be confirmed after push by the Product Owner.
+403 for the missing Workflows permission. Pushed to GitHub main as
+`dcffa42` by Muse. **CI evidence (Issue 2):** GitHub Actions run
+[46572529328](https://github.com/CodexElite/GremlinBot/actions/runs/46572529328)
+on `dcffa42` passed, per the independent reviewer's Issue 2.
+
+## Corrective actions — Issue 2 (P0-R17–R18), Nov 30, 2026
+
+Independent Technical Review Issue 2 (GitHub issue #2, reviewer Rune,
+baseline `dcffa42`; CI run 46572529328 passed). R11, R12, R14, R15
+and R16 substantive changes observed in source; R13 scheduler catch
+corrected but integration remained incomplete. Issue 1 remains open
+pending resolution. Scope was Phase 0 corrective work only — no schema
+changes, no new commands, no Twitch functionality, no Phase 1 work.
+No workflow files changed in this round.
+
+**Correction to the P0-R10 claim (P0-R17, stated plainly):** the
+P0-R10 fix was NOT sufficient, and this report no longer claims it
+fixed OS-lock exclusivity. The Issue 2 reviewer showed the
+heartbeat/rename-claim design was still nonexclusive: a live
+suspended holder has a stale heartbeat, so a contender could take
+over while it was alive; the old holder kept its fd and kept writing
+its heartbeat to the unlinked/renamed inode with `isHeld` still true,
+so with different databases both could publish; a delayed contender
+could rename a replacement live lock before checking its inode, and
+`existsSync` + rename restoration can overwrite a new holder on
+POSIX. The P0-R10 section above is retained as history, not as a
+claim that the race was fixed.
+
+- **P0-R17 (high / blocking) — OS lock remains nonexclusive,
+  redesigned with kernel flock.** `src/core/os-lock.ts` rewritten:
+  the lock is now a real kernel-held exclusive `flock(2)` on a stable
+  shared inode, via the `flock` command (util-linux / busybox), held
+  by a helper process for as long as the bot holds it. The lock file
+  is created once and NEVER unlinked, renamed, or recreated, so no
+  contender can unlink or rename a replacement live lock and there
+  is no mismatch-restoration race. A suspended holder still holds
+  its flock, so no takeover while it is alive, suspended or not —
+  there is no stale timeout and elapsed heartbeat is never proof of
+  death. When the holder dies (clean exit, crash, or SIGKILL) the
+  kernel releases the flock; the helper also watches the bot pid
+  (`kill -0` every 1s) and exits within ~1s if the bot dies, so
+  recovery after death/restart needs no operator action and no file
+  surgery. Operator recovery for a live-but-hung holder is explicit
+  and fail-closed: terminate the holder process (proven termination),
+  only then does the kernel release the flock. DB epoch fencing is
+  preserved and remains authoritative for dispatch when processes
+  share a database; the OS lock is the additional guard for
+  processes that somehow use different databases. The helper runs
+  in its own process group and `release()` kills the whole group —
+  killing only the `flock` process would leave its `sh` child
+  holding the lock via the inherited fd. Liveness probes are
+  synchronous and zombie-aware (`/proc/<pid>/stat` state `Z` is
+  dead): `helper.exitCode` and `kill(pid, 0)` alone are unreliable
+  while the event loop is blocked in `Atomics.wait`, because an
+  unreaped child is a zombie and `kill(pid, 0)` succeeds on zombies.
+  If `flock` is unavailable, `acquire()` throws and the bot refuses
+  to start (fail closed). Platform/storage limits are documented in
+  the source header: Linux with `flock` only (Docker runtime image
+  now installs `util-linux` — see Dockerfile), advisory lock, lock
+  storage must support `flock(2)` (local filesystems and Docker
+  named volumes on the local driver do; NFS may not — verify before
+  using it). Tests in `test/integration/os-lock.test.ts` (8 tests,
+  all using the actual implementation in spawned processes, run
+  with plain `node --import tsx` so the spawned pid IS the holder —
+  the tsx binary is a shell wrapper whose pid is not the holder):
+  first/second holder, release/re-acquire on the same inode,
+  leftover dead-pid file does not block, heartbeat is informational
+  only, live SIGSTOP holder cannot be taken over, SIGKILL releases
+  the lock, separate DBs cannot both publish, 8-process concurrent
+  acquisition with exactly one winner and no claim/handshake strays
+  (the test now asserts the stray-file absence it previously only
+  commented on).
+- **P0-R18 (medium) — Critical shutdown integration.**
+  New `src/core/lifecycle.ts` `ShutdownManager`, created at the top
+  of `main()` in `src/index.ts` BEFORE any timer is registered and
+  before any awaited login, closing over `let` bindings for the
+  objects assigned later. Shutdown state is therefore always
+  initialized when a timer callback fires — no temporal dead zone.
+  Signal handlers are registered early too. A critical shutdown
+  marks ownership lost (`markLost`), so fatal health is written and
+  the exit code is 1; a critical shutdown also exits 1 even when
+  ownership was never acquired (e.g. fatal startup error), which
+  the old code did not guarantee. Every cleanup step is
+  individually guarded, so one throwing step cannot skip the rest
+  or the process exit. `getStatus` / `writeHealth` report
+  `lockOwned: false`, `discordConnected: false`, and fatal health
+  while shutting down, so the bot never reports healthy ownership
+  during shutdown. The OS heartbeat job is now `critical: true`
+  and throws on failure (previously it only warned), so a failed OS
+  heartbeat shuts down terminally through the same path. The
+  startup-failure catch now runs the shutdown manager's
+  best-effort cleanup instead of only closing the DB. Tests in
+  `test/unit/lifecycle.test.ts` (8 tests): idempotence, critical
+  marks lost + exit 1, critical exit 1 with no lock acquired,
+  non-critical exit 0/1 by lost state, best-effort cleanup across
+  throwing steps, failing markLost/health does not block cleanup
+  or exit.
+
+**Corrective-action verification (developer-reported, run locally
+Nov 30, 2026):** `npm test` — 12 test files, 84 tests, 84 passed
+(78 after P0-R10–R16, +6 net: +8 new lifecycle tests, os-lock suite
+rewritten from 10 tests to 8 for the flock design). `npm run build`, `npm run
+typecheck`, `npm run lint`, `npm run format` — all pass. `npm audit`
+could not be run in this environment (sandbox registry returns 403
+`policy_denied`); the audit gate is observed in CI instead.
+
+**Corrective commit:** `b08814d` (local `master`, full SHA to be
+recorded in the follow-up commit below). No workflow files were
+changed in this round; the CI run on that commit is to be confirmed
+after push.
 
 **Outstanding verification (reviewer):**
 
@@ -392,16 +504,17 @@ is now satisfied in full:
   logged in as `SaberLoungeGremlin#3075` and answered `/status` in the
   "Saber Testing" guild with the expected Phase 0 values.
 
-The skeleton builds, lints, typechecks, and passes all 50 tests locally
+The skeleton builds, lints, typechecks, and passes all 84 tests locally
 after the corrective actions (46 before), and the schema/registry/
 locking/health pieces are implemented and tested. No Phase 1 work was
 started.
 
 **Formal closure:** functional exit criteria passed, per the independent
 reviewer's disposition. Formal Phase 0 closure remains pending: a green
-CI run on the corrective commit, live re-verification on the Product
-Owner's PC that the `ready` / `ephemeral` deprecation warnings no
-longer appear, the non-administrator `/status` test above, and the
-independent source-level review of the sanitized archive. Phase 1
+CI run on the P0-R17–R18 corrective commit, live re-verification on
+the Product Owner's PC that the `ready` / `ephemeral` deprecation
+warnings no longer appear, the non-administrator `/status` test above,
+and the independent source-level review of the sanitized archive
+(Issues 1 and 2 both remain open pending that review). Phase 1
 remains on hold pending that review and explicit Product Owner
 approval.

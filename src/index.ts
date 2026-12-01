@@ -3,6 +3,7 @@ import { SettingsService } from './config/settings-service.js';
 import { EventBus } from './core/event-bus.js';
 import { HealthSignalWriter } from './core/health.js';
 import { InstanceLock } from './core/instance-lock.js';
+import { ShutdownManager } from './core/lifecycle.js';
 import { getLogger } from './core/logger.js';
 import { OsPublisherLock } from './core/os-lock.js';
 import { Scheduler } from './core/scheduler.js';
@@ -18,6 +19,15 @@ import { createDiscordClient, registerStatusCommand, type BotStatus } from './di
  * validation → OS publisher lock → DB instance lock → health/scheduler →
  * Discord login. Any failure before Discord login exits non-zero with a
  * plain-language log line; the bot never starts half-configured.
+ *
+ * P0-R18: shutdown state is initialized BEFORE any timer is registered
+ * and before any awaited login. A `ShutdownManager` is created at the
+ * top of `main()` (before locks, scheduler, or client exist) with
+ * lazy closures for the objects that are assigned later, so a timer
+ * failure while login is pending can shut down cleanly instead of
+ * hitting the temporal dead zone for `shuttingDown`. A critical
+ * failure marks ownership lost, so fatal health is written and the
+ * exit code is 1. Every cleanup step is individually guarded.
  */
 async function main(): Promise<void> {
   const env = loadEnv();
@@ -25,6 +35,53 @@ async function main(): Promise<void> {
   const startedAt = Date.now();
   const bus = new EventBus();
   const db = openDatabase(env.DATABASE_PATH, logger);
+
+  // Objects assigned later; the shutdown manager closes over these
+  // `let` bindings, so it can run before any of them exist.
+  let instanceLock: InstanceLock | undefined;
+  let osLock: OsPublisherLock | undefined;
+  let scheduler: Scheduler | undefined;
+  let health: HealthSignalWriter | undefined;
+  let client: ReturnType<typeof createDiscordClient> | undefined;
+  let discordConnected = false;
+
+  const writeHealth = (fatal = false): void => {
+    if (health === undefined || instanceLock === undefined) return;
+    const shuttingDown = shutdownManager.isShuttingDown;
+    health.write({
+      dbOk: selectOne(db),
+      // Never report healthy ownership during shutdown (P0-R18).
+      lockOwned: shuttingDown ? false : instanceLock.isOwner,
+      lockEpoch: instanceLock.ownershipEpoch ?? null,
+      discordConnected: shuttingDown ? false : discordConnected,
+      eventSub: 'not_implemented',
+      fatal: fatal || shuttingDown,
+    });
+  };
+
+  const shutdownManager = new ShutdownManager({
+    logger,
+    markLost: (reason) => instanceLock?.markLost(reason),
+    writeFatalHealth: () => writeHealth(true),
+    steps: [
+      { name: 'scheduler', run: () => scheduler?.stop() },
+      { name: 'discord-client', run: () => client?.destroy() },
+      { name: 'instance-lock', run: () => instanceLock?.release() },
+      { name: 'os-lock', run: () => osLock?.release() },
+      {
+        name: 'database',
+        run: () => {
+          db.close();
+        },
+      },
+    ],
+    isLost: () => instanceLock?.isLost ?? false,
+  });
+
+  // Signal handlers are registered early too, so SIGTERM/SIGINT during
+  // login shuts down cleanly instead of leaving locks held.
+  process.once('SIGTERM', () => void shutdownManager.shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdownManager.shutdown('SIGINT'));
 
   try {
     if (!checkIntegrity(db)) {
@@ -46,12 +103,8 @@ async function main(): Promise<void> {
     // OS-level exclusive publisher lock (final-review criterion) — before the
     // DB lock, so a second process on this host is stopped even before it
     // touches the database.
-    const instanceLock = new InstanceLock(db, env.INSTANCE_LOCK_STALE_SECONDS, logger);
-    const osLock = new OsPublisherLock(
-      env.LOCK_FILE_PATH,
-      instanceLock.instanceId,
-      env.INSTANCE_LOCK_STALE_SECONDS,
-    );
+    instanceLock = new InstanceLock(db, env.INSTANCE_LOCK_STALE_SECONDS, logger);
+    osLock = new OsPublisherLock(env.LOCK_FILE_PATH, instanceLock.instanceId);
     if (!osLock.acquire()) {
       logger.fatal(
         { lockPath: env.LOCK_FILE_PATH },
@@ -68,68 +121,61 @@ async function main(): Promise<void> {
       process.exit(1);
     }
 
-    const health = new HealthSignalWriter(env.HEALTH_FILE_PATH, instanceLock.instanceId, startedAt);
+    health = new HealthSignalWriter(env.HEALTH_FILE_PATH, instanceLock.instanceId, startedAt);
     // P0-R13: a failing heartbeat job is critical and fail-closed — if the
     // job itself throws (e.g. DB error) we cannot prove ownership, so shut
-    // down terminally rather than keep publishing. `shutdown` is a hoisted
-    // function declaration in this scope, so referencing it here is safe;
-    // it only runs when a tick actually fails.
-    const scheduler = new Scheduler(logger, (jobName, error) => {
+    // down terminally rather than keep publishing. The shutdown manager
+    // was created before the scheduler, so this callback is safe even
+    // if a timer fires while login is still pending (P0-R18).
+    scheduler = new Scheduler(logger, (jobName, error) => {
       logger.error({ job: jobName, error }, 'critical scheduled job failed; shutting down');
-      void shutdown('scheduler-critical-failure');
+      void shutdownManager.shutdown('scheduler-critical-failure', true);
     });
-    let discordConnected = false;
 
     const getStatus = (): BotStatus => ({
-      instanceId: instanceLock.instanceId,
+      instanceId: instanceLock?.instanceId ?? 'unknown',
       startedAt,
-      discordConnected,
-      lockOwned: instanceLock.isOwner,
-      lockEpoch: instanceLock.ownershipEpoch ?? null,
+      discordConnected: shutdownManager.isShuttingDown ? false : discordConnected,
+      lockOwned: shutdownManager.isShuttingDown ? false : (instanceLock?.isOwner ?? false),
+      lockEpoch: instanceLock?.ownershipEpoch ?? null,
       lastDashboardUpdate: null,
       lastEventReceived: null,
     });
-
-    const writeHealth = (fatal = false): void => {
-      health.write({
-        dbOk: selectOne(db),
-        lockOwned: instanceLock.isOwner,
-        lockEpoch: instanceLock.ownershipEpoch ?? null,
-        discordConnected,
-        eventSub: 'not_implemented',
-        fatal,
-      });
-    };
 
     scheduler.register({
       name: 'instance-lock-heartbeat',
       intervalMs: env.INSTANCE_LOCK_HEARTBEAT_SECONDS * 1000,
       critical: true,
       run: () => {
+        if (instanceLock === undefined) return;
         if (!instanceLock.heartbeat()) {
           // Terminal loss (R2-001.5): stop publishing immediately.
           logger.error('instance lock lost; shutting down');
-          void shutdown('lock-lost');
+          void shutdownManager.shutdown('lock-lost', true);
         }
       },
     });
     scheduler.register({ name: 'health-signal', intervalMs: 15_000, run: () => writeHealth() });
-    // P0-R10: refresh the OS lock heartbeat so stale detection can rely
-    // on it across Docker PID namespaces. A failed heartbeat is logged
-    // but is not itself terminal — DB epoch fencing is authoritative.
+    // P0-R17/P0-R18: the OS lock heartbeat refreshes the informational
+    // heartbeat in the lock file (it is NOT a liveness proof — the
+    // kernel flock is). A failed heartbeat is ownership uncertainty,
+    // so the job is critical: it throws, the scheduler reports it once,
+    // and the shutdown manager marks ownership lost and exits non-zero.
     scheduler.register({
       name: 'os-lock-heartbeat',
       intervalMs: 15_000,
+      critical: true,
       run: () => {
+        if (osLock === undefined) return;
         if (!osLock.heartbeat()) {
-          logger.warn('OS publisher lock heartbeat failed');
+          throw new Error('OS publisher lock heartbeat failed');
         }
       },
     });
     scheduler.start();
     writeHealth();
 
-    const client = createDiscordClient({
+    client = createDiscordClient({
       token: env.DISCORD_TOKEN,
       clientId: env.DISCORD_CLIENT_ID,
       guildId: env.DISCORD_GUILD_ID,
@@ -161,41 +207,13 @@ async function main(): Promise<void> {
       { instanceId: instanceLock.instanceId },
       'Saber Lounge Bot Phase 0 skeleton started',
     );
-
-    let shuttingDown = false;
-    async function shutdown(reason: string): Promise<void> {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      logger.info({ reason }, 'graceful shutdown started');
-      await bus.emit('bot:shutting-down', { reason });
-      scheduler.stop();
-      try {
-        writeHealth(instanceLock.isLost);
-      } catch {
-        // Health file is best-effort on shutdown.
-      }
-      try {
-        client.destroy();
-      } catch {
-        // Ignore destroy errors on shutdown.
-      }
-      instanceLock.release();
-      osLock.release();
-      db.close();
-      logger.info('graceful shutdown complete');
-      process.exit(instanceLock.isLost ? 1 : 0);
-    }
-
-    process.once('SIGTERM', () => void shutdown('SIGTERM'));
-    process.once('SIGINT', () => void shutdown('SIGINT'));
   } catch (error) {
     logger.fatal({ error }, 'fatal startup error');
-    try {
-      db.close();
-    } catch {
-      // Ignore close errors after a fatal startup error.
-    }
-    process.exit(1);
+    // Best-effort cleanup on a startup failure (e.g. while login was
+    // pending, P0-R18): release locks and close the DB instead of
+    // exiting with them held. The shutdown manager's steps are
+    // individually guarded, so one failing step cannot skip the rest.
+    await shutdownManager.shutdown('fatal-startup-error', true);
   }
 }
 
