@@ -1,3 +1,4 @@
+import { Events } from 'discord.js';
 import { loadEnv } from './config/env.js';
 import { SettingsService } from './config/settings-service.js';
 import { EventBus } from './core/event-bus.js';
@@ -111,7 +112,7 @@ async function main(): Promise<void> {
       logger,
       getStatus,
     });
-    client.once('ready', () => {
+    client.once(Events.ClientReady, () => {
       discordConnected = true;
       writeHealth();
     });

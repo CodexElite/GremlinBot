@@ -1,6 +1,8 @@
 import {
   Client,
+  Events,
   GatewayIntentBits,
+  MessageFlags,
   PermissionFlagsBits,
   REST,
   Routes,
@@ -65,11 +67,11 @@ export async function handleStatus(
     // Unauthorized attempt: log actor ID, command name, timestamp only (Spec §7).
     await interaction.reply({
       content: 'You are not authorized to use /status.',
-      ephemeral: true,
+      flags: MessageFlags.Ephemeral,
     });
     return;
   }
-  await interaction.reply({ content: formatStatus(getStatus()), ephemeral: true });
+  await interaction.reply({ content: formatStatus(getStatus()), flags: MessageFlags.Ephemeral });
 }
 
 export interface DiscordBotOptions {
@@ -84,7 +86,7 @@ export interface DiscordBotOptions {
 export function createDiscordClient(options: DiscordBotOptions): Client {
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
-  client.once('ready', () => {
+  client.once(Events.ClientReady, () => {
     options.logger.info(
       { user: client.user?.tag, guildId: options.guildId },
       'Discord client ready',
@@ -98,7 +100,7 @@ export function createDiscordClient(options: DiscordBotOptions): Client {
       options.logger.error({ error }, 'failed to handle /status');
       if (interaction.isRepliable()) {
         void interaction
-          .reply({ content: 'Something went wrong.', ephemeral: true })
+          .reply({ content: 'Something went wrong.', flags: MessageFlags.Ephemeral })
           .catch(() => undefined);
       }
     });

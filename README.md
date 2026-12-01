@@ -25,9 +25,22 @@ cp .env.example .env   # fill in your test bot values — never commit .env
 npm run dev            # tsx watch
 ```
 
-Required env vars: `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DISCORD_GUILD_ID`.
-See `.env.example` for the full list (names only, no real values). Startup
-fails fast with a plain-language error if required env is missing or malformed.
+**Required env vars (Phase 0):** `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`,
+`DISCORD_GUILD_ID`. The bot will not start without all three, and startup
+fails fast with a plain-language error if any required value is missing or
+malformed.
+
+**Optional env vars (Phase 2+ only, leave commented out in Phase 0):**
+`TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `TWITCH_BROADCASTER_ID`,
+`TOKEN_ENCRYPTION_KEY`. These are not used by the Phase 0 skeleton and must
+not be set — leave them commented out in `.env`, or omit them entirely.
+Do not set them to empty values. As a defence in depth (P0-R01), the loader
+now treats an empty optional value as unset, but commented-out is the
+supported configuration. A non-empty optional value, when present, is still
+validated for shape (e.g. a short encryption key still fails).
+
+See `.env.example` for the full list (names only, no real values), with
+required and optional clearly separated.
 
 ## Commands
 
@@ -61,10 +74,21 @@ One service, named volumes for data (`/app/data`) and backups (`/backups`),
 `restart: unless-stopped`, and a measurable HEALTHCHECK (R2-008) that reads
 the bot-maintained health signal — no network call, no live API call.
 
-> **Note:** Docker runtime verification was not possible in the build
-> environment (no Docker installed there). `docker compose up` and the
-> `/status` answer in a live test guild must be verified on the development
-> PC with Joshua's test bot token. See `docs/phase-0-report.md`.
+> **Note:** Docker runtime was verified on the development PC on Nov 30,
+> 2026 — `docker compose ps` showed the container Up and healthy, and
+> `/status` answered in the test guild. See `docs/phase-0-report.md` for the
+> full verification record, including the two-step startup failure that
+> led to P0-R01 (empty optional variables, then unsaved Discord credentials).
+>
+> **Updating an existing deployment (P0-R02):** the Compose project name
+> is now pinned to `gremlinbot`, matching the name Docker already derived
+> for the existing deployment, so existing containers and volumes are
+> reused, not orphaned. To pick up a new build, run
+> `docker compose down` (without `-v` — never `down -v`, which deletes the
+> database and backup volumes), then `docker compose up --build -d`.
+> The named volumes `gremlinbot_bot-data` and `gremlinbot_bot-backups`
+> survive that sequence; the database at `/app/data/saber-lounge.db`
+> and backups in `/backups` are preserved.
 
 ## Database
 

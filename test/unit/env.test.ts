@@ -40,6 +40,46 @@ describe('loadEnv', () => {
     expect(env.BACKUP_DIR).toBe('/backups');
   });
 
+  it('accepts a Discord-only Phase 0 config with optional variables absent', () => {
+    const env = loadEnv(baseEnv);
+    expect(env.TWITCH_CLIENT_ID).toBeUndefined();
+    expect(env.TWITCH_CLIENT_SECRET).toBeUndefined();
+    expect(env.TWITCH_BROADCASTER_ID).toBeUndefined();
+    expect(env.TOKEN_ENCRYPTION_KEY).toBeUndefined();
+  });
+
+  it('treats empty optional variables as unset (P0-R01 regression)', () => {
+    // This is the exact shape .env.example used to produce: every optional
+    // variable present as an empty assignment. A Discord-only Phase 0
+    // deployment must start in this configuration.
+    const env = loadEnv({
+      ...baseEnv,
+      TWITCH_CLIENT_ID: '',
+      TWITCH_CLIENT_SECRET: '',
+      TWITCH_BROADCASTER_ID: '',
+      TOKEN_ENCRYPTION_KEY: '',
+    });
+    expect(env.TWITCH_CLIENT_ID).toBeUndefined();
+    expect(env.TWITCH_CLIENT_SECRET).toBeUndefined();
+    expect(env.TWITCH_BROADCASTER_ID).toBeUndefined();
+    expect(env.TOKEN_ENCRYPTION_KEY).toBeUndefined();
+    expect(env.DISCORD_GUILD_ID).toBe(FIXTURES.guildId);
+  });
+
+  it('does not weaken required validation: an empty DISCORD_TOKEN still fails', () => {
+    expect(() => loadEnv({ ...baseEnv, DISCORD_TOKEN: '' })).toThrow(/DISCORD_TOKEN/);
+  });
+
+  it('does not weaken optional validation: a short non-empty encryption key still fails', () => {
+    expect(() =>
+      loadEnv({
+        ...baseEnv,
+        TWITCH_CLIENT_ID: '',
+        TOKEN_ENCRYPTION_KEY: 'too-short',
+      }),
+    ).toThrow(/TOKEN_ENCRYPTION_KEY/);
+  });
+
   it('accepts a complete valid environment', () => {
     const env = loadEnv({ ...baseEnv, NODE_ENV: 'production', LOG_LEVEL: 'debug' });
     expect(env.NODE_ENV).toBe('production');

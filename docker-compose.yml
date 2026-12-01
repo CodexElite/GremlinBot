@@ -2,6 +2,16 @@
 # One named volume for the SQLite data, one dedicated volume for backups
 # mounted at /backups (R2-008), separate from the data volume and the
 # container layer. No inbound ports: Discord and EventSub are outbound-only.
+#
+# P0-R02: explicit, stable project name. Docker previously derived the
+# project name from the deployment directory / symlink ("Gremlinbot"),
+# which is fragile. The pinned name `gremlinbot` is deliberately the
+# same name Docker already used for the existing deployment, so the
+# existing container (`gremlinbot-bot-1`) and volumes
+# (`gremlinbot_bot-data`, `gremlinbot_bot-backups`) are reused, not
+# orphaned. To update: `docker compose down` (without `-v`), then
+# `docker compose up --build -d`. Never `down -v` — that deletes volumes.
+name: gremlinbot
 services:
   bot:
     build: .

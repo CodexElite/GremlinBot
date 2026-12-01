@@ -13,6 +13,31 @@ import { ConfigError } from '../core/errors.js';
  * (Phase 2+); Phase 0 validates its shape when present and never logs it.
  */
 
+/**
+ * Optional variables that are Phase 2+ only in Phase 0. An empty assignment
+ * in `.env` (e.g. `TWITCH_CLIENT_ID=`) must mean "not set", not a present
+ * but empty value — otherwise a Discord-only Phase 0 deployment fails
+ * validation on variables it does not use (P0-R01). Only these optional
+ * keys are normalized; required keys are never normalized, so an empty
+ * `DISCORD_TOKEN` / snowflake still fails validation as before.
+ */
+const OPTIONAL_EMPTY_AS_UNSET = [
+  'TWITCH_CLIENT_ID',
+  'TWITCH_CLIENT_SECRET',
+  'TWITCH_BROADCASTER_ID',
+  'TOKEN_ENCRYPTION_KEY',
+] as const;
+
+function normalizeOptionalEmptyStrings(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const normalized: NodeJS.ProcessEnv = { ...source };
+  for (const key of OPTIONAL_EMPTY_AS_UNSET) {
+    if (normalized[key] === '') {
+      delete normalized[key];
+    }
+  }
+  return normalized;
+}
+
 const EnvSchema = z.object({
   DISCORD_TOKEN: z.string().min(1, 'DISCORD_TOKEN must not be empty'),
   DISCORD_CLIENT_ID: z
@@ -41,7 +66,7 @@ const EnvSchema = z.object({
 export type Env = z.infer<typeof EnvSchema>;
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  const result = EnvSchema.safeParse(source);
+  const result = EnvSchema.safeParse(normalizeOptionalEmptyStrings(source));
   if (!result.success) {
     const problems = result.error.issues
       .map((issue) => `${issue.path.join('.')}: ${issue.message}`)

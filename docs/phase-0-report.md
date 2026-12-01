@@ -4,8 +4,10 @@
 **Baseline:** Specification v0.2 + Addendum R2 (approved); Product Owner
 authorization: NEW Discord bot application, Phases 0–1 only, maintain
 SaberLoungeGremlin during development. Phase 2 and post-MVP unauthorized.
-**Repository:** `~/workspace/saber-lounge-bot/` (local git only; no remote,
-no push). Spec PDFs were not moved — they remain in the goal files folder.
+**Repository:** `CodexElite/GremlinBot` (private) — Phase 0 skeleton pushed
+Nov 30, 2026, commit `956629b` ("Adding Stuff"), verified against local
+commit `16b82e9`. Local repo remains at `~/workspace/saber-lounge-bot/`.
+Spec PDFs were not moved — they remain in the goal files folder.
 
 ## What was built
 
@@ -59,7 +61,18 @@ no push). Spec PDFs were not moved — they remain in the goal files folder.
 
 ## Test results
 
+**Attribution (P0-R05):** the local test results in this section are
+developer-reported — run by Strider (lead developer) in the build
+environment on Nov 30, 2026, and re-run after the Phase 0 corrective
+actions (see "Corrective actions" below). They were not independently
+executed by the reviewer. The CI, Docker, and live `/status` results
+below them are independently observed — CI from the GitHub Actions run
+on commit `956629b`, and Docker / `/status` from the Product Owner's
+live deployment on his PC, both reported with screenshots.
+
 Single command: `npm test` — **9 test files, 46 tests, 46 passed, 0 failed.**
+(After corrective actions: 9 test files, 50 tests, 50 passed — see
+"Corrective actions".)
 
 - Unit: env validation, settings policy enforcement, payload-hash
   (volatile-excluded), log redaction.
@@ -90,44 +103,186 @@ Other checks (all run locally, Nov 30, 2026):
 
 ## Outstanding issues
 
-1. **Docker runtime NOT verified here** — this VM has no Docker installed.
-   `docker compose up` bringing up a bot that answers `/status` (the Phase 0
-   exit check) must be run on Joshua's PC. Dockerfile and compose file were
-   verified by inspection + YAML parse only.
-2. **Live Discord login NOT verified** — no test bot token was requested or
-   used (per authorization constraints). `/status` in a test guild is pending
-   Joshua's test application/token setup.
-3. **CI run NOT verified** — CI is GitHub-hosted; no remote exists yet. The
-   workflow file parses and its steps mirror the locally-green commands.
+1. ~~**Docker runtime NOT verified here**~~ — **Verified Nov 30, 2026 on
+   Joshua's PC:** `docker compose ps` showed `gremlinbot-bot-1` Up, healthy.
+   **Corrected startup failure sequence (P0-R05 — the earlier version of
+   this report misstated it):** the first boot failed because the optional
+   Phase 2+ variables `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`,
+   `TWITCH_BROADCASTER_ID`, and `TOKEN_ENCRYPTION_KEY` were present in
+   `.env` as empty assignments, and empty optional values failed
+   validation. Commenting those variables out resolved that failure. A
+   subsequent startup then failed because the Product Owner's Discord
+   credentials had not yet been saved to `.env`. After those credentials
+   were restored and saved, `docker compose up --force-recreate` brought
+   the container up cleanly — migration `001_initial` applied, instance
+   lock acquired, `/status` registered guild-scoped, Discord client ready.
+   The fail-fast `ConfigError` behaviour itself worked as designed; the
+   defect was that empty optional variables were treated as present
+   values, fixed by P0-R01.
+2. ~~**Live Discord login NOT verified**~~ — **Verified Nov 30, 2026,
+   22:30 EST in the "Saber Testing" guild:** `/status` answered by
+   `SaberLoungeGremlin#3075` (ephemeral) — "Saber Lounge Bot — status
+   (Phase 0 skeleton)", Uptime: 30s, Discord: connected, EventSub:
+   `not_implemented` (Phase 2), Instance lock: owned (epoch 1), Last
+   dashboard update: none yet, Last event received: none yet.
+3. ~~**CI run NOT verified**~~ — **Verified Nov 30, 2026:** GitHub Actions
+   `build-and-test` succeeded in 56s on commit `956629b` — install from
+   lockfile, lint, typecheck, tests, dependency audit gate, licence
+   inventory, and Docker image build all passed. One non-blocking warning:
+   `actions/checkout@v4` and `actions/setup-node@v4` target deprecated
+   Node.js 20 and were forced to run on Node.js 24. **Corrective action
+   P0-R04 upgrades both to v5; a green CI run on the corrective commit is
+   still to be confirmed after push (see "Corrective actions").**
 4. **`npm audit` could not run in this environment** — the sandbox registry
    policy returns 403 (`policy_denied`) for the audit endpoint. The audit
-   gate exists in CI and must be observed there.
+   gate has now been observed passing in CI (see item 3).
 5. ESLint 9.39.5 is the last 9.x line and npm flags it deprecated; it was
    chosen because typescript-eslint 8.74 requires ESLint 9 (ESLint 10 is
    incompatible). Revisit when typescript-eslint supports ESLint 10.
 6. The OS publisher lock is single-host by design; cross-host coordination
    remains the DB epoch fencing's job (documented in `os-lock.ts`).
+7. Two deprecation warnings observed in the live run (non-blocking, logged
+   by discord.js / Node): the `ready` event has been renamed to
+   `clientReady`, and supplying `"ephemeral"` for interaction response
+   options is deprecated in favour of flags. **Fixed by corrective action
+   P0-R03** (`Events.ClientReady` in both `src/discord/client.ts` and
+   `src/index.ts`; `flags: MessageFlags.Ephemeral` in all three
+   `interaction.reply` calls). Live re-verification that the warnings no
+   longer appear is still to be confirmed after the corrected build is
+   deployed on the Product Owner's PC.
 
 ## Deviations from the approved specification
 
-None material. Two deliberate, documented implementation choices within the
-spec's latitude:
+None material. **Three** deliberate, documented implementation choices within
+the spec's latitude (P0-R05 correction — the earlier version of this report
+said "two" while listing three):
 
 - SQLite driver: `better-sqlite3` 13.2.0 (maintained, synchronous API, used
   for the WAL-safe backup path) rather than `node:sqlite`.
-- TypeScript 5.9.3 pinned instead of the newest 7.x line, for toolchain
-  stability with typescript-eslint 8.74.
+- TypeScript 5.9.3 pinned for toolchain stability with typescript-eslint
+  8.74. (P0-R05 correction — the earlier version said "instead of the
+  newest 7.x line". That reference was inaccurate: there is no stable
+  TypeScript 7.x release line; 5.9.3 was the current stable release at
+  the time of writing, and the native TypeScript 7 port was still in
+  development, not a released stable line.)
 - The outbox dashboard unique index is scoped to the single-guild MVP
   (documented in the migration and schema: multi-guild would need a
   `guild_id` column).
 
+## Corrective actions — Independent Technical Review, Nov 30, 2026
+
+Disposition from Rune (independent technical reviewer): functional exit
+criteria passed; formal Phase 0 closure pending the corrective actions
+below. Scope was limited to Phase 0 corrective actions, maintenance,
+documentation, and verification — no Phase 1 work, no schema changes,
+no new commands, no Twitch functionality.
+
+- **P0-R01 (required before closure) — Optional environment variables.**
+  `.env.example` now comments out `TWITCH_CLIENT_ID`,
+  `TWITCH_CLIENT_SECRET`, `TWITCH_BROADCASTER_ID`, and
+  `TOKEN_ENCRYPTION_KEY` by default, with required vs optional clearly
+  separated; README now distinguishes required (Discord, Phase 0) from
+  optional (Twitch / encryption key, Phase 2+ only). `loadEnv` now
+  normalizes an empty optional value to unset, so a Discord-only
+  configuration with empty optional assignments starts; required
+  validation is unchanged — an empty `DISCORD_TOKEN` still fails, and a
+  short non-empty encryption key still fails. Regression coverage added
+  in `test/unit/env.test.ts` (4 new tests: Discord-only with optionals
+  absent, empty optionals treated as unset, empty `DISCORD_TOKEN` still
+  rejected, short non-empty key still rejected). No Twitch functionality
+  introduced; no live Twitch credentials required.
+- **P0-R02 (low) — Docker Compose project naming.** `docker-compose.yml`
+  now pins `name: gremlinbot` — the same name Docker already derived for
+  the existing deployment — so the existing container
+  (`gremlinbot-bot-1`) and volumes (`gremlinbot_bot-data`,
+  `gremlinbot_bot-backups`) are reused, not orphaned. Update procedure
+  documented in README and in the Compose file: `docker compose down`
+  (without `-v`), then `docker compose up --build -d`. Never `down -v`.
+- **P0-R03 (low) — Discord.js deprecations.** `ready` replaced with
+  `Events.ClientReady` in `src/discord/client.ts` and `src/index.ts`;
+  `ephemeral: true` replaced with `flags: MessageFlags.Ephemeral` in
+  all three `interaction.reply` calls in `src/discord/client.ts`.
+  `/status` behaviour and server-side authorization enforcement are
+  unchanged.
+- **P0-R04 (low) — GitHub Actions maintenance.**
+  `actions/checkout@v4` → `@v5` and `actions/setup-node@v4` → `@v5` in
+  `.github/workflows/ci.yml`. No other dependency upgrades. A green CI
+  run on the corrective commit is to be confirmed after push.
+- **P0-R05 (required before closure) — Report corrections.** This report
+  now: corrects the startup failure sequence (item 1 above); corrects
+  "two" deliberate choices to three; corrects the TypeScript 7.x
+  reference (see "Deviations"); distinguishes developer-reported local
+  test results from independently observed CI / Docker / `/status`
+  verification (see "Test results"); and records these corrective
+  actions with their commit reference below.
+
+**Corrective-action verification (developer-reported, run locally
+Nov 30, 2026):** `npm test` — 9 test files, 50 tests, 50 passed
+(46 before, +4 P0-R01 regression tests). `npm run build`, `npm run
+typecheck`, `npm run lint`, `npm run format` — all pass. `npm audit`
+could not be run in this environment (sandbox registry returns 403
+`policy_denied`); the audit gate is observed in CI instead. Licence
+inventory was re-generated in CI; see the CI run on the corrective
+commit.
+
+**Corrective commit:** `c2d3505db2e2c666464cedcb994b9c9b55000acc`
+("Phase 0 corrective actions P0-R01–P0-R05", local `master`).
+This report file itself was updated in that commit; the final review
+commit is the one named in the corrective-action summary accompanying
+this report.
+
+**Outstanding verification (reviewer):**
+
+- Independent verification of server-side administrator authorization
+  for `/status` — see "Non-administrator /status test" below, for the
+  Product Owner to perform.
+- Independent source-level review of security controls and specification
+  conformance — sanitized source archive to be submitted with this
+  report (see the corrective-action summary).
+
+## Non-administrator /status test — instructions for the Product Owner
+
+Purpose: confirm, without weakening any server permissions, that a
+member who is not the guild owner and has neither Administrator nor
+ManageGuild is refused `/status` server-side (the command's
+`ManageGuild` default permission only hides it in the client; the
+server-side check in `canUseStatus` is the control).
+
+1. In the "Saber Testing" guild, pick a test account / alt, or ask a
+   trusted member who has no Administrator or ManageGuild role, to try
+   `/status` in `#general`. Do not grant them any new role, and do not
+   change any existing role permissions.
+2. Expected result: they receive only "You are not authorized to use
+   /status." as an ephemeral reply, and no status text is shown.
+3. Expected result for you (guild owner / admin): `/status` still shows
+   the full status, ephemeral, as before.
+4. If the non-admin account sees the status text, or the admin account
+   is refused, stop and report it — do not change permissions to work
+   around it.
+5. No bot restart, token change, or permission change is needed for
+   this test.
+
 ## Phase 0 exit check — verdict
 
-**NOT YET PASSED as a whole.** The skeleton builds, lints, typechecks, and
-passes all 46 tests locally, and the schema/registry/locking/health pieces
-are implemented and tested. But the exit check as written — "`docker compose
-up` brings up a bot that answers /status, and CI is green on the skeleton" —
-requires Docker runtime and a live test-guild login, neither of which could
-be run in this environment. Those two items must be verified on Joshua's PC
-(and in CI once a remote exists) before Phase 0 is declared complete and
-Phase 1 begins. No Phase 1 work was started.
+**PASSED — Nov 30, 2026.** The exit check as written — "`docker compose up`
+brings up a bot that answers /status, and CI is green on the skeleton" —
+is now satisfied in full:
+
+- CI green on the skeleton (56s, commit `956629b`, all steps passed).
+- `docker compose up` on Joshua's PC brought up a healthy container that
+  logged in as `SaberLoungeGremlin#3075` and answered `/status` in the
+  "Saber Testing" guild with the expected Phase 0 values.
+
+The skeleton builds, lints, typechecks, and passes all 50 tests locally
+after the corrective actions (46 before), and the schema/registry/
+locking/health pieces are implemented and tested. No Phase 1 work was
+started.
+
+**Formal closure:** functional exit criteria passed, per the independent
+reviewer's disposition. Formal Phase 0 closure remains pending: a green
+CI run on the corrective commit, live re-verification on the Product
+Owner's PC that the `ready` / `ephemeral` deprecation warnings no
+longer appear, the non-administrator `/status` test above, and the
+independent source-level review of the sanitized archive. Phase 1
+remains on hold pending that review and explicit Product Owner
+approval.
