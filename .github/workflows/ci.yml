@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install from lockfile
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests (unit, integration, recovery)
+        run: npm test
+      - name: Dependency audit gate
+        run: npm audit --audit-level=high
+      - name: Licence inventory
+        run: npm run licenses:report
+      - name: Docker image build
+        run: docker build -t saber-lounge-bot:ci .

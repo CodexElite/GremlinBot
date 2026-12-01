@@ -1,0 +1,23 @@
+# Saber Lounge Bot — single service, provider-agnostic (Spec §10).
+# One named volume for the SQLite data, one dedicated volume for backups
+# mounted at /backups (R2-008), separate from the data volume and the
+# container layer. No inbound ports: Discord and EventSub are outbound-only.
+services:
+  bot:
+    build: .
+    image: saber-lounge-bot:phase0
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /app/data/saber-lounge.db
+      HEALTH_FILE_PATH: /app/data/health.json
+      LOCK_FILE_PATH: /app/data/publisher.lock
+      BACKUP_DIR: /backups
+    volumes:
+      - bot-data:/app/data
+      - bot-backups:/backups
+    restart: unless-stopped
+
+volumes:
+  bot-data:
+  bot-backups:

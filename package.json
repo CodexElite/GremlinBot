@@ -1,0 +1,44 @@
+{
+  "dependencies": {
+    "better-sqlite3": "13.2.0",
+    "discord.js": "14.28.1",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  },
+  "description": "Saber Lounge Discord / Twitch community bot — Phase 0 skeleton (Spec v0.2 + Addendum R2).",
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "24.10.1",
+    "eslint": "9.39.5",
+    "license-checker": "25.0.1",
+    "typescript-eslint": "8.74.0",
+    "prettier": "3.7.4",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "UNLICENSED",
+  "main": "dist/index.js",
+  "name": "saber-lounge-bot",
+  "private": true,
+  "scripts": {
+    "backup": "node dist/scripts/backup.js",
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "format": "prettier --check .",
+    "format:write": "prettier --write .",
+    "healthcheck": "node dist/scripts/healthcheck.js",
+    "licenses": "npm run licenses:report",
+    "licenses:report": "npx license-checker --summary --out docs/licences.md",
+    "lint": "eslint src test",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

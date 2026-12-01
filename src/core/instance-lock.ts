@@ -1,0 +1,158 @@
+import { randomUUID } from 'node:crypto';
+import type Database from 'better-sqlite3';
+import type { Logger } from '../core/logger.js';
+
+/**
+ * Single-instance lock with epoch fencing — Addendum R2 §A1 (R2-001) plus the
+ * final-review criterion: supplement DB fencing with an OS-level exclusive
+ * publisher lock (see os-lock.ts) for the single-host deployment.
+ *
+ * - owner_instance_id: fresh random ID per process start.
+ * - ownership_epoch: increments on every acquisition/takeover; the fencing token.
+ * - Acquisition/takeover is ONE conditional UPDATE in one transaction.
+ * - Heartbeat every 15s (default). A heartbeat that finds a different owner or
+ *   a higher epoch is proof of loss, not a transient error.
+ * - Loss is TERMINAL for the run: stop publishing immediately, never
+ *   re-acquire automatically (R2-001.5/6).
+ * - Resumed-process detection (R2-001.7): monotonic vs wall-clock gap.
+ */
+export interface Clock {
+  nowMs(): number;
+  monotonicMs(): number;
+}
+
+export const realClock: Clock = {
+  nowMs: () => Date.now(),
+  monotonicMs: () => Number(process.hrtime.bigint() / 1_000_000n),
+};
+
+export class InstanceLock {
+  readonly instanceId: string = randomUUID();
+  private epoch: number | undefined;
+  private lost = false;
+  private lastMonotonicMs: number | undefined;
+  private lastWallMs: number | undefined;
+
+  constructor(
+    private readonly db: Database.Database,
+    private readonly staleSeconds: number,
+    private readonly logger: Logger,
+    private readonly clock: Clock = realClock,
+  ) {}
+
+  get ownershipEpoch(): number | undefined {
+    return this.epoch;
+  }
+
+  get isLost(): boolean {
+    return this.lost;
+  }
+
+  get isOwner(): boolean {
+    return this.epoch !== undefined && !this.lost;
+  }
+
+  /** Conditional acquisition/takeover in a single transaction (R2-001.2). */
+  acquire(): boolean {
+    const now = this.clock.nowMs();
+    const cutoff = now - this.staleSeconds * 1000;
+    const acquireTx = this.db.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE instance_lock SET owner_instance_id = ?, ownership_epoch = ownership_epoch + 1,
+             acquired_at = ?, heartbeat_at = ?
+           WHERE id = 1 AND (owner_instance_id IS NULL OR heartbeat_at IS NULL OR heartbeat_at < ?)`,
+        )
+        .run(this.instanceId, now, now, cutoff);
+      return result.changes;
+    });
+    if (acquireTx() !== 1) {
+      this.logger.warn({ instanceId: this.instanceId }, 'instance lock not acquired');
+      return false;
+    }
+    const row = this.db.prepare('SELECT ownership_epoch FROM instance_lock WHERE id = 1').get() as {
+      ownership_epoch: number;
+    };
+    this.epoch = row.ownership_epoch;
+    this.lastMonotonicMs = this.clock.monotonicMs();
+    this.lastWallMs = now;
+    this.logger.info(
+      { instanceId: this.instanceId, ownershipEpoch: this.epoch },
+      'instance lock acquired',
+    );
+    return true;
+  }
+
+  /** Heartbeat (R2-001.3). Returns false — and marks loss — if ownership moved. */
+  heartbeat(): boolean {
+    if (this.epoch === undefined || this.lost) return false;
+    const now = this.clock.nowMs();
+    const mono = this.clock.monotonicMs();
+    if (this.lastMonotonicMs !== undefined && this.lastWallMs !== undefined) {
+      const wallElapsed = now - this.lastWallMs;
+      const monoElapsed = mono - this.lastMonotonicMs;
+      // R2-001.7: suspended longer than the stale threshold → suspect.
+      if (wallElapsed - monoElapsed > this.staleSeconds * 1000) {
+        this.logger.warn(
+          { wallElapsed, monoElapsed },
+          'possible suspension detected; verifying lock ownership before any dispatch',
+        );
+        if (!this.verifyOwnership()) {
+          this.markLost('suspension-epoch-moved');
+          return false;
+        }
+      }
+    }
+    this.lastMonotonicMs = mono;
+    this.lastWallMs = now;
+    const result = this.db
+      .prepare(
+        `UPDATE instance_lock SET heartbeat_at = ?
+         WHERE id = 1 AND owner_instance_id = ? AND ownership_epoch = ?`,
+      )
+      .run(now, this.instanceId, this.epoch);
+    if (result.changes !== 1) {
+      this.markLost('heartbeat-epoch-mismatch');
+      return false;
+    }
+    return true;
+  }
+
+  /** Verify ownership immediately before a dispatch (R2-001.4). */
+  verifyOwnership(): boolean {
+    if (this.epoch === undefined || this.lost) return false;
+    const row = this.db
+      .prepare('SELECT owner_instance_id, ownership_epoch FROM instance_lock WHERE id = 1')
+      .get() as { owner_instance_id: string | null; ownership_epoch: number };
+    const ok = row.owner_instance_id === this.instanceId && row.ownership_epoch === this.epoch;
+    if (!ok) this.markLost('verify-epoch-mismatch');
+    return ok;
+  }
+
+  /** RACE NOTE (final-review criterion): even a successful verifyOwnership()
+   * check and the following Discord call are not atomic — ownership can be
+   * lost in between. That is why every dispatched job carries its claiming
+   * epoch (outbox_jobs.claiming_epoch), why a possibly-sent job is left in
+   * `dispatching` for the new owner to reconcile (R2-001.5, A5), and why the
+   * dispatcher must never assume a job delivered or failed on loss. The
+   * verify-then-dispatch window is narrowed, not eliminated; reconciliation
+   * is the correctness mechanism. See test/recovery/race-window.test.ts. */
+  markLost(reason: string): void {
+    if (this.lost) return;
+    this.lost = true;
+    this.logger.error(
+      { instanceId: this.instanceId, ownershipEpoch: this.epoch, reason },
+      'instance lock lost — stopping publishing immediately (terminal for this run)',
+    );
+  }
+
+  /** Best-effort release on clean shutdown, only if still owner. */
+  release(): void {
+    if (this.epoch === undefined || this.lost) return;
+    this.db
+      .prepare(
+        'UPDATE instance_lock SET owner_instance_id = NULL, heartbeat_at = NULL WHERE id = 1 AND owner_instance_id = ? AND ownership_epoch = ?',
+      )
+      .run(this.instanceId, this.epoch);
+  }
+}

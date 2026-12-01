@@ -1,0 +1,55 @@
+import { z } from 'zod';
+import { ConfigError } from '../core/errors.js';
+
+/**
+ * Validated environment loading (Spec §5). Startup fails fast with a
+ * plain-language error if a required variable is missing or malformed.
+ * The bot never starts half-configured.
+ *
+ * Required to start the bot: DISCORD_TOKEN, DISCORD_CLIENT_ID, DISCORD_GUILD_ID.
+ * Twitch variables are required only when Twitch features are enabled (Phase 2+);
+ * in Phase 0 they are optional and validated for shape when present.
+ * TOKEN_ENCRYPTION_KEY is required only when the protected token store is used
+ * (Phase 2+); Phase 0 validates its shape when present and never logs it.
+ */
+
+const EnvSchema = z.object({
+  DISCORD_TOKEN: z.string().min(1, 'DISCORD_TOKEN must not be empty'),
+  DISCORD_CLIENT_ID: z
+    .string()
+    .regex(/^\d{16,20}$/, 'DISCORD_CLIENT_ID must be a Discord snowflake (digits)'),
+  DISCORD_GUILD_ID: z
+    .string()
+    .regex(/^\d{16,20}$/, 'DISCORD_GUILD_ID must be a Discord snowflake (digits)'),
+  TWITCH_CLIENT_ID: z.string().min(1).optional(),
+  TWITCH_CLIENT_SECRET: z.string().min(1).optional(),
+  TWITCH_BROADCASTER_ID: z.string().regex(/^\d+$/).optional(),
+  TOKEN_ENCRYPTION_KEY: z
+    .string()
+    .min(32, 'TOKEN_ENCRYPTION_KEY must be at least 32 characters')
+    .optional(),
+  DATABASE_PATH: z.string().min(1).default('data/saber-lounge.db'),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  INSTANCE_LOCK_STALE_SECONDS: z.coerce.number().int().positive().default(60),
+  INSTANCE_LOCK_HEARTBEAT_SECONDS: z.coerce.number().int().positive().default(15),
+  HEALTH_FILE_PATH: z.string().min(1).default('data/health.json'),
+  LOCK_FILE_PATH: z.string().min(1).default('data/publisher.lock'),
+  BACKUP_DIR: z.string().min(1).default('/backups'),
+});
+
+export type Env = z.infer<typeof EnvSchema>;
+
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
+  const result = EnvSchema.safeParse(source);
+  if (!result.success) {
+    const problems = result.error.issues
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+      .join('; ');
+    throw new ConfigError(
+      `Cannot start: environment is missing or invalid — ${problems}. ` +
+        `Copy .env.example to .env and fill in the required values (see README.md).`,
+    );
+  }
+  return result.data;
+}
