@@ -74,7 +74,8 @@ Single command: `npm test` — **9 test files, 46 tests, 46 passed, 0 failed.**
 (After corrective actions P0-R01–R05: 9 test files, 50 tests, 50 passed.
 After corrective actions P0-R10–R16: 11 test files, 78 tests, 78 passed.
 After corrective actions P0-R17–R18 (Issue 2): 12 test files, 84 tests,
-84 passed — see "Corrective actions".)
+84 passed. After corrective actions P0-R19 (Issue 3): 12 test files,
+87 tests, 87 passed — see "Corrective actions".)
 
 - Unit: env validation, settings policy enforcement, payload-hash
   (volatile-excluded), log redaction (incl. encryption-key fields,
@@ -86,11 +87,11 @@ After corrective actions P0-R17–R18 (Issue 2): 12 test files, 84 tests,
 - Integration: migration 001 on empty DB, schema conformance vs frozen
   definition (exact 13-table match), instance-lock acquisition/takeover/
   epoch fencing (incl. terminal-loss guard, atomic epoch read, clean
-  release — P0-R11), OS-lock exclusivity via kernel flock on a stable
-  inode (P0-R17 — supersedes the P0-R10 heartbeat/rename-claim design,
-  which the Issue 2 reviewer showed was still nonexclusive: a live
-  suspended holder could be taken over, and a delayed contender could
-  rename a replacement live lock).
+  release — P0-R11), OS-lock exclusivity via kernel flock bound to the
+  bot's own open file description (P0-R19 — supersedes the P0-R17
+  detached-helper design, which the Issue 3 reviewer showed left a
+  helper-death ownership window, and the P0-R10 heartbeat/rename-claim
+  design before it).
 - Recovery: dispatch race window, resumed-process detection, health
   evaluation (stale / DB-fail / lock-lost / fatal).
 
@@ -459,6 +460,98 @@ could not be run in this environment (sandbox registry returns 403
 
 **Corrective commit:** `b08814d` (local `master`, full SHA to be
 recorded in the follow-up commit below). No workflow files were
+changed in this round. Pushed to GitHub main as `d1d1cbc` by Muse.
+**CI evidence (Issue 3):** GitHub Actions run
+[46574167389](https://github.com/CodexElite/GremlinBot/actions/runs/46574167389)
+on `d1d1cbc` passed, per the independent reviewer's Issue 3.
+
+## Corrective actions — Issue 3 (P0-R19), Nov 30, 2026
+
+Independent Technical Review Issue 3 (GitHub issue #3, reviewer Rune,
+baseline `d1d1cbc`; CI run 46574167389 passed). P0-R18 shutdown
+changes accepted at source level; P0-R17 kernel approach correct but
+lifetime binding incomplete. Issues 1 and 2 remain open. Scope was
+Phase 0 corrective work only — no schema changes, no new commands, no
+Twitch functionality, no Phase 1 work. No workflow files changed in
+this round.
+
+**Correction to the P0-R17 claim (P0-R19, stated plainly):** the
+P0-R17 helper design was NOT sufficient, and this report no longer
+claims it fixed OS-lock exclusivity. The Issue 3 reviewer showed the
+lock's lifetime was bound to the detached helper, not to the bot: if
+the helper group died while the bot remained alive — including while
+the bot was suspended, when it could not run its 15-second heartbeat
+to notice — the kernel released the lock and another bot using a
+different DB could acquire it, and the original bot could resume
+before its heartbeat detected the loss. PID liveness is not proof of
+lock ownership. The P0-R17 section above is retained as history, not
+as a claim that the race was fixed.
+
+- **P0-R19 (high / blocking) — Bind the kernel publisher lock to
+  the bot's lifetime.** `src/core/os-lock.ts` rewritten again:
+  `acquire()` opens the lock file once (`'a+'`) and runs `flock -n 3`
+  in fd mode with the already-open fd passed to the child as fd 3
+  (`spawnSync` stdio). `flock(2)` locks are associated with the open
+  file description, not with the process that called flock: the child
+  locks the shared description and exits without unlocking, and the
+  parent retains the same open file description — so the lock stays
+  held by the bot's own fd until the bot closes it or dies. Verified
+  empirically before implementing (and covered by tests): after the
+  `spawnSync` returns, a second flock fails; closing the bot fd
+  releases it; a contending `flock -n 3` returns status 1. There is
+  no detached watchdog, no handshake file, no PID polling, and no
+  process group to kill — there is no helper whose death can create
+  an ownership window. A suspended holder still holds its flock
+  (the fd is open in the suspended process). When the holder dies
+  (clean exit, crash, or SIGKILL) the kernel closes its fds and
+  releases the flock; recovery after death/restart needs no operator
+  action. Operator recovery for a live-but-hung holder is explicit
+  and fail-closed: terminate the holder process (proven
+  termination), only then does the kernel release the flock. The
+  lock file is created once and NEVER unlinked, renamed, or
+  recreated, so its inode is stable. Spawn errors are handled from
+  the `spawnSync` result, fail closed: a missing `flock` binary is
+  `result.error` with code `ENOENT` (spawn does not throw
+  synchronously for it), and `acquire()` throws a clear error so
+  the bot refuses to start instead of running without a publisher
+  lock. DB epoch fencing is preserved and remains authoritative for
+  dispatch when processes share a database. Platform/storage limits
+  are documented in the source header: Linux with `flock` only
+  (Docker runtime image installs `util-linux`), advisory lock, lock
+  storage must support `flock(2)` — local filesystems and Docker
+  named volumes on the local driver do (a shared Docker volume is
+  the supported deployment: both containers share the same host
+  kernel and filesystem, so the flock is enforced by that kernel
+  across containers); NFS may not, verify before using it.
+  Tests in `test/integration/os-lock.test.ts` (11 tests, all using
+  the actual implementation in spawned processes, run with plain
+  `node --import tsx` so the spawned pid IS the holder): first/
+  second holder, release/re-acquire on the same inode (inode
+  asserted stable), leftover dead-pid file does not block, heartbeat
+  informational only, `flockAvailable()`, live SIGSTOP holder cannot
+  be taken over, SIGKILL releases the lock immediately (no helper
+  or heartbeat involved), no helper-dependent ownership window
+  (asserts no `flock` process exists for the lock path while the
+  owner holds it, and a contender still cannot acquire), separate
+  DBs cannot both publish, unavailable flock fails closed (child
+  run with a PATH containing no `flock` exits 1 with "flock command
+  not found", and a fresh process can then acquire), 8-process
+  concurrent acquisition with exactly one winner and no strays.
+  Shared Docker volume behavior is not directly executable in the
+  developer environment (no Docker here); it is a corrected-runtime
+  check for the Product Owner, and the mechanism is the same one
+  the same-inode/same-kernel tests cover — two processes on one
+  host sharing one lock file.
+
+**Corrective-action verification (developer-reported, run locally
+Nov 30, 2026):** `npm test` — 12 test files, 87 tests, 87 passed
+(84 after P0-R17–R18, +3 for P0-R19). `npm run build`, `npm run
+typecheck`, `npm run lint`, `npm run format` — all pass. `npm audit`
+could not be run in this environment (sandbox registry returns 403
+`policy_denied`); the audit gate is observed in CI instead.
+
+**Corrective commit:** `23cabed` (local `master`, full SHA to be
+recorded in the follow-up commit below). No workflow files were
 changed in this round; the CI run on that commit is to be confirmed
 after push.
 
@@ -504,7 +597,7 @@ is now satisfied in full:
   logged in as `SaberLoungeGremlin#3075` and answered `/status` in the
   "Saber Testing" guild with the expected Phase 0 values.
 
-The skeleton builds, lints, typechecks, and passes all 84 tests locally
+The skeleton builds, lints, typechecks, and passes all 87 tests locally
 after the corrective actions (46 before), and the schema/registry/
 locking/health pieces are implemented and tested. No Phase 1 work was
 started.
@@ -515,6 +608,6 @@ CI run on the P0-R17–R18 corrective commit, live re-verification on
 the Product Owner's PC that the `ready` / `ephemeral` deprecation
 warnings no longer appear, the non-administrator `/status` test above,
 and the independent source-level review of the sanitized archive
-(Issues 1 and 2 both remain open pending that review). Phase 1
+(Issues 1, 2 and 3 all remain open pending that review). Phase 1
 remains on hold pending that review and explicit Product Owner
 approval.

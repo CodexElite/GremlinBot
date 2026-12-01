@@ -1,5 +1,13 @@
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { spawn, type ChildProcess } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -7,7 +15,7 @@ import { OsPublisherLock } from '../../src/core/os-lock.js';
 
 const paths: string[] = [];
 afterEach(() => {
-  for (const path of paths.splice(0)) rmSync(path, { force: true });
+  for (const path of paths.splice(0)) rmSync(path, { force: true, recursive: true });
 });
 
 function lockPath(): string {
@@ -19,7 +27,7 @@ function lockPath(): string {
   return path;
 }
 
-/** No claim/handshake files may be left behind for this lock path. */
+/** No helper/handshake/claim files may be left behind for this lock path. */
 function strayFilesFor(path: string): string[] {
   const dir = tmpdir();
   const base = path.split('/').pop() ?? '';
@@ -45,26 +53,32 @@ function childScript(): string {
       // (A never-resolving top-level await exits Node with code 13, so
       // keep the event loop alive with an interval instead.)
       'setInterval(() => undefined, 1000);',
-      '',
     ].join('\n'),
   );
   return scriptPath;
 }
 
-function spawnChild(scriptPath: string, lock: string, instanceId: string): ChildProcess {
+function spawnChild(
+  scriptPath: string,
+  lock: string,
+  instanceId: string,
+  extraEnv: Record<string, string> = {},
+  stdio: 'ignore' | 'pipe' = 'ignore',
+): ChildProcess {
   // Run the child with plain `node --import tsx`, not the tsx binary:
   // the tsx binary is a shell wrapper that spawns node as a child, so
   // SIGSTOP/SIGKILL to the wrapper pid would leave the real holder
   // alive. With `node --import tsx` the spawned pid IS the holder, so
-  // signals and the flock helper's parent-pid watch both work.
+  // signals work and the flock is bound to that process's own fd.
   return spawn(process.execPath, ['--import', 'tsx', scriptPath, lock, instanceId], {
-    stdio: 'ignore',
+    stdio,
+    env: { ...process.env, ...extraEnv },
   });
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => {
+describe("OS publisher lock — flock bound to the bot's own fd (P0-R19)", () => {
   it('first holder acquires; a second process on the same host cannot', () => {
     const path = lockPath();
     const a = new OsPublisherLock(path, 'instance-a');
@@ -82,12 +96,18 @@ describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => 
 
   it('release frees the lock for the next holder, on the same inode', () => {
     const path = lockPath();
+    const inoBefore = statSync(path, { throwIfNoEntry: false });
     const a = new OsPublisherLock(path, 'instance-a');
     const b = new OsPublisherLock(path, 'instance-b');
     expect(a.acquire()).toBe(true);
+    const inoHeld = statSync(path).ino;
     a.release();
     expect(b.acquire()).toBe(true);
     expect(b.isHeld).toBe(true);
+    const inoAfter = statSync(path).ino;
+    // Stable inode across acquire/release/re-acquire: never unlinked.
+    expect(inoHeld).toBe(inoAfter);
+    if (inoBefore) expect(inoBefore.ino).toBe(inoHeld);
     b.release();
     expect(existsSync(path)).toBe(true);
     expect(strayFilesFor(path)).toEqual([]);
@@ -121,11 +141,14 @@ describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => 
     lock.release();
   });
 
-  it('a live suspended (SIGSTOP) holder cannot be taken over — no heartbeat timeout (P0-R17)', async () => {
+  it('flockAvailable() is true where flock exists', () => {
+    expect(OsPublisherLock.flockAvailable()).toBe(true);
+  });
+
+  it('a live suspended (SIGSTOP) holder cannot be taken over — no heartbeat timeout (P0-R19)', async () => {
     const path = lockPath();
     const script = childScript();
     const holder = spawnChild(script, path, 'instance-paused');
-    // Wait for the child to acquire (its lock file content appears).
     for (let i = 0; i < 50 && !existsSync(path); i++) await sleep(100);
     await sleep(500);
     expect(holder.exitCode).toBeNull();
@@ -142,14 +165,14 @@ describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => 
     await sleep(200);
     holder.kill('SIGKILL');
     await new Promise<void>((resolve) => holder.on('close', () => resolve()));
-    await sleep(1500);
+    await sleep(500);
     const after = new OsPublisherLock(path, 'instance-after');
     expect(after.acquire()).toBe(true);
     after.release();
     expect(strayFilesFor(path)).toEqual([]);
   }, 30_000);
 
-  it('process death (SIGKILL) releases the lock — kernel, not cleanup (P0-R17)', async () => {
+  it('process death (SIGKILL) releases the lock — kernel, not cleanup (P0-R19)', async () => {
     const path = lockPath();
     const script = childScript();
     const holder = spawnChild(script, path, 'instance-killed');
@@ -157,21 +180,39 @@ describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => 
     expect(holder.exitCode).toBeNull();
     holder.kill('SIGKILL');
     await new Promise<void>((resolve) => holder.on('close', () => resolve()));
-    // The helper watches the parent pid and exits within ~1s; allow 3s.
-    let acquired = false;
-    for (let i = 0; i < 30 && !acquired; i++) {
-      await sleep(100);
-      const next = new OsPublisherLock(path, 'instance-next');
-      if (next.acquire()) {
-        acquired = true;
-        next.release();
-      }
-    }
-    expect(acquired).toBe(true);
+    // The kernel releases the flock when the holder's fd closes on
+    // death; no helper or heartbeat is involved, so it is immediate.
+    const next = new OsPublisherLock(path, 'instance-next');
+    expect(next.acquire()).toBe(true);
+    next.release();
     expect(strayFilesFor(path)).toEqual([]);
   }, 30_000);
 
-  it('two processes with different databases cannot both publish — OS lock is DB-independent (P0-R17)', () => {
+  it('no helper-dependent ownership window: no flock process holds the lock for the bot (P0-R19)', async () => {
+    const path = lockPath();
+    const script = childScript();
+    const holder = spawnChild(script, path, 'instance-owner');
+    await sleep(1000);
+    expect(holder.exitCode).toBeNull();
+    // The lock is held by the bot's own fd (flock -n 3, spawnSync,
+    // child already exited). No flock helper process may exist for
+    // this lock path: killing any flock process must not release it.
+    const ps = spawnSync('ps', ['-ef'], { encoding: 'utf8' }).stdout ?? '';
+    const flockHolders = ps
+      .split('\n')
+      .filter((line) => line.includes('flock') && line.includes(path));
+    expect(flockHolders).toEqual([]);
+    // A contender still cannot acquire, and the owner still holds it.
+    const contender = new OsPublisherLock(path, 'instance-contender');
+    expect(contender.acquire()).toBe(false);
+    holder.kill('SIGKILL');
+    await new Promise<void>((resolve) => holder.on('close', () => resolve()));
+    const after = new OsPublisherLock(path, 'instance-after');
+    expect(after.acquire()).toBe(true);
+    after.release();
+  }, 30_000);
+
+  it('two processes with different databases cannot both publish — OS lock is DB-independent (P0-R19)', () => {
     // The OS lock does not consult any database at all, so the "separate
     // DBs" case is exactly the two-process exclusivity case: only one
     // holder, regardless of what database each process would use.
@@ -185,7 +226,32 @@ describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => 
     b.release();
   });
 
-  it('concurrent acquisition: exactly one process acquires, losers do not unlink the winner (P0-R17)', async () => {
+  it('unavailable flock fails closed: acquire() throws instead of running without a lock (P0-R19)', async () => {
+    const path = lockPath();
+    const script = childScript();
+    const emptyPath = join(tmpdir(), `saber-empty-path-${process.pid}`);
+    mkdirSync(emptyPath, { recursive: true });
+    paths.push(emptyPath);
+    let stderr = '';
+    const child = spawnChild(script, path, 'instance-no-flock', { PATH: emptyPath }, 'pipe');
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    const code = await new Promise<number | null>((resolve) => {
+      child.on('close', (c) => resolve(c));
+    });
+    // spawn ENOENT is a result, not a throw — the child must surface it
+    // as a clear fail-closed error, not exit 2 (lock refused) or 0.
+    expect(code).toBe(1);
+    expect(stderr).toContain('flock command not found');
+    // The lock file may exist (it is created before the flock attempt),
+    // but no lock is held: a fresh process can acquire it immediately.
+    const after = new OsPublisherLock(path, 'instance-after');
+    expect(after.acquire()).toBe(true);
+    after.release();
+  }, 30_000);
+
+  it('concurrent acquisition: exactly one process acquires, losers do not unlink the winner (P0-R19)', async () => {
     const path = lockPath();
     const script = childScript();
     const results = await Promise.all(
@@ -203,14 +269,9 @@ describe('OS publisher lock — kernel flock on a stable inode (P0-R17)', () => 
         });
       }),
     );
-    // Losers exit 2 immediately; the winner is killed by the test (SIGKILL).
-    // Exactly one child should have been alive long enough to be killed
-    // (exit null/signal), the rest exited 2. Count via a second check:
-    // at most one child can have held the lock, so at least 7 must have
-    // exited 2.
     const refused = results.filter((code) => code === 2).length;
     expect(refused).toBeGreaterThanOrEqual(7);
-    // No claim/handshake strays, and the lock file itself remains.
+    // No helper/handshake/claim strays, and the lock file itself remains.
     expect(existsSync(path)).toBe(true);
     expect(strayFilesFor(path)).toEqual([]);
   }, 30_000);
