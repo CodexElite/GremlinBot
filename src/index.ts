@@ -1,4 +1,3 @@
-import { Events } from 'discord.js';
 import { loadEnv } from './config/env.js';
 import { SettingsService } from './config/settings-service.js';
 import { EventBus } from './core/event-bus.js';
@@ -48,7 +47,11 @@ async function main(): Promise<void> {
     // DB lock, so a second process on this host is stopped even before it
     // touches the database.
     const instanceLock = new InstanceLock(db, env.INSTANCE_LOCK_STALE_SECONDS, logger);
-    const osLock = new OsPublisherLock(env.LOCK_FILE_PATH, instanceLock.instanceId);
+    const osLock = new OsPublisherLock(
+      env.LOCK_FILE_PATH,
+      instanceLock.instanceId,
+      env.INSTANCE_LOCK_STALE_SECONDS,
+    );
     if (!osLock.acquire()) {
       logger.fatal(
         { lockPath: env.LOCK_FILE_PATH },
@@ -66,7 +69,15 @@ async function main(): Promise<void> {
     }
 
     const health = new HealthSignalWriter(env.HEALTH_FILE_PATH, instanceLock.instanceId, startedAt);
-    const scheduler = new Scheduler(logger);
+    // P0-R13: a failing heartbeat job is critical and fail-closed — if the
+    // job itself throws (e.g. DB error) we cannot prove ownership, so shut
+    // down terminally rather than keep publishing. `shutdown` is a hoisted
+    // function declaration in this scope, so referencing it here is safe;
+    // it only runs when a tick actually fails.
+    const scheduler = new Scheduler(logger, (jobName, error) => {
+      logger.error({ job: jobName, error }, 'critical scheduled job failed; shutting down');
+      void shutdown('scheduler-critical-failure');
+    });
     let discordConnected = false;
 
     const getStatus = (): BotStatus => ({
@@ -93,6 +104,7 @@ async function main(): Promise<void> {
     scheduler.register({
       name: 'instance-lock-heartbeat',
       intervalMs: env.INSTANCE_LOCK_HEARTBEAT_SECONDS * 1000,
+      critical: true,
       run: () => {
         if (!instanceLock.heartbeat()) {
           // Terminal loss (R2-001.5): stop publishing immediately.
@@ -102,6 +114,18 @@ async function main(): Promise<void> {
       },
     });
     scheduler.register({ name: 'health-signal', intervalMs: 15_000, run: () => writeHealth() });
+    // P0-R10: refresh the OS lock heartbeat so stale detection can rely
+    // on it across Docker PID namespaces. A failed heartbeat is logged
+    // but is not itself terminal — DB epoch fencing is authoritative.
+    scheduler.register({
+      name: 'os-lock-heartbeat',
+      intervalMs: 15_000,
+      run: () => {
+        if (!osLock.heartbeat()) {
+          logger.warn('OS publisher lock heartbeat failed');
+        }
+      },
+    });
     scheduler.start();
     writeHealth();
 
@@ -111,14 +135,17 @@ async function main(): Promise<void> {
       guildId: env.DISCORD_GUILD_ID,
       logger,
       getStatus,
-    });
-    client.once(Events.ClientReady, () => {
-      discordConnected = true;
-      writeHealth();
-    });
-    client.on('shardDisconnect', () => {
-      discordConnected = false;
-      writeHealth();
+      // P0-R14: every connection transition updates /status and health —
+      // initial ready, shard ready, and gateway resume all restore the
+      // connected flag; disconnect/reconnecting clear it.
+      onDiscordConnected: () => {
+        discordConnected = true;
+        writeHealth();
+      },
+      onDiscordDisconnected: () => {
+        discordConnected = false;
+        writeHealth();
+      },
     });
 
     await registerStatusCommand({

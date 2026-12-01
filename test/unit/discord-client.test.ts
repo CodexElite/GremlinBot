@@ -1,0 +1,209 @@
+import {
+  Events,
+  MessageFlags,
+  PermissionFlagsBits,
+  type ChatInputCommandInteraction,
+} from 'discord.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  canUseStatus,
+  createDiscordClient,
+  handleStatus,
+  type BotStatus,
+} from '../../src/discord/client.js';
+import type { Logger } from '../../src/core/logger.js';
+import { FIXTURES } from '../helpers.js';
+
+const STATUS: BotStatus = {
+  instanceId: 'test-instance',
+  startedAt: Date.now() - 30_000,
+  discordConnected: true,
+  lockOwned: true,
+  lockEpoch: 1,
+  lastDashboardUpdate: null,
+  lastEventReceived: null,
+};
+
+function recordingLogger(): { logger: Logger; warns: unknown[][] } {
+  const warns: unknown[][] = [];
+  const logger = {
+    warn: (...args: unknown[]) => {
+      warns.push(args);
+    },
+    info: () => undefined,
+    error: () => undefined,
+    debug: () => undefined,
+    fatal: () => undefined,
+    trace: () => undefined,
+  } as unknown as Logger;
+  return { logger, warns };
+}
+
+interface FakeOptions {
+  userId?: string;
+  ownerId?: string;
+  guild?: boolean;
+  member?: boolean;
+  permissions?: bigint[];
+}
+
+function fakeInteraction(options: FakeOptions = {}): {
+  interaction: ChatInputCommandInteraction;
+  replies: unknown[];
+} {
+  const replies: unknown[] = [];
+  const granted = new Set(options.permissions ?? []);
+  const interaction = {
+    user: { id: options.userId ?? FIXTURES.memberId },
+    guild: options.guild === false ? null : { ownerId: options.ownerId ?? FIXTURES.ownerId },
+    member: options.member === false ? null : {},
+    memberPermissions: {
+      has: (flag: bigint) => granted.has(flag),
+    },
+    reply: vi.fn(async (replyOptions: unknown) => {
+      replies.push(replyOptions);
+    }),
+  } as unknown as ChatInputCommandInteraction;
+  return { interaction, replies };
+}
+
+describe('canUseStatus — server-side authorization', () => {
+  it('allows the guild owner', () => {
+    const { interaction } = fakeInteraction({ userId: FIXTURES.ownerId });
+    expect(canUseStatus(interaction)).toBe(true);
+  });
+
+  it('allows Administrator', () => {
+    const { interaction } = fakeInteraction({
+      permissions: [PermissionFlagsBits.Administrator],
+    });
+    expect(canUseStatus(interaction)).toBe(true);
+  });
+
+  it('allows ManageGuild', () => {
+    const { interaction } = fakeInteraction({
+      permissions: [PermissionFlagsBits.ManageGuild],
+    });
+    expect(canUseStatus(interaction)).toBe(true);
+  });
+
+  it('denies an ordinary member', () => {
+    const { interaction } = fakeInteraction({ permissions: [] });
+    expect(canUseStatus(interaction)).toBe(false);
+  });
+
+  it('denies a non-guild interaction', () => {
+    const { interaction } = fakeInteraction({ guild: false });
+    expect(canUseStatus(interaction)).toBe(false);
+  });
+
+  it('denies when member is null', () => {
+    const { interaction } = fakeInteraction({ member: false });
+    expect(canUseStatus(interaction)).toBe(false);
+  });
+});
+
+describe('handleStatus — denial logging and no status disclosure (P0-R12)', () => {
+  it('owner receives the status, ephemeral, with no denial log', async () => {
+    const { logger, warns } = recordingLogger();
+    const { interaction, replies } = fakeInteraction({ userId: FIXTURES.ownerId });
+    await handleStatus(interaction, () => STATUS, logger);
+    expect(replies).toHaveLength(1);
+    const reply = replies[0] as { content: string; flags: number };
+    expect(reply.content).toContain('Saber Lounge Bot — status');
+    expect(reply.flags).toBe(MessageFlags.Ephemeral);
+    expect(warns).toHaveLength(0);
+  });
+
+  it('Administrator and ManageGuild receive the status', async () => {
+    const { logger } = recordingLogger();
+    for (const permissions of [
+      [PermissionFlagsBits.Administrator],
+      [PermissionFlagsBits.ManageGuild],
+    ]) {
+      const { interaction, replies } = fakeInteraction({ permissions });
+      await handleStatus(interaction, () => STATUS, logger);
+      const reply = replies[0] as { content: string };
+      expect(reply.content).toContain('Uptime:');
+    }
+  });
+
+  it('ordinary member is denied ephemeral, logged, and sees no status', async () => {
+    const { logger, warns } = recordingLogger();
+    const { interaction, replies } = fakeInteraction({ permissions: [] });
+    await handleStatus(interaction, () => STATUS, logger);
+    expect(replies).toHaveLength(1);
+    const reply = replies[0] as { content: string; flags: number };
+    expect(reply.content).toBe('You are not authorized to use /status.');
+    expect(reply.flags).toBe(MessageFlags.Ephemeral);
+    expect(reply.content).not.toContain('Uptime:');
+    expect(reply.content).not.toContain('Discord:');
+    expect(warns).toHaveLength(1);
+    const [logged, message] = warns[0] as [Record<string, unknown>, string];
+    expect(message).toContain('unauthorized /status attempt');
+    expect(logged['actorId']).toBe(FIXTURES.memberId);
+    expect(logged['command']).toBe('status');
+    expect(typeof logged['timestamp']).toBe('string');
+    // Log carries actor ID, command and timestamp only — no status content.
+    expect(JSON.stringify(logged)).not.toContain('Uptime');
+    expect(JSON.stringify(logged)).not.toContain('Saber Lounge Bot');
+  });
+
+  it('non-guild interaction is denied and logged', async () => {
+    const { logger, warns } = recordingLogger();
+    const { interaction, replies } = fakeInteraction({ guild: false });
+    await handleStatus(interaction, () => STATUS, logger);
+    const reply = replies[0] as { content: string; flags: number };
+    expect(reply.content).toBe('You are not authorized to use /status.');
+    expect(reply.flags).toBe(MessageFlags.Ephemeral);
+    expect(warns).toHaveLength(1);
+  });
+});
+
+describe('connection transitions — reconnect/resume restores connected state (P0-R14)', () => {
+  it('ready → disconnect → resume → ready restores connected, with health callbacks each time', () => {
+    const { logger } = recordingLogger();
+    const transitions: string[] = [];
+    let connected = false;
+    const client = createDiscordClient({
+      token: 'x'.repeat(59),
+      clientId: FIXTURES.clientId,
+      guildId: FIXTURES.guildId,
+      logger,
+      getStatus: () => STATUS,
+      onDiscordConnected: (event) => {
+        connected = true;
+        transitions.push(`connected:${event}`);
+      },
+      onDiscordDisconnected: (event) => {
+        connected = false;
+        transitions.push(`disconnected:${event}`);
+      },
+    });
+
+    expect(connected).toBe(false);
+    client.emit(Events.ClientReady, client as never);
+    expect(connected).toBe(true);
+    client.emit(Events.ShardDisconnect, new CloseEvent('close'), 0);
+    expect(connected).toBe(false);
+    client.emit(Events.ShardResume, 0, 0);
+    expect(connected).toBe(true);
+    client.emit(Events.ShardReconnecting, 0);
+    expect(connected).toBe(false);
+    client.emit(Events.ShardReady, 0, new Set());
+    expect(connected).toBe(true);
+    // A second ClientReady (reconnect) still fires — `on`, not `once`.
+    client.emit(Events.ClientReady, client as never);
+    expect(connected).toBe(true);
+
+    expect(transitions).toEqual([
+      'connected:clientReady',
+      'disconnected:shardDisconnect',
+      'connected:shardResume',
+      'disconnected:shardReconnecting',
+      'connected:shardReady',
+      'connected:clientReady',
+    ]);
+    client.destroy();
+  });
+});

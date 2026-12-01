@@ -62,9 +62,20 @@ export function canUseStatus(interaction: ChatInputCommandInteraction): boolean 
 export async function handleStatus(
   interaction: ChatInputCommandInteraction,
   getStatus: () => BotStatus,
+  logger?: Logger,
 ): Promise<void> {
   if (!canUseStatus(interaction)) {
-    // Unauthorized attempt: log actor ID, command name, timestamp only (Spec §7).
+    // P0-R12: the denial is actually logged — actor ID, command name and
+    // timestamp only (Spec §7). No status content, no guild/member detail,
+    // no token or other secret is ever logged here.
+    logger?.warn(
+      {
+        actorId: interaction.user.id,
+        command: 'status',
+        timestamp: new Date().toISOString(),
+      },
+      'unauthorized /status attempt',
+    );
     await interaction.reply({
       content: 'You are not authorized to use /status.',
       flags: MessageFlags.Ephemeral,
@@ -80,23 +91,54 @@ export interface DiscordBotOptions {
   guildId: string;
   logger: Logger;
   getStatus: () => BotStatus;
+  /** P0-R14: connection-state callbacks. The caller owns the connected
+   * flag and health reporting; these fire on every transition, including
+   * gateway resume/reconnect — not just the initial ready. */
+  onDiscordConnected?: (event: string) => void;
+  onDiscordDisconnected?: (event: string) => void;
 }
 
 /** Minimal intents for the Phase 0 skeleton: Guilds only (Spec §6). */
 export function createDiscordClient(options: DiscordBotOptions): Client {
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
-  client.once(Events.ClientReady, () => {
+  // P0-R14: `ClientReady` is registered with `on`, not `once`, and the
+  // shard lifecycle events are covered too. Previously only the initial
+  // ready and a disconnect updated the connected flag, so a successful
+  // gateway resume/reconnect left `/status` and health reporting
+  // "disconnected" even though the gateway was back.
+  client.on(Events.ClientReady, () => {
     options.logger.info(
       { user: client.user?.tag, guildId: options.guildId },
       'Discord client ready',
     );
+    options.onDiscordConnected?.('clientReady');
+  });
+
+  client.on(Events.ShardReady, () => {
+    options.logger.info({ guildId: options.guildId }, 'Discord shard ready');
+    options.onDiscordConnected?.('shardReady');
+  });
+
+  client.on(Events.ShardResume, () => {
+    options.logger.info({ guildId: options.guildId }, 'Discord shard resumed');
+    options.onDiscordConnected?.('shardResume');
+  });
+
+  client.on(Events.ShardReconnecting, () => {
+    options.logger.info({ guildId: options.guildId }, 'Discord shard reconnecting');
+    options.onDiscordDisconnected?.('shardReconnecting');
+  });
+
+  client.on(Events.ShardDisconnect, () => {
+    options.logger.info({ guildId: options.guildId }, 'Discord shard disconnected');
+    options.onDiscordDisconnected?.('shardDisconnect');
   });
 
   client.on('interactionCreate', (interaction) => {
     if (!interaction.isChatInputCommand()) return;
     if (interaction.commandName !== 'status') return;
-    void handleStatus(interaction, options.getStatus).catch((error: unknown) => {
+    void handleStatus(interaction, options.getStatus, options.logger).catch((error: unknown) => {
       options.logger.error({ error }, 'failed to handle /status');
       if (interaction.isRepliable()) {
         void interaction

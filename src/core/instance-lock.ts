@@ -52,8 +52,20 @@ export class InstanceLock {
     return this.epoch !== undefined && !this.lost;
   }
 
-  /** Conditional acquisition/takeover in a single transaction (R2-001.2). */
+  /** Conditional acquisition/takeover in a single transaction (R2-001.2).
+   * P0-R11: (1) a terminally lost instance must never re-acquire — the
+   * lost-state guard is checked first, before any DB write; (2) the
+   * acquired epoch is read atomically with the acquisition, inside the
+   * same transaction, so a takeover between the UPDATE and a separate
+   * SELECT cannot return a stale/wrong epoch. */
   acquire(): boolean {
+    if (this.lost) {
+      this.logger.warn(
+        { instanceId: this.instanceId },
+        'instance lock acquisition refused: ownership was terminally lost',
+      );
+      return false;
+    }
     const now = this.clock.nowMs();
     const cutoff = now - this.staleSeconds * 1000;
     const acquireTx = this.db.transaction(() => {
@@ -64,16 +76,20 @@ export class InstanceLock {
            WHERE id = 1 AND (owner_instance_id IS NULL OR heartbeat_at IS NULL OR heartbeat_at < ?)`,
         )
         .run(this.instanceId, now, now, cutoff);
-      return result.changes;
+      if (result.changes !== 1) return null;
+      const row = this.db
+        .prepare('SELECT ownership_epoch FROM instance_lock WHERE id = 1')
+        .get() as {
+        ownership_epoch: number;
+      };
+      return row.ownership_epoch;
     });
-    if (acquireTx() !== 1) {
+    const acquiredEpoch = acquireTx();
+    if (acquiredEpoch === null) {
       this.logger.warn({ instanceId: this.instanceId }, 'instance lock not acquired');
       return false;
     }
-    const row = this.db.prepare('SELECT ownership_epoch FROM instance_lock WHERE id = 1').get() as {
-      ownership_epoch: number;
-    };
-    this.epoch = row.ownership_epoch;
+    this.epoch = acquiredEpoch;
     this.lastMonotonicMs = this.clock.monotonicMs();
     this.lastWallMs = now;
     this.logger.info(
@@ -146,13 +162,26 @@ export class InstanceLock {
     );
   }
 
-  /** Best-effort release on clean shutdown, only if still owner. */
+  /** Best-effort release on clean shutdown, only if still owner.
+   * P0-R11: release must not leave misleading local ownership state —
+   * the local epoch is always cleared, so `isOwner`, `heartbeat()` and
+   * `verifyOwnership()` are all false after release, whether or not the
+   * DB row was still ours. The terminal `lost` flag is preserved: a
+   * lost instance stays lost even after release. */
   release(): void {
-    if (this.epoch === undefined || this.lost) return;
-    this.db
-      .prepare(
-        'UPDATE instance_lock SET owner_instance_id = NULL, heartbeat_at = NULL WHERE id = 1 AND owner_instance_id = ? AND ownership_epoch = ?',
-      )
-      .run(this.instanceId, this.epoch);
+    const epoch = this.epoch;
+    this.epoch = undefined;
+    this.lastMonotonicMs = undefined;
+    this.lastWallMs = undefined;
+    if (epoch === undefined || this.lost) return;
+    try {
+      this.db
+        .prepare(
+          'UPDATE instance_lock SET owner_instance_id = NULL, heartbeat_at = NULL WHERE id = 1 AND owner_instance_id = ? AND ownership_epoch = ?',
+        )
+        .run(this.instanceId, epoch);
+    } catch {
+      // Release is best-effort on shutdown; local state is already cleared.
+    }
   }
 }

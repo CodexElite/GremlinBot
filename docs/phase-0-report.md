@@ -71,15 +71,22 @@ on commit `956629b`, and Docker / `/status` from the Product Owner's
 live deployment on his PC, both reported with screenshots.
 
 Single command: `npm test` — **9 test files, 46 tests, 46 passed, 0 failed.**
-(After corrective actions: 9 test files, 50 tests, 50 passed — see
-"Corrective actions".)
+(After corrective actions P0-R01–R05: 9 test files, 50 tests, 50 passed.
+After corrective actions P0-R10–R16: 11 test files, 78 tests, 78 passed —
+see "Corrective actions".)
 
 - Unit: env validation, settings policy enforcement, payload-hash
-  (volatile-excluded), log redaction.
+  (volatile-excluded), log redaction (incl. encryption-key fields,
+  trace logging, Error message/stack preservation — P0-R15),
+  scheduler sync/async failure handling (P0-R13), `/status`
+  authorization + denial logging (P0-R12), Discord reconnect/resume
+  transitions (P0-R14).
 - Integration: migration 001 on empty DB, schema conformance vs frozen
   definition (exact 13-table match), instance-lock acquisition/takeover/
-  epoch fencing, OS-lock exclusivity (incl. spawned-process check and
-  stale-file cleanup).
+  epoch fencing (incl. terminal-loss guard, atomic epoch read, clean
+  release — P0-R11), OS-lock exclusivity (incl. spawned-process check,
+  stale-file cleanup, concurrent stale recovery with exactly one
+  winner — P0-R10).
 - Recovery: dispatch race window, resumed-process detection, health
   evaluation (stale / DB-fail / lock-lost / fatal).
 
@@ -131,8 +138,13 @@ Other checks (all run locally, Nov 30, 2026):
    inventory, and Docker image build all passed. One non-blocking warning:
    `actions/checkout@v4` and `actions/setup-node@v4` target deprecated
    Node.js 20 and were forced to run on Node.js 24. **Corrective action
-   P0-R04 upgrades both to v5; a green CI run on the corrective commit is
-   still to be confirmed after push (see "Corrective actions").**
+   P0-R04 upgrades both to v5. Corrected CI verification (P0-R16):**
+   GitHub Actions run
+   [46570977136](https://github.com/CodexElite/GremlinBot/actions/runs/46570977136)
+   on baseline `b0261e13` ("Phase 0 Revision", P0-R01–R05) succeeded,
+   including the dependency audit gate and Docker build, per the
+   independent reviewer's Issue 1. A green CI run on the P0-R10–R16
+   corrective commit is still to be confirmed after push.
 4. **`npm audit` could not run in this environment** — the sandbox registry
    policy returns 403 (`policy_denied`) for the audit endpoint. The audit
    gate has now been observed passing in CI (see item 3).
@@ -230,6 +242,113 @@ commit.
 This report file itself was updated in that commit; the final review
 commit is the one named in the corrective-action summary accompanying
 this report.
+
+## Corrective actions — Issue 1 (P0-R10–P0-R16), Nov 30, 2026
+
+Independent Technical Review Issue 1 (GitHub issue #1, reviewer Rune,
+baseline `b0261e13`): P0-R01–R05 verified in source; corrected CI run
+46570977136 succeeded. Functional exit criteria passed; formal closure
+on hold pending the actions below. Scope was Phase 0 corrective work
+only — no schema changes, no new commands, no Twitch functionality,
+no Phase 1 work. No workflow files were changed in this round, so no
+GitHub Workflows permission is needed for the push.
+
+- **P0-R10 (high / blocking) — OS publisher lock exclusivity.**
+  `src/core/os-lock.ts` rewritten: stale recovery no longer unlinks a
+  file in place. Staleness is now heartbeat-first (a recent
+  `heartbeatAt` means held, an old one means stale, whatever the pid
+  probe says — pid numbers are namespaced in Docker, so the probe is
+  unreliable across namespaces/shared storage; it is only a fallback
+  for old-format files with no heartbeat). A stale file is removed
+  only via an atomic rename to a unique claim path (one winner), then
+  verified by inode + contents against the probed snapshot, re-checked
+  for staleness, and only then deleted; a mismatch is restored if the
+  lock path is free or left orphaned and fails closed. `probePid`
+  distinguishes ESRCH (dead) from EPERM (alive, no permission) and
+  other errors (unknown → held). The holder refreshes `heartbeatAt`
+  every 15s (`os-lock-heartbeat` job in `src/index.ts`). The code no
+  longer claims atomic file creation alone guarantees stale-recovery
+  exclusivity; DB epoch fencing remains authoritative for dispatch.
+  Regression coverage in `test/integration/os-lock.test.ts`: concurrent
+  stale recovery with 8 spawned processes using the actual
+  implementation (exactly one acquires, 7 refused, winner's file not
+  unlinked), heartbeat-recent vs heartbeat-old, heartbeat refresh,
+  corrupt file fail-closed, probePid live vs dead.
+- **P0-R11 (medium) — Terminal ownership loss.** `acquire()` now
+  refuses re-acquisition after terminal loss (lost-state guard, first
+  check), and the acquired epoch is read inside the same transaction
+  as the conditional UPDATE, so a takeover between UPDATE and SELECT
+  cannot return a wrong epoch. `release()` always clears local
+  ownership state (`epoch`, monotonic/wall timestamps), so `isOwner`,
+  `heartbeat()` and `verifyOwnership()` are all false after release;
+  the `lost` flag is preserved. Tests: lost instance cannot
+  re-acquire after the lock frees, release clears state and a
+  released (not lost) instance may acquire again, epoch matches the
+  DB row.
+- **P0-R12 (medium) — Unauthorized command auditing.** The denial
+  branch in `handleStatus` (`src/discord/client.ts`) now actually
+  logs, via the injected logger: actor ID, command name and timestamp
+  only — no status content, no other user/guild detail. Direct handler
+  tests in `test/unit/discord-client.test.ts` cover owner,
+  Administrator, ManageGuild, ordinary member and non-guild contexts,
+  asserting ephemeral denial and no status disclosure for the denied
+  cases. No permissions were weakened to force a live test; the live
+  ordinary-member check remains a Product Owner step (see below).
+- **P0-R13 (medium) — Scheduler exceptions.** `src/core/scheduler.ts`
+  now evaluates `job.run()` inside a promise chain, so synchronous
+  throws are caught exactly like async rejections (previously
+  `Promise.resolve(job.run())` let sync throws escape). Jobs may be
+  marked `critical`; a critical failure is reported once to an
+  `onCriticalFailure` callback. In `src/index.ts` the heartbeat job
+  is critical and its failure shuts the bot down terminally — a bot
+  that cannot prove ownership must not keep publishing. Tests cover
+  sync throw, async rejection, critical-once reporting, non-critical
+  non-reporting, and a surviving job after another fails.
+- **P0-R14 (medium) — Discord reconnection state.** `createDiscordClient`
+  now registers `ClientReady` with `on` (not `once`) plus
+  `ShardReady`, `ShardResume`, `ShardReconnecting` and
+  `ShardDisconnect`, and calls `onDiscordConnected` /
+  `onDiscordDisconnected` callbacks. `src/index.ts` uses those
+  callbacks (instead of its own one-off ready/disconnect listeners)
+  to set `discordConnected` and rewrite health on every transition,
+  so a successful gateway resume/reconnect restores `/status` and
+  health reporting. Tests emit the real client events in sequence
+  (ready → disconnect → resume → reconnecting → ready → ready) and
+  assert the connected flag and callback order.
+- **P0-R15 (medium) — Logging redaction.** `src/core/logger.ts`:
+  encryption-key fields are now explicitly covered (`token_encryption_key`,
+  `tokenEncryptionKey`, `encryption_key`, `encryptionKey`, `apiKey`,
+  plus `TOKEN_ENCRYPTION_KEY=…` text), in `redactValue`,
+  `redactText` and the pino redact paths. `trace` is now wrapped by
+  the scrubber like every other level (it previously bypassed it).
+  `redactValue` on an `Error` now preserves the sanitized message
+  and stack instead of returning an empty object (message/stack are
+  non-enumerable). No actual credential exposure was observed.
+  Tests cover all of the above, including a `trace` log captured to
+  a stream.
+- **P0-R16 (low) — Documentation synchronization.** This report and
+  `docs/acceptance-matrix.md` now distinguish the three Docker
+  verification layers: (a) original live verification Nov 30, 2026
+  on the Product Owner's PC, (b) corrected CI verification (run
+  46570977136 on `b0261e13`), and (c) pending corrected runtime
+  checks on the Product Owner's PC. Criterion 5, R2-008, F-1 and the
+  resilience matrix are updated for P0-R10–R14.
+
+**Corrective-action verification (developer-reported, run locally
+Nov 30, 2026):** `npm test` — 11 test files, 78 tests, 78 passed
+(50 after P0-R01–R05, +28 for P0-R10–R16). `npm run build`, `npm run
+typecheck`, `npm run lint`, `npm run format` — all pass (see
+"Corrective commit" below for the exact results). `npm audit`
+could not be run in this environment (sandbox registry returns 403
+`policy_denied`); the audit gate is observed in CI instead.
+
+**Corrective commit:** `3b0d2ca` (local `master`, full SHA to be
+recorded in the follow-up commit below). No workflow files were
+changed in this round; the push is a doc/source-only snapshot, which
+the Muse GitHub App can push (Contents write verified by the Nov 30
+probe), unlike the earlier workflow-containing pushes that failed
+403 for the missing Workflows permission. The CI run on that commit
+is to be confirmed after push by the Product Owner.
 
 **Outstanding verification (reviewer):**
 
