@@ -4,11 +4,11 @@
  * at startup validation. Enforcement lives in the settings service, the single
  * write path — a command-level check alone does not satisfy R2-002.
  *
- * Tiers: 'owner-only' (Joshua) and 'moderator' (routine operations).
+ * Tiers: 'owner-only' (the configured bot owner) and 'moderator' (routine operations).
  * Sensitive values are never echoed into Discord (R2-002.5).
  */
 
-/** Authorization policy a setting key declares. `owner-only` is Joshua; `moderator` is routine operations. */
+/** Authorization policy a setting key declares. `owner-only` is the configured bot owner; `moderator` is routine operations. */
 export type SettingPolicy = 'owner-only' | 'moderator';
 /** Who is acting. `member` can write nothing; enforcement is in the settings service, not the caller. */
 export type ActorTier = 'owner' | 'moderator' | 'member';

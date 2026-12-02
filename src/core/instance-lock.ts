@@ -18,8 +18,11 @@ import type { Logger } from '../core/logger.js';
  */
 /**
  * Clock for the instance lock. Two time sources are needed: wall time
- * for staleness, monotonic time to detect that the process was
- * suspended (wall time jumps while monotonic time does not).
+ * for staleness, and monotonic time as a gap heuristic for a possible
+ * suspension — wall time advancing well past monotonic time suggests
+ * the process was suspended, but the divergence depends on platform
+ * and clock behavior, so it is a heuristic, not guaranteed detection.
+ * A suspected gap only triggers a fresh verifyOwnership() check.
  */
 export interface Clock {
   /** Wall-clock time in UTC epoch milliseconds. */
@@ -64,7 +67,11 @@ export class InstanceLock {
     return this.lost;
   }
 
-  /** True when this process currently owns the lock (epoch held, not lost). */
+  /**
+   * True when this process still holds its acquired epoch locally and has
+   * not been marked lost. This is local state, not freshly verified
+   * ownership — use verifyOwnership() when current proof is needed.
+   */
   get isOwner(): boolean {
     return this.epoch !== undefined && !this.lost;
   }
