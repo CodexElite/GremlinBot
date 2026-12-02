@@ -22,6 +22,7 @@ const STATUS: BotStatus = {
   lockEpoch: 1,
   lastDashboardUpdate: null,
   lastEventReceived: null,
+  lastBackup: null,
 };
 
 function recordingLogger(): { logger: Logger; warns: unknown[][] } {

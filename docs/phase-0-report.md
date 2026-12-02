@@ -185,6 +185,16 @@ said "two" while listing three):
 - The outbox dashboard unique index is scoped to the single-guild MVP
   (documented in the migration and schema: multi-guild would need a
   `guild_id` column).
+- **Kernel publisher lock vs literal R2-001 stale takeover (P0-R22,
+  owner decision pending):** the P0-R19 flock denies takeover of a
+  suspended live holder, which the literal R2-001.2/1.7 resumed-owner
+  test requires. Documented in full in `docs/lock-deviation.md` —
+  availability tradeoff, operator recovery (proven termination only),
+  shared stable inode assumption, and a proposed revised acceptance
+  test. The lock is not weakened to satisfy the old test literally.
+  This is a deviation from the addendum's letter, not from its intent
+  (at most one publisher), and it needs the Product Owner's explicit
+  approval.
 
 ## Corrective actions — Independent Technical Review, Nov 30, 2026
 
@@ -563,6 +573,96 @@ after push.
 - Independent source-level review of security controls and specification
   conformance — sanitized source archive to be submitted with this
   report (see the corrective-action summary).
+
+## Corrective actions — Issue 4 (P0-R20–R22), Dec 2, 2026
+
+Independent Technical Review Issue 4 (GitHub issue #4, reviewer Rune,
+baseline `17f4384`; static review only, no independent execution of new
+tests). Issues 1, 2 and 3 remain open. Scope was Phase 0 corrective
+work only — no schema changes, no new commands, no Twitch
+functionality, no Phase 1 work. Migration 001 was not edited. No
+workflow files changed in this round.
+
+- **P0-R20 (medium) — Exhaustive schema conformance.**
+  `test/integration/migration.test.ts` now asserts the frozen definition
+  exactly for all 13 tables: every column (name, type, nullability,
+  default, PK position), every CHECK (asserted against the stored table
+  SQL, since CHECKs are invisible to `PRAGMA table_info`), every index
+  including SQLite autoindexes and partial-index predicates, and every
+  foreign key (table, column, target, `ON DELETE`). The expected schema
+  is written by hand from `docs/schema.md` and does not import the
+  migration. Migration bookkeeping is accounted for explicitly:
+  `schema_migrations` has the exact shape and one row (version 1,
+  `001_initial`, real timestamp), and `sqlite_sequence` (created by
+  AUTOINCREMENT) is identified as SQLite bookkeeping, not a schema
+  table. The old publications test repeated the same idempotency key
+  when testing (type, stream) uniqueness, so the UNIQUE violation
+  could have come from either constraint; it is now two tests — same
+  (type, stream) with distinct keys (partial index only), and same key
+  with a different type and NULL stream (idempotency_key only).
+- **P0-R21 (medium) — Backup preflight and status.** New
+  `src/core/backup.ts`; `src/scripts/backup.ts` is now a thin CLI
+  wrapper around it. Preflight verifies writability AND free space
+  before writing: at least twice the database + WAL size, with a 10
+  MiB floor, fail-closed when free space cannot be determined
+  (`statfsSync`). Every run persists a nonsecret outcome to
+  `backup-status.json` in the backup directory (filename and reason
+  codes only, no absolute paths) and logs fatal on failure; the bot
+  reads that file on each `/status` call and reports the last backup
+  (`none yet` / `ok (<file>)` / `FAILED at <time> (<reason>)`). A
+  failed run removes its staging file and preserves the previous
+  verified backup; rotation (last 7) runs only after a successful
+  integrity check. Tests in `test/integration/backup.test.ts` (16
+  tests): preflight pass / unwritable destination / insufficient space
+  / statfs failure / required-space rule; successful WAL-safe backup
+  with row counts matching the source; restore into a clean directory
+  (the Spec §9 restore drill in test form); integrity failure and
+  preflight failure both preserving the previous backup; rotation
+  keeping the last 7; status round-trip and corrupt/missing status
+  returning null; `/status` backup line for none / success / failure.
+  `docs/backup-and-restore.md` documents the volume persistence test,
+  the restore procedure (including the R2-006 tombstone re-application
+  step), and the confirmed phase boundaries: scheduling is an
+  operator/host concern (no in-bot backup scheduler), there is no
+  restore command in the bot, and pre-migration backups / rollback
+  rehearsal are deploy procedures (Spec §10).
+- **P0-R22 (documentation / owner decision) — Kernel lock deviation.**
+  `docs/lock-deviation.md` records the deliberate difference between
+  R2-001's literal stale-takeover requirement and the P0-R19 flock:
+  a suspended live holder keeps its lock, so takeover is denied until
+  the holder dies or is terminated. The document states the
+  availability tradeoff (automatic failover after a hang is lost; two
+  publishers are impossible by construction), operator recovery
+  (proven termination only — never delete/rename the lock file), the
+  shared stable inode assumption (same host kernel / Docker named
+  volume on the local driver; NFS unverified), and a proposed revised
+  acceptance test (paused owner denies contender; death permits
+  acquisition; resumed owner cannot publish after epoch loss), each
+  leg already covered by existing tests. DB epoch fencing is retained
+  unchanged. **Owner approval is required for the deviation; the lock
+  is not weakened to satisfy the old test literally.**
+
+**Corrective-action verification (developer-reported, run locally
+Dec 2, 2026):** `npm test` — 13 test files, 106 tests, 106 passed
+(87 after P0-R19, +3 for P0-R20, +16 for P0-R21). `npm run build`,
+`npm run typecheck`, `npm run lint`, `npm run format` — all pass.
+`npm audit` could not be run in this environment (sandbox registry
+returns 403 `policy_denied`); the audit gate is observed in CI instead.
+
+**Corrective commit:** (to be recorded after push). No workflow files
+were changed in this round; the CI run on that commit is to be
+confirmed after push.
+
+**Outstanding verification (reviewer / Product Owner):**
+
+- Owner decision on the P0-R22 kernel-lock deviation (approve the
+  deviation and the revised acceptance test, or direct a rework).
+- Independent source-level review of the corrective package —
+  sanitized source archive to be submitted with this report (see the
+  corrective-action summary).
+- Corrected runtime re-check of the P0-R19 build on the Product Owner's
+  PC (criterion 7), now including a `/status` run showing the new
+  "Last backup" line.
 
 ## Non-administrator /status test — instructions for the Product Owner
 

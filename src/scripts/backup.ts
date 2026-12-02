@@ -1,66 +1,27 @@
-import { mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { loadEnv } from '../config/env.js';
+import { runBackup } from '../core/backup.js';
 import { getLogger } from '../core/logger.js';
-import { backupDatabaseSync, checkIntegrity, openDatabase } from '../db/connection.js';
 
 /**
- * Nightly WAL-safe backup (Spec §10, T1). Uses VACUUM INTO (one of the two
- * permitted methods). Verifies writability before writing, runs
- * PRAGMA integrity_check on the result, and only then moves it into the
- * rotation (last 7). A failed check keeps the previous backup and fails
- * loudly. Never a raw copy of the live file.
+ * Nightly WAL-safe backup (Spec §10, T1; R2-008.3). Thin CLI wrapper
+ * around `src/core/backup.ts`, which does the work and is unit-tested.
  *
  * Usage: DATABASE_PATH=... BACKUP_DIR=/backups node dist/scripts/backup.js
  * The backup directory is a dedicated volume mounted at /backups (R2-008),
- * separate from the data volume and the container layer.
+ * separate from the data volume and the container layer. Exit 0 on
+ * success, 1 on any failure; the failure is also logged at fatal level
+ * and persisted to `backup-status.json` in the backup directory, which
+ * /status reports. A failed run keeps the previous verified backup.
+ *
+ * Scheduling is an operator/host concern (cron / systemd timer / one-off
+ * container) — see docs/backup-and-restore.md.
  */
 function main(): void {
   const env = loadEnv();
   const logger = getLogger();
-  const backupDir = env.BACKUP_DIR;
-  mkdirSync(backupDir, { recursive: true });
-
-  // Writability check before writing (R2-008.3).
-  const probe = join(backupDir, '.write-test');
-  try {
-    writeFileSync(probe, 'ok');
-    rmSync(probe, { force: true });
-  } catch (error) {
-    logger.fatal({ backupDir, error }, 'backup directory is not writable; backup aborted');
+  const outcome = runBackup(env.DATABASE_PATH, env.BACKUP_DIR, logger);
+  if (outcome.outcome === 'failure') {
     process.exit(1);
-  }
-
-  const db = openDatabase(env.DATABASE_PATH, logger);
-  try {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const staging = join(backupDir, `saber-lounge-${stamp}.db.tmp`);
-    const finalPath = join(backupDir, `saber-lounge-${stamp}.db`);
-    backupDatabaseSync(db, staging);
-    const staged = openDatabase(staging, logger);
-    try {
-      if (!checkIntegrity(staged)) {
-        logger.fatal({ staging }, 'backup integrity check failed; keeping previous backup');
-        rmSync(staging, { force: true });
-        process.exit(1);
-      }
-    } finally {
-      staged.close();
-    }
-    renameSync(staging, finalPath);
-    logger.info({ finalPath }, 'backup complete');
-
-    // Rotation: keep the last 7 (Spec §7).
-    const backups = readdirSync(backupDir)
-      .filter((name) => name.startsWith('saber-lounge-') && name.endsWith('.db'))
-      .map((name) => ({ name, mtime: statSync(join(backupDir, name)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-    for (const old of backups.slice(7)) {
-      rmSync(join(backupDir, old.name), { force: true });
-      logger.info({ file: old.name }, 'rotated old backup');
-    }
-  } finally {
-    db.close();
   }
 }
 

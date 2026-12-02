@@ -10,10 +10,14 @@ import {
   type ChatInputCommandInteraction,
 } from 'discord.js';
 import type { Logger } from '../core/logger.js';
+import type { BackupOutcome } from '../core/backup.js';
 import { EVENTSUB_STATE } from '../twitch/eventsub.js';
 
 /** Runtime state reported by /status. Last dashboard update / last event are
- * honestly `null` in Phase 0 — no dashboard or EventSub exists yet. */
+ * honestly `null` in Phase 0 — no dashboard or EventSub exists yet. The
+ * last backup is read from the durable `backup-status.json` the backup
+ * job writes (P0-R21, R2-008.3); `null` means no backup run has reported
+ * an outcome yet — never a guess. */
 export interface BotStatus {
   instanceId: string;
   startedAt: number;
@@ -22,6 +26,7 @@ export interface BotStatus {
   lockEpoch: number | null;
   lastDashboardUpdate: number | null;
   lastEventReceived: number | null;
+  lastBackup: BackupOutcome | null;
 }
 
 export const STATUS_COMMAND = new SlashCommandBuilder()
@@ -29,8 +34,14 @@ export const STATUS_COMMAND = new SlashCommandBuilder()
   .setDescription('Bot health: uptime, Discord and EventSub state, last dashboard update.')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild);
 
-function formatStatus(status: BotStatus, now = Date.now()): string {
+export function formatStatus(status: BotStatus, now = Date.now()): string {
   const uptimeSeconds = Math.floor((now - status.startedAt) / 1000);
+  const lastBackup =
+    status.lastBackup === null
+      ? 'none yet'
+      : status.lastBackup.outcome === 'success'
+        ? `${new Date(status.lastBackup.at).toISOString()} ok (${status.lastBackup.backupFile ?? 'unknown file'})`
+        : `FAILED at ${new Date(status.lastBackup.at).toISOString()} (${status.lastBackup.reason ?? 'unknown reason'})`;
   const lines = [
     'Saber Lounge Bot — status (Phase 0 skeleton)',
     `Uptime: ${uptimeSeconds}s`,
@@ -39,6 +50,7 @@ function formatStatus(status: BotStatus, now = Date.now()): string {
     `Instance lock: ${status.lockOwned ? `owned (epoch ${String(status.lockEpoch)})` : 'NOT owned'}`,
     `Last dashboard update: ${status.lastDashboardUpdate === null ? 'none yet' : new Date(status.lastDashboardUpdate).toISOString()}`,
     `Last event received: ${status.lastEventReceived === null ? 'none yet' : new Date(status.lastEventReceived).toISOString()}`,
+    `Last backup: ${lastBackup}`,
   ];
   return lines.join('\n');
 }

@@ -44,15 +44,15 @@ required and optional clearly separated.
 
 ## Commands
 
-| Command             | Purpose                                           |
-| ------------------- | ------------------------------------------------- |
-| `npm run dev`       | Run with watch-and-restart (tsx)                  |
-| `npm run build`     | Compile TypeScript to `dist/`                     |
-| `npm run typecheck` | `tsc --noEmit`                                    |
-| `npm run lint`      | ESLint over `src/` and `test/`                    |
-| `npm test`          | Full Vitest suite (unit + integration + recovery) |
-| `npm run backup`    | WAL-safe backup (VACUUM INTO) to `BACKUP_DIR`     |
-| `npm start`         | Run the compiled bot                              |
+| Command             | Purpose                                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`       | Run with watch-and-restart (tsx)                                                                                                                              |
+| `npm run build`     | Compile TypeScript to `dist/`                                                                                                                                 |
+| `npm run typecheck` | `tsc --noEmit`                                                                                                                                                |
+| `npm run lint`      | ESLint over `src/` and `test/`                                                                                                                                |
+| `npm test`          | Full Vitest suite (unit + integration + recovery)                                                                                                             |
+| `npm run backup`    | WAL-safe backup (VACUUM INTO) to `BACKUP_DIR`, with preflight (writability + free space) and a durable outcome in `backup-status.json`, reported by `/status` |
+| `npm start`         | Run the compiled bot                                                                                                                                          |
 
 ## Discord
 

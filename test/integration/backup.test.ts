@@ -1,0 +1,330 @@
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { migrate } from '../../src/db/migrations/index.js';
+import { checkIntegrity, openDatabase } from '../../src/db/connection.js';
+import {
+  BACKUP_STATUS_FILENAME,
+  checkPreflight,
+  readBackupStatus,
+  requiredFreeSpace,
+  runBackup,
+  verifyBackupFile,
+  writeBackupStatus,
+  type BackupOutcome,
+} from '../../src/core/backup.js';
+import { formatStatus, type BotStatus } from '../../src/discord/client.js';
+import { testLogger } from '../helpers.js';
+
+function tempDir(): string {
+  return mkdtempSync(join(tmpdir(), 'gremlin-backup-test-'));
+}
+
+/** A small real file database with rows, so backup/restore can be compared. */
+function buildSourceDb(dir: string): { dbPath: string; settingsRows: number } {
+  const dbPath = join(dir, 'source.db');
+  const db = openDatabase(dbPath, testLogger);
+  migrate(db, testLogger);
+  db.prepare(
+    "INSERT INTO settings (key, value, updated_at, updated_by) VALUES ('branding.name', '\"Saber Lounge\"', 0, '333333333333333333')",
+  ).run();
+  db.prepare(
+    "INSERT INTO schedule_slots (weekday, local_time, title, created_at, updated_at) VALUES (0, '19:00', 'Mon stream', 0, 0)",
+  ).run();
+  const settingsRows = (db.prepare('SELECT COUNT(*) AS n FROM settings').get() as { n: number }).n;
+  db.close();
+  return { dbPath, settingsRows };
+}
+
+function seedBackup(backupDir: string, name: string, mtimeMs: number): string {
+  const path = join(backupDir, name);
+  writeFileSync(path, 'seeded-backup');
+  const at = new Date(mtimeMs);
+  // Set mtime so rotation ordering is deterministic.
+  utimesSync(path, at, at);
+  return path;
+}
+
+function listBackupFiles(backupDir: string): string[] {
+  return readdirSync(backupDir)
+    .filter((name) => name.startsWith('saber-lounge-') && name.endsWith('.db'))
+    .sort();
+}
+
+const BASE_STATUS: BotStatus = {
+  instanceId: 'test-instance',
+  startedAt: Date.now() - 30_000,
+  discordConnected: true,
+  lockOwned: true,
+  lockEpoch: 1,
+  lastDashboardUpdate: null,
+  lastEventReceived: null,
+  lastBackup: null,
+};
+
+describe('backup preflight (P0-R21, R2-008.3)', () => {
+  it('passes on a writable directory with enough free space', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    const result = checkPreflight(backupDir, dbPath);
+    expect(result.ok).toBe(true);
+    expect(result.freeBytes).toBeGreaterThan(0);
+    expect(result.requiredBytes).toBeGreaterThan(0);
+    expect(result.freeBytes).toBeGreaterThanOrEqual(result.requiredBytes ?? 0);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('fails closed when the backup directory cannot be created (path is a file)', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    // The backup "directory" is an existing file: mkdir cannot create it.
+    // (A chmod-based unwritable test would not prove anything here — the
+    // test runner may run as root, which bypasses permission bits.)
+    const filePath = join(dir, 'not-a-directory');
+    writeFileSync(filePath, 'x');
+    const result = checkPreflight(filePath, dbPath);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('backup-dir-not-writable');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('fails on insufficient free space (injected statfs)', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    const result = checkPreflight(backupDir, dbPath, () => ({ bavail: 1, bsize: 4096 }));
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('insufficient-free-space');
+    expect(result.freeBytes).toBe(4096);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('fails closed when free space cannot be determined (statfs throws)', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    const result = checkPreflight(backupDir, dbPath, () => {
+      throw new Error('statfs unavailable');
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('free-space-check-failed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('requires twice the database+WAL size, with a 10 MiB floor', () => {
+    expect(requiredFreeSpace(0, 0)).toBe(10 * 1024 * 1024);
+    expect(requiredFreeSpace(1024, 0)).toBe(10 * 1024 * 1024);
+    expect(requiredFreeSpace(8 * 1024 * 1024, 0)).toBe(16 * 1024 * 1024);
+    expect(requiredFreeSpace(1024, 2048)).toBe(10 * 1024 * 1024);
+  });
+});
+
+describe('backup run, integrity, rotation and preservation (P0-R21)', () => {
+  it('produces a WAL-safe backup whose contents match the source, and writes a success status', () => {
+    const dir = tempDir();
+    const { dbPath, settingsRows } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    const outcome = runBackup(dbPath, backupDir, testLogger);
+    expect(outcome.outcome).toBe('success');
+    expect(outcome.reason).toBeNull();
+    expect(outcome.backupFile).toMatch(/^saber-lounge-.*\.db$/);
+    expect(outcome.backupFile).not.toContain('/');
+    const files = listBackupFiles(backupDir);
+    expect(files).toHaveLength(1);
+    const backupPath = join(backupDir, files[0] as string);
+    const restored = openDatabase(backupPath, testLogger);
+    expect(checkIntegrity(restored)).toBe(true);
+    const rows = (restored.prepare('SELECT COUNT(*) AS n FROM settings').get() as { n: number }).n;
+    expect(rows).toBe(settingsRows);
+    restored.close();
+    // No staging file left behind.
+    expect(readdirSync(backupDir).some((name) => name.endsWith('.tmp'))).toBe(false);
+    // Durable status: success, filename only, no absolute path anywhere.
+    const status = readBackupStatus(backupDir);
+    expect(status?.outcome).toBe('success');
+    expect(status?.backupFile).toBe(files[0]);
+    expect(JSON.stringify(status)).not.toContain(dir);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('restores into a clean directory: integrity passes and row counts match (Spec §9 restore drill)', () => {
+    const dir = tempDir();
+    const { dbPath, settingsRows } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    const outcome = runBackup(dbPath, backupDir, testLogger);
+    expect(outcome.outcome).toBe('success');
+    const backupPath = join(backupDir, outcome.backupFile as string);
+    // Restore = copy the backup file into a clean directory and open it.
+    const restoreDir = join(dir, 'restored');
+    mkdirSync(restoreDir, { recursive: true });
+    const restoredPath = join(restoreDir, 'saber-lounge.db');
+    copyFileSync(backupPath, restoredPath);
+    const restored = openDatabase(restoredPath, testLogger);
+    expect(checkIntegrity(restored)).toBe(true);
+    expect((restored.prepare('SELECT COUNT(*) AS n FROM settings').get() as { n: number }).n).toBe(
+      settingsRows,
+    );
+    expect(
+      (restored.prepare('SELECT COUNT(*) AS n FROM schedule_slots').get() as { n: number }).n,
+    ).toBe(1);
+    restored.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('integrity failure keeps the previous verified backup, removes staging, and records failure', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    const previous = seedBackup(backupDir, 'saber-lounge-2026-01-01.db', 1_700_000_000_000);
+    const outcome = runBackup(dbPath, backupDir, testLogger, { verify: () => false });
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('integrity-check-failed');
+    expect(existsSync(previous)).toBe(true);
+    expect(listBackupFiles(backupDir)).toEqual(['saber-lounge-2026-01-01.db']);
+    expect(readdirSync(backupDir).some((name) => name.endsWith('.tmp'))).toBe(false);
+    const status = readBackupStatus(backupDir);
+    expect(status?.outcome).toBe('failure');
+    expect(status?.reason).toBe('integrity-check-failed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('preflight failure preserves the previous backup and writes a failure status', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    const previous = seedBackup(backupDir, 'saber-lounge-2026-01-01.db', 1_700_000_000_000);
+    const outcome = runBackup(dbPath, backupDir, testLogger, {
+      statfs: () => ({ bavail: 1, bsize: 4096 }),
+    });
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('insufficient-free-space');
+    expect(existsSync(previous)).toBe(true);
+    expect(listBackupFiles(backupDir)).toEqual(['saber-lounge-2026-01-01.db']);
+    const status = readBackupStatus(backupDir);
+    expect(status?.outcome).toBe('failure');
+    expect(status?.reason).toBe('insufficient-free-space');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('rotation keeps the last 7 backups and drops older ones', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    const base = 1_700_000_000_000;
+    for (let i = 0; i < 9; i++) {
+      seedBackup(backupDir, `saber-lounge-2026-01-0${i + 1}.db`, base + i * 86_400_000);
+    }
+    const outcome = runBackup(dbPath, backupDir, testLogger);
+    expect(outcome.outcome).toBe('success');
+    const remaining = listBackupFiles(backupDir);
+    expect(remaining).toHaveLength(7);
+    expect(remaining).toContain(outcome.backupFile as string);
+    // The two oldest seeded backups are gone.
+    expect(remaining).not.toContain('saber-lounge-2026-01-01.db');
+    expect(remaining).not.toContain('saber-lounge-2026-01-02.db');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('verifyBackupFile rejects a corrupt file instead of throwing', () => {
+    const dir = tempDir();
+    const garbage = join(dir, 'garbage.db');
+    writeFileSync(garbage, 'this is not a sqlite database');
+    // A garbage file has no valid SQLite header: integrity_check throws
+    // inside better-sqlite3, and verifyBackupFile must surface that as
+    // false, not throw.
+    expect(verifyBackupFile(garbage, testLogger)).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('backup status file (P0-R21)', () => {
+  it('round-trips through write/read and is nonsecret', () => {
+    const dir = tempDir();
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    const outcome: BackupOutcome = {
+      outcome: 'success',
+      at: 1_790_000_000_000,
+      backupFile: 'saber-lounge-2026-12-02.db',
+      reason: null,
+      dbBytes: 12345,
+      freeBytes: 999_999_999,
+      requiredBytes: 10 * 1024 * 1024,
+    };
+    expect(writeBackupStatus(backupDir, outcome, testLogger)).toBe(true);
+    expect(readBackupStatus(backupDir)).toEqual(outcome);
+    expect(existsSync(join(backupDir, BACKUP_STATUS_FILENAME))).toBe(true);
+    // No absolute path, no secret material in the persisted file.
+    expect(readFileSync(join(backupDir, BACKUP_STATUS_FILENAME), 'utf8')).not.toContain(dir);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('returns null for a missing or corrupt status file', () => {
+    const dir = tempDir();
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    expect(readBackupStatus(backupDir)).toBeNull();
+    writeFileSync(join(backupDir, BACKUP_STATUS_FILENAME), '{not json');
+    expect(readBackupStatus(backupDir)).toBeNull();
+    writeFileSync(join(backupDir, BACKUP_STATUS_FILENAME), '{"outcome":"maybe","at":1}');
+    expect(readBackupStatus(backupDir)).toBeNull();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('backup line in /status (P0-R21, R2-008.3)', () => {
+  it('reports none yet when no backup run has reported', () => {
+    expect(formatStatus(BASE_STATUS)).toContain('Last backup: none yet');
+  });
+
+  it('reports a successful backup with its timestamp and filename', () => {
+    const status: BotStatus = {
+      ...BASE_STATUS,
+      lastBackup: {
+        outcome: 'success',
+        at: 1_790_000_000_000,
+        backupFile: 'saber-lounge-2026-12-02.db',
+        reason: null,
+        dbBytes: 12345,
+        freeBytes: 999_999_999,
+        requiredBytes: 10 * 1024 * 1024,
+      },
+    };
+    const text = formatStatus(status);
+    expect(text).toContain('Last backup:');
+    expect(text).toContain('ok (saber-lounge-2026-12-02.db)');
+    expect(text).not.toContain('FAILED');
+  });
+
+  it('reports a failed backup loudly, with its reason', () => {
+    const status: BotStatus = {
+      ...BASE_STATUS,
+      lastBackup: {
+        outcome: 'failure',
+        at: 1_790_000_000_000,
+        backupFile: null,
+        reason: 'insufficient-free-space',
+        dbBytes: 12345,
+        freeBytes: 4096,
+        requiredBytes: 10 * 1024 * 1024,
+      },
+    };
+    expect(formatStatus(status)).toContain('Last backup: FAILED at');
+    expect(formatStatus(status)).toContain('insufficient-free-space');
+  });
+});
