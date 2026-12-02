@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   canUseStatus,
   createDiscordClient,
+  formatStatus,
   handleStatus,
   type BotStatus,
 } from '../../src/discord/client.js';
@@ -23,6 +24,7 @@ const STATUS: BotStatus = {
   lastDashboardUpdate: null,
   lastEventReceived: null,
   lastBackup: { state: 'never-run' },
+  dashboardJobs: { pending: 0, needsReview: 0, dead: 0 },
 };
 
 function recordingLogger(): { logger: Logger; warns: unknown[][] } {
@@ -206,5 +208,23 @@ describe('connection transitions — reconnect/resume restores connected state (
       'connected:clientReady',
     ]);
     client.destroy();
+  });
+});
+
+describe('formatStatus — dashboard state (Slice 3, P1-17)', () => {
+  it('reports the real last dashboard update and stuck-job counts', () => {
+    const rendered = formatStatus({
+      ...STATUS,
+      lastDashboardUpdate: Date.UTC(2026, 11, 7, 17, 0),
+      dashboardJobs: { pending: 1, needsReview: 2, dead: 0 },
+    });
+    expect(rendered).toContain('Last dashboard update: 2026-12-07T17:00:00.000Z');
+    expect(rendered).toContain('Dashboard jobs: 1 pending · 2 need review · 0 dead');
+  });
+
+  it('reports no dashboard update yet and no stuck jobs', () => {
+    const rendered = formatStatus(STATUS);
+    expect(rendered).toContain('Last dashboard update: none yet');
+    expect(rendered).toContain('Dashboard jobs: 0 pending · 0 need review · 0 dead');
   });
 });

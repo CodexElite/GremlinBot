@@ -47,4 +47,21 @@ export class DashboardStateRepository {
         update.lastRenderedAt ?? null,
       );
   }
+
+  /**
+   * Clear the stored message identity (rebuild, Slice 3): the old
+   * message is confirmed deleted, so the stored ID and hash must not
+   * outlive it — otherwise the next cycle would fetch a deleted ID
+   * instead of recovering. The channel is kept as a record of where
+   * the dashboard was.
+   */
+  clearMessage(guildId: string): void {
+    this.db
+      .prepare(
+        `UPDATE dashboard_state
+         SET message_id = NULL, last_payload_hash = NULL, last_rendered_at = NULL
+         WHERE guild_id = ?`,
+      )
+      .run(guildId);
+  }
 }

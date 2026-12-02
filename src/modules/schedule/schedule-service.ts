@@ -92,12 +92,32 @@ export class ScheduleService {
       clock: Clock;
       logger: Logger;
       guildId: string;
+      /**
+       * Slice 3: called after a dashboard-edit job is enqueued (still
+       * inside the mutation transaction) so the dispatcher can wake
+       * immediately (D-P1-02). The dispatcher's poll yields a
+       * microtask first, so it cannot read the outbox until this
+       * transaction commits. Optional — the 2 s poll covers the job
+       * even without a wake.
+       */
+      notifyDashboardEdit?: () => void;
     },
   ) {
     // The dashboard-state repository is part of the Slice 1 surface even
     // though its lifecycle is Slice 3; keep the reference so the wiring
     // is complete and the repository is exercised by tests.
     void this.deps.dashboardState;
+  }
+
+  /**
+   * Slice 3: attach the dispatcher wake after construction. The
+   * dispatcher needs the lifecycle, which needs this service — the
+   * wake callback is the late-bound link in that cycle (see
+   * `src/index.ts`). The 2 s poll covers the job even if no listener
+   * is attached.
+   */
+  setDashboardEditListener(notify: () => void): void {
+    this.deps.notifyDashboardEdit = notify;
   }
 
   private inTransaction<T>(fn: () => T): T {
@@ -142,6 +162,7 @@ export class ScheduleService {
 
   private enqueueDashboardEdit(reason: string, now: number): void {
     this.deps.outbox.enqueueDashboardEdit(this.deps.guildId, reason, now);
+    this.deps.notifyDashboardEdit?.();
   }
 
   // ---- Templates ----

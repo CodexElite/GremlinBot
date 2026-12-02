@@ -13,12 +13,15 @@ import type { Logger } from '../core/logger.js';
 import type { BackupStatusRead } from '../core/backup.js';
 import { EVENTSUB_STATE } from '../twitch/eventsub.js';
 
-/** Runtime state reported by /status. Last dashboard update / last event are
- * honestly `null` in Phase 0 — no dashboard or EventSub exists yet. The
- * last backup is read from the durable `backup-status.json` beside the
- * database on the data volume (P0-R23, R2-008.3); the read distinguishes
- * never-run, corrupt and unavailable from a recorded outcome, so /status
- * never presents a stale success as current. */
+/** Runtime state reported by /status. Last dashboard update is the
+ * real `last_rendered_at` from `dashboard_state` (Slice 3, P1-17);
+ * dashboard job counts surface stuck jobs (needs_review / dead)
+ * instead of silently queuing them. The last backup is read from the
+ * durable `backup-status.json` beside the database on the data volume
+ * (P0-R23, R2-008.3); the read distinguishes never-run, corrupt and
+ * unavailable from a recorded outcome, so /status never presents a
+ * stale success as current. Last event is still honestly `null` —
+ * EventSub is Phase 2. */
 export interface BotStatus {
   instanceId: string;
   startedAt: number;
@@ -28,6 +31,7 @@ export interface BotStatus {
   lastDashboardUpdate: number | null;
   lastEventReceived: number | null;
   lastBackup: BackupStatusRead;
+  dashboardJobs: { pending: number; needsReview: number; dead: number };
 }
 
 export const STATUS_COMMAND = new SlashCommandBuilder()
@@ -51,12 +55,13 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
             ? `${new Date(status.lastBackup.outcome.at).toISOString()} ok (${status.lastBackup.outcome.backupFile ?? 'unknown file'})`
             : `FAILED at ${new Date(status.lastBackup.outcome.at).toISOString()} (${status.lastBackup.outcome.reason ?? 'unknown reason'})`;
   const lines = [
-    'Saber Lounge Bot — status (Phase 0 skeleton)',
+    'Saber Lounge Bot — status',
     `Uptime: ${uptimeSeconds}s`,
     `Discord: ${status.discordConnected ? 'connected' : 'disconnected'}`,
     `EventSub: ${EVENTSUB_STATE} (Phase 2)`,
     `Instance lock: ${status.lockOwned ? `owned (epoch ${String(status.lockEpoch)})` : 'NOT owned'}`,
     `Last dashboard update: ${status.lastDashboardUpdate === null ? 'none yet' : new Date(status.lastDashboardUpdate).toISOString()}`,
+    `Dashboard jobs: ${status.dashboardJobs.pending} pending · ${status.dashboardJobs.needsReview} need review · ${status.dashboardJobs.dead} dead`,
     `Last event received: ${status.lastEventReceived === null ? 'none yet' : new Date(status.lastEventReceived).toISOString()}`,
     `Last backup: ${lastBackup}`,
   ];

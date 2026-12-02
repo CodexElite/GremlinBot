@@ -1,5 +1,5 @@
 /**
- * Dashboard module (Phase 1, Slice 2). The payload builder is pure:
+ * Dashboard module (Phase 1, Slice 3). The payload builder is pure:
  * DB state in, canonical payload + hash out. Slice 3 owns the lifecycle
  * (post / edit / recreate) and the dashboard-edit dispatcher; Slice 4
  * owns the admin commands.
@@ -19,3 +19,22 @@ export {
   type DashboardRenderInput,
   type LinkDiagnostic,
 } from './payload.js';
+export {
+  isDashboardMessage,
+  sortCandidatesNewestFirst,
+  type DashboardMessageLike,
+} from './identity.js';
+export {
+  DashboardDispatcher,
+  type DashboardDispatcherDeps,
+  type DashboardJobCounts,
+} from './dispatcher.js';
+export {
+  DashboardLifecycle,
+  type ChangeChannelResult,
+  type DashboardAction,
+  type DashboardActor,
+  type DashboardLifecycleDeps,
+  type DashboardScheduleRead,
+  type EnsureResult,
+} from './lifecycle.js';

@@ -16,16 +16,22 @@ import { ScheduleInstancesRepository } from './db/repositories/schedule-instance
 import { ScheduleSlotsRepository } from './db/repositories/schedule-slots-repository.js';
 import { SettingsRepository } from './db/repositories/settings-repository.js';
 import { createDiscordClient, registerStatusCommand, type BotStatus } from './discord/client.js';
+import { DiscordDashboardGateway } from './discord/gateway.js';
 import { backupStatusDir, readBackupStatus } from './core/backup.js';
 import { systemClock } from './core/clock.js';
+import { DashboardDispatcher } from './modules/dashboard/dispatcher.js';
+import { DashboardLifecycle } from './modules/dashboard/lifecycle.js';
 import { ScheduleService } from './modules/schedule/schedule-service.js';
 
 /**
- * Phase 0 entry point — skeleton only (Spec §11).
+ * Entry point (Phase 1, Slice 3: schedule domain + dashboard
+ * lifecycle/dispatch; Spec §11).
  * Boot order: env → logging → database + migration 001 → settings registry
  * validation → OS publisher lock → DB instance lock → health/scheduler →
- * Discord login. Any failure before Discord login exits non-zero with a
- * plain-language log line; the bot never starts half-configured.
+ * Discord client → dashboard gateway/lifecycle/dispatcher → schedule
+ * service → scheduler jobs → Discord login → startup reattach. Any
+ * failure before Discord login exits non-zero with a plain-language
+ * log line; the bot never starts half-configured.
  *
  * P0-R18: shutdown state is initialized BEFORE any timer is registered
  * and before any awaited login. A `ShutdownManager` is created at the
@@ -50,6 +56,7 @@ async function main(): Promise<void> {
   let scheduler: Scheduler | undefined;
   let health: HealthSignalWriter | undefined;
   let client: ReturnType<typeof createDiscordClient> | undefined;
+  let dispatcher: DashboardDispatcher | undefined;
   let discordConnected = false;
 
   const writeHealth = (fatal = false): void => {
@@ -71,6 +78,7 @@ async function main(): Promise<void> {
     markLost: (reason) => instanceLock?.markLost(reason),
     writeFatalHealth: () => writeHealth(true),
     steps: [
+      { name: 'dashboard-dispatcher', run: () => dispatcher?.stop() },
       { name: 'scheduler', run: () => scheduler?.stop() },
       { name: 'discord-client', run: () => client?.destroy() },
       { name: 'instance-lock', run: () => instanceLock?.release() },
@@ -106,6 +114,14 @@ async function main(): Promise<void> {
       logger,
     );
     // Registry validation runs in the constructor (fail-closed).
+
+    // Repositories shared by the schedule service, the dashboard
+    // lifecycle/dispatcher, and /status — one instance each.
+    const auditRepository = new AuditRepository(db);
+    const slotsRepository = new ScheduleSlotsRepository(db);
+    const instancesRepository = new ScheduleInstancesRepository(db);
+    const dashboardStateRepository = new DashboardStateRepository(db);
+    const outboxRepository = new OutboxRepository(db);
 
     // OS-level exclusive publisher lock (final-review criterion) — before the
     // DB lock, so a second process on this host is stopped even before it
@@ -145,7 +161,10 @@ async function main(): Promise<void> {
       discordConnected: shutdownManager.isShuttingDown ? false : discordConnected,
       lockOwned: shutdownManager.isShuttingDown ? false : (instanceLock?.isOwner ?? false),
       lockEpoch: instanceLock?.ownershipEpoch ?? null,
-      lastDashboardUpdate: null,
+      // Slice 3 (P1-17): the real last dashboard update, from the
+      // persisted state — never a placeholder once a dashboard exists.
+      lastDashboardUpdate:
+        dashboardStateRepository.get(env.DISCORD_GUILD_ID)?.last_rendered_at ?? null,
       lastEventReceived: null,
       // P0-R23: the backup job's durable outcome, read fresh on each
       // /status call from the status file beside the database on the
@@ -154,7 +173,78 @@ async function main(): Promise<void> {
       // readBackupStatus never throws; never-run / corrupt / unavailable
       // are reported as such, never as a success.
       lastBackup: readBackupStatus(backupStatusDir(env.DATABASE_PATH)),
+      dashboardJobs: dispatcher?.getJobCounts() ?? { pending: 0, needsReview: 0, dead: 0 },
     });
+
+    // The Discord client is created before the dashboard objects:
+    // the gateway sends through the client's REST API.
+    client = createDiscordClient({
+      token: env.DISCORD_TOKEN,
+      clientId: env.DISCORD_CLIENT_ID,
+      guildId: env.DISCORD_GUILD_ID,
+      logger,
+      getStatus,
+      // P0-R14: every connection transition updates /status and health —
+      // initial ready, shard ready, and gateway resume all restore the
+      // connected flag; disconnect/reconnecting clear it.
+      onDiscordConnected: () => {
+        discordConnected = true;
+        writeHealth();
+      },
+      onDiscordDisconnected: () => {
+        discordConnected = false;
+        writeHealth();
+      },
+    });
+
+    // Phase 1, Slice 3: dashboard lifecycle + dashboard-edit dispatch.
+    // The lifecycle needs the schedule service (render input), the
+    // dispatcher needs the lifecycle, and the schedule service wakes
+    // the dispatcher on enqueue — the wake callback is the late-bound
+    // link in that cycle, attached after construction.
+    const scheduleService = new ScheduleService(db, {
+      slots: slotsRepository,
+      instances: instancesRepository,
+      dashboardState: dashboardStateRepository,
+      outbox: outboxRepository,
+      audit: auditRepository,
+      settings: settingsService,
+      clock: systemClock,
+      logger,
+      guildId: env.DISCORD_GUILD_ID,
+    });
+    const lifecycle = new DashboardLifecycle({
+      dashboardState: dashboardStateRepository,
+      audit: auditRepository,
+      settings: settingsService,
+      schedule: scheduleService,
+      gateway: new DiscordDashboardGateway(client),
+      lock: instanceLock,
+      clock: systemClock,
+      logger,
+      guildId: env.DISCORD_GUILD_ID,
+    });
+    dispatcher = new DashboardDispatcher({
+      lifecycle,
+      outbox: outboxRepository,
+      audit: auditRepository,
+      lock: instanceLock,
+      clock: systemClock,
+      logger,
+      // Terminal ownership loss (P1-19): stop publishing and shut
+      // down, like the heartbeat loss path.
+      onOwnershipLost: (detail) => {
+        logger.error(
+          { jobId: detail.jobId, reason: detail.reason },
+          'dashboard dispatcher lost ownership; shutting down',
+        );
+        void shutdownManager.shutdown('lock-lost', true);
+      },
+    });
+    scheduleService.setDashboardEditListener(() => dispatcher?.wake());
+    // Reset any jobs a dead process left in `dispatching` before the
+    // poll loop starts (P1-21 note).
+    dispatcher.start();
 
     scheduler.register({
       name: 'instance-lock-heartbeat',
@@ -175,18 +265,6 @@ async function main(): Promise<void> {
     // retries on the next tick; it must never shut the bot down.
     // Materialization is idempotent, and it enqueues a dashboard-edit
     // job only when it created an instance (Slice 3 dispatches it).
-    const auditRepository = new AuditRepository(db);
-    const scheduleService = new ScheduleService(db, {
-      slots: new ScheduleSlotsRepository(db),
-      instances: new ScheduleInstancesRepository(db),
-      dashboardState: new DashboardStateRepository(db),
-      outbox: new OutboxRepository(db),
-      audit: auditRepository,
-      settings: settingsService,
-      clock: systemClock,
-      logger,
-      guildId: env.DISCORD_GUILD_ID,
-    });
     scheduler.register({
       name: 'schedule-materialization',
       intervalMs: 24 * 60 * 60 * 1000,
@@ -210,6 +288,20 @@ async function main(): Promise<void> {
         }
       },
     });
+    // Slice 3: dispatch pending dashboard-edit jobs every 2 s, and
+    // regenerate from DB state every 5 min (window rollover + the
+    // P1-20 fallback). Non-critical: the dispatcher never throws —
+    // failures park as needs_review and surface in /status.
+    scheduler.register({
+      name: 'dashboard-dispatch',
+      intervalMs: 2_000,
+      run: () => dispatcher?.poll(),
+    });
+    scheduler.register({
+      name: 'dashboard-tick',
+      intervalMs: 5 * 60 * 1000,
+      run: () => dispatcher?.tick(),
+    });
     scheduler.start();
     writeHealth();
     // Phase 1, Slice 1: materialize once at startup so the schedule is
@@ -221,25 +313,6 @@ async function main(): Promise<void> {
       logger.warn({ error }, 'startup schedule materialization failed; daily job will retry');
     }
 
-    client = createDiscordClient({
-      token: env.DISCORD_TOKEN,
-      clientId: env.DISCORD_CLIENT_ID,
-      guildId: env.DISCORD_GUILD_ID,
-      logger,
-      getStatus,
-      // P0-R14: every connection transition updates /status and health —
-      // initial ready, shard ready, and gateway resume all restore the
-      // connected flag; disconnect/reconnecting clear it.
-      onDiscordConnected: () => {
-        discordConnected = true;
-        writeHealth();
-      },
-      onDiscordDisconnected: () => {
-        discordConnected = false;
-        writeHealth();
-      },
-    });
-
     await registerStatusCommand({
       token: env.DISCORD_TOKEN,
       clientId: env.DISCORD_CLIENT_ID,
@@ -249,10 +322,15 @@ async function main(): Promise<void> {
     });
     await client.login(env.DISCORD_TOKEN);
     await bus.emit('bot:started', { instanceId: instanceLock.instanceId, startedAt });
-    logger.info(
-      { instanceId: instanceLock.instanceId },
-      'Saber Lounge Bot Phase 0 skeleton started',
-    );
+    // Slice 3 (P1-18): reattach to the stored dashboard message on
+    // startup — never re-post. Non-fatal: a failure here is logged and
+    // the poll loop retries on the next cycle.
+    try {
+      await lifecycle.reattach();
+    } catch (error) {
+      logger.warn({ error }, 'startup dashboard reattach failed; dispatch loop will retry');
+    }
+    logger.info({ instanceId: instanceLock.instanceId }, 'Saber Lounge Bot started');
   } catch (error) {
     logger.fatal({ error }, 'fatal startup error');
     // Best-effort cleanup on a startup failure (e.g. while login was
