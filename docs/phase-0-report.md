@@ -746,9 +746,10 @@ scheduler async-rejection failure identified; one earlier failure
 unidentified). After the fix: 4 consecutive full-suite runs, 113/113
 each, no failures.
 
-**Corrective commit:** (to be recorded after push). No workflow files
-were changed in this round; the CI run on that commit is to be
-confirmed after push.
+**Corrective commit:** `bfd30e8` (GitHub main, full SHA
+`bfd30e8618c4c54a6b4be4bf41b5282afe4ea021`). No workflow files were
+changed in this round; the CI run on that commit is to be confirmed
+after push.
 
 **Outstanding verification (reviewer / Product Owner):**
 
