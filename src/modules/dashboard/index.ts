@@ -13,6 +13,7 @@ export {
   parseOptionalLinkUrl,
   truncateText,
   upcomingWindowUtcMs,
+  utf16Length,
   type BuiltDashboardPayload,
   type DashboardLiveState,
   type DashboardRenderInput,

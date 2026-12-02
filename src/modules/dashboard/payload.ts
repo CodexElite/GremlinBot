@@ -64,7 +64,7 @@ export interface DashboardRenderInput {
  */
 export interface LinkDiagnostic {
   field: 'twitchUrl' | 'vodUrl';
-  reason: 'invalid-url' | 'non-https' | 'wrong-host';
+  reason: 'invalid-url' | 'non-https' | 'wrong-host' | 'url-too-long' | 'embedded-credentials';
 }
 
 export interface BuiltDashboardPayload {
@@ -89,7 +89,7 @@ export interface BuiltDashboardPayload {
  * the instance-note limit (500), live title/category follow the
  * title/category limits. Truncation is explicit — a '…' marks it.
  * With these bounds the worst-case aggregate text across all displays
- * stays near ~5,200 characters, inside the per-display 4000 limit and
+ * stays near ~5,200 UTF-16 units, inside the per-display 4000 limit and
  * far below any aggregate concern.
  */
 export const MAX_BRANDING_NAME_LENGTH = 100;
@@ -98,19 +98,49 @@ export const MAX_BRANDING_FOOTER_LENGTH = 500;
 export const MAX_LIVE_TITLE_LENGTH = 100;
 export const MAX_LIVE_CATEGORY_LENGTH = 100;
 
-/** Length in Unicode code points (Discord counts characters, not
- * UTF-16 units — an emoji is one character, two units). */
+/** Discord link buttons cap URLs at 512 characters (R09 follow-up).
+ * Both parsers enforce it against the NORMALIZED url — what is
+ * actually sent to Discord — not the raw stored string. */
+export const MAX_LINK_URL_LENGTH = 512;
+
+/** Length in Unicode code points. This is NOT the budgeting unit:
+ * budgeting uses UTF-16 units (see utf16Length), because a string of
+ * 4000 code points can be 8000 UTF-16 units. Code-point counting is
+ * kept for slicing safety only. */
 export function codePointLength(value: string): number {
   return Array.from(value).length;
 }
 
-/** Truncate to at most `maxLength` code points, marking the cut with
- * '…'. Code-point safe: never splits a surrogate pair or combining
- * sequence boundary at the UTF-16 level. */
+/** Conservative length for Discord limits: UTF-16 code units
+ * (string.length). Discord's 4000-character text-display limit is
+ * counted conservatively — an astral character (emoji) is one code
+ * point but two UTF-16 units, so a budget that only counts code
+ * points can overshoot the limit. All rendering budgets use this;
+ * slicing still goes by code points so a surrogate pair is never
+ * split. */
+export function utf16Length(value: string): number {
+  return value.length;
+}
+
+/** Truncate to at most `maxLength` UTF-16 units, marking the cut with
+ * '…'. Code-point safe: slicing goes by code points, so a surrogate
+ * pair is never split. It CAN split a grapheme cluster — a base
+ * character plus combining marks, or a ZWJ sequence — because
+ * Array.from splits by code point, not by grapheme; the '…' marks
+ * the cut visibly and the result stays valid UTF-16. */
 export function truncateText(value: string, maxLength: number): string {
+  if (maxLength <= 0) return '';
+  if (value.length <= maxLength) return value;
   const chars = Array.from(value);
-  if (chars.length <= maxLength) return value;
-  return `${chars.slice(0, maxLength - 1).join('')}…`;
+  const kept: string[] = [];
+  let used = 0;
+  // Reserve one UTF-16 unit for the '…' marker.
+  for (const char of chars) {
+    if (used + char.length > maxLength - 1) break;
+    kept.push(char);
+    used += char.length;
+  }
+  return `${kept.join('')}…`;
 }
 
 /** Accent colour from a `#rrggbb` / `rrggbb` setting, or the shipped
@@ -123,10 +153,13 @@ export function parseAccentColor(value: string | null): number {
   return DEFAULT_ACCENT_COLOR;
 }
 
-/** A link URL is valid only as https. A Twitch URL must also be on
- * twitch.tv. Null stays null (no button). Malformed URLs fail closed —
- * the dashboard never renders a link it cannot trust. This strict form
- * is for write-time validation (Slice 4) and direct callers. */
+/** A link URL is valid only as https, with no embedded credentials
+ * and a normalized length within Discord's 512-character button
+ * limit. Null stays null (no button). Malformed URLs fail closed —
+ * the dashboard never renders a link it cannot trust. This strict
+ * form is for write-time validation (Slice 4) and direct callers.
+ * Error messages never echo the URL value — it could contain a
+ * token or other secret. */
 export function parseLinkUrl(value: string | null, allowedHosts: string[] | null): string | null {
   if (value === null) return null;
   let url: URL;
@@ -135,13 +168,20 @@ export function parseLinkUrl(value: string | null, allowedHosts: string[] | null
   } catch {
     throw new ValidationError('Link URL is not a valid URL.');
   }
+  if (url.username !== '' || url.password !== '') {
+    throw new ValidationError('Link URL must not contain embedded credentials.');
+  }
   if (url.protocol !== 'https:') {
     throw new ValidationError('Link URL must use https.');
   }
   if (allowedHosts !== null && !allowedHosts.includes(url.hostname)) {
     throw new ValidationError(`Link URL must be on ${allowedHosts.join(' or ')}.`);
   }
-  return url.toString();
+  const normalized = url.toString();
+  if (normalized.length > MAX_LINK_URL_LENGTH) {
+    throw new ValidationError('Link URL exceeds the 512-character button limit.');
+  }
+  return normalized;
 }
 
 /**
@@ -162,13 +202,20 @@ export function parseOptionalLinkUrl(
   } catch {
     return { url: null, diagnostic: { field, reason: 'invalid-url' } };
   }
+  if (url.username !== '' || url.password !== '') {
+    return { url: null, diagnostic: { field, reason: 'embedded-credentials' } };
+  }
   if (url.protocol !== 'https:') {
     return { url: null, diagnostic: { field, reason: 'non-https' } };
   }
   if (allowedHosts !== null && !allowedHosts.includes(url.hostname)) {
     return { url: null, diagnostic: { field, reason: 'wrong-host' } };
   }
-  return { url: url.toString(), diagnostic: null };
+  const normalized = url.toString();
+  if (normalized.length > MAX_LINK_URL_LENGTH) {
+    return { url: null, diagnostic: { field, reason: 'url-too-long' } };
+  }
+  return { url: normalized, diagnostic: null };
 }
 
 const DAY_MS = 86400000;
@@ -184,29 +231,40 @@ const dayLabelFormat = new Intl.DateTimeFormat('en-US', {
   timeZone: 'UTC',
 });
 
+/** Collapse embedded line breaks in rendered text to a single space
+ * (R08 follow-up). A title or category containing CR/LF would
+ * otherwise split into extra lines inside a day block, and the
+ * omitted-count in the overflow indicator would count lines instead
+ * of broadcasts. Normalizing before line budgeting keeps one
+ * broadcast per line, so the count is exact. */
+function normalizeLineText(value: string): string {
+  return value.replace(/\r\n?|\n/g, ' ');
+}
+
 /** One line for a visible instance: `19:00 — Title · Category (tentative)`.
  * Notes are not rendered (moderator notes, incl. DST-shift notes, are
  * record-keeping, not dashboard content). */
 function instanceLine(instance: ScheduleInstanceRow, timezone: string): string {
   const parts = partsInZone(instance.scheduled_start_utc, timezone);
   const time = `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}`;
-  const category = instance.category === null ? '' : ` · ${instance.category}`;
+  const title = normalizeLineText(instance.title);
+  const category = instance.category === null ? '' : ` · ${normalizeLineText(instance.category)}`;
   const tentative = instance.status === 'tentative' ? ' (tentative)' : '';
-  return `${time} — ${instance.title}${category}${tentative}`;
+  return `${time} — ${title}${category}${tentative}`;
 }
 
 /**
- * Truncate one day's block to at most `budget` code points, keeping whole
- * broadcast lines only. The day heading is never cut; omitted broadcasts
- * are counted and reported explicitly (`… N more broadcasts not shown`),
- * so overflow is visible instead of silent. Returns the block, within
- * budget whenever the heading itself fits (it always does at the
- * budgets this function is called with).
+ * Truncate one day's block to at most `budget` UTF-16 units, keeping
+ * whole broadcast lines only. The day heading is never cut; omitted
+ * broadcasts are counted and reported explicitly (`… N more
+ * broadcasts not shown`), so overflow is visible instead of silent.
+ * Returns the block, within budget whenever the heading itself fits
+ * (it always does at the budgets this function is called with).
  */
 function truncateDayBlock(block: string, budget: number): string {
   const lines = block.split('\n');
   const heading = lines[0] ?? '';
-  if (codePointLength(heading) >= budget) {
+  if (utf16Length(heading) >= budget) {
     return truncateText(heading, budget);
   }
   const body = lines.slice(1);
@@ -214,12 +272,12 @@ function truncateDayBlock(block: string, budget: number): string {
   const indicatorReserve = 40;
   const lineBudget = budget - indicatorReserve;
   const kept: string[] = [heading];
-  let used = codePointLength(heading);
+  let used = utf16Length(heading);
   let omitted = 0;
   for (const line of body) {
-    if (used + 1 + codePointLength(line) <= lineBudget) {
+    if (used + 1 + utf16Length(line) <= lineBudget) {
       kept.push(line);
-      used += 1 + codePointLength(line);
+      used += 1 + utf16Length(line);
     } else {
       omitted += 1;
     }
@@ -282,8 +340,8 @@ export function formatUpcomingWeek(
   }
   const heading = '**Upcoming**';
   const full = [heading, ...dayBlocks].join('\n');
-  if (codePointLength(full) <= TEXT_DISPLAY_MAX_LENGTH) return full;
-  let remaining = TEXT_DISPLAY_MAX_LENGTH - codePointLength(heading) - 1;
+  if (utf16Length(full) <= TEXT_DISPLAY_MAX_LENGTH) return full;
+  let remaining = TEXT_DISPLAY_MAX_LENGTH - utf16Length(heading) - 1;
   const kept: string[] = [heading];
   for (let i = 0; i < dayBlocks.length; i += 1) {
     const block = dayBlocks[i];
@@ -292,7 +350,7 @@ export function formatUpcomingWeek(
     const budget = Math.floor(remaining / daysLeft);
     const truncated = truncateDayBlock(block, budget);
     kept.push(truncated);
-    remaining -= codePointLength(truncated) + (i < dayBlocks.length - 1 ? 1 : 0);
+    remaining -= utf16Length(truncated) + (i < dayBlocks.length - 1 ? 1 : 0);
   }
   return kept.join('\n');
 }

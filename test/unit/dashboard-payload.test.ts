@@ -12,7 +12,9 @@ import {
   formatUpcomingWeek,
   parseAccentColor,
   parseLinkUrl,
+  truncateText,
   upcomingWindowUtcMs,
+  utf16Length,
   type DashboardRenderInput,
 } from '../../src/modules/dashboard/payload.js';
 import type { ScheduleInstanceRow } from '../../src/db/repositories/schedule-instances-repository.js';
@@ -349,6 +351,79 @@ describe('dashboard payload (Slice 2)', () => {
       expect(() => parseLinkUrl('javascript:alert(1)', null)).toThrow(ValidationError);
     });
 
+    it('the strict validator enforces the 512-character Discord button limit on the normalized URL (R09 follow-up)', () => {
+      const prefix = 'https://twitch.tv/';
+      const atLimit = `${prefix}${'a'.repeat(512 - prefix.length)}`;
+      const overLimit = `${prefix}${'a'.repeat(513 - prefix.length)}`;
+      expect(new URL(atLimit).toString()).toHaveLength(512);
+      expect(new URL(overLimit).toString()).toHaveLength(513);
+      expect(parseLinkUrl(atLimit, ['twitch.tv', 'www.twitch.tv'])).toBe(atLimit);
+      expect(() => parseLinkUrl(overLimit, ['twitch.tv', 'www.twitch.tv'])).toThrow(
+        ValidationError,
+      );
+    });
+
+    it('the strict validator rejects embedded URL credentials (R09 follow-up)', () => {
+      expect(() =>
+        parseLinkUrl('https://user:secret@twitch.tv/CodexSaber', ['twitch.tv', 'www.twitch.tv']),
+      ).toThrow(ValidationError);
+      expect(() =>
+        parseLinkUrl('https://user@twitch.tv/CodexSaber', ['twitch.tv', 'www.twitch.tv']),
+      ).toThrow(ValidationError);
+      // A plain URL on the same host stays valid.
+      expect(parseLinkUrl('https://twitch.tv/CodexSaber', ['twitch.tv', 'www.twitch.tv'])).toBe(
+        'https://twitch.tv/CodexSaber',
+      );
+    });
+
+    it('an over-long optional Twitch URL is omitted with a diagnostic while the valid VOD button renders (R09 follow-up)', () => {
+      const prefix = 'https://twitch.tv/';
+      const overLimit = `${prefix}${'a'.repeat(513 - prefix.length)}`;
+      const built = buildDashboardPayload(
+        baseInput({
+          twitchUrl: overLimit,
+          vodUrl: 'https://www.twitch.tv/videos/1234567890',
+        }),
+      );
+      const row = containerChildren(built).find((child) => child.type === 1) as {
+        components: { label: string; url: string }[];
+      };
+      expect(row.components).toHaveLength(1);
+      expect(row.components[0]?.label).toBe('Watch the latest VOD');
+      expect(built.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'url-too-long' }]);
+      expect(JSON.stringify(built)).not.toContain('a'.repeat(50));
+    });
+
+    it('a 512-character optional URL still renders its button (R09 follow-up)', () => {
+      const prefix = 'https://twitch.tv/';
+      const atLimit = `${prefix}${'a'.repeat(512 - prefix.length)}`;
+      const built = buildDashboardPayload(baseInput({ twitchUrl: atLimit }));
+      const row = containerChildren(built).find((child) => child.type === 1) as {
+        components: { label: string; url: string }[];
+      };
+      expect(row.components).toHaveLength(1);
+      expect(row.components[0]?.url).toBe(atLimit);
+      expect(row.components[0]?.url).toHaveLength(512);
+      expect(built.diagnostics).toEqual([]);
+    });
+
+    it('an optional URL with embedded credentials is omitted with a diagnostic and no trace of the secret (R09 follow-up)', () => {
+      const built = buildDashboardPayload(
+        baseInput({
+          twitchUrl: 'https://user:secret@twitch.tv/CodexSaber',
+          vodUrl: 'https://www.twitch.tv/videos/1234567890',
+        }),
+      );
+      const row = containerChildren(built).find((child) => child.type === 1) as {
+        components: { label: string }[];
+      };
+      expect(row.components).toHaveLength(1);
+      expect(row.components[0]?.label).toBe('Watch the latest VOD');
+      expect(built.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'embedded-credentials' }]);
+      expect(JSON.stringify(built)).not.toContain('secret');
+      expect(JSON.stringify(built)).not.toContain('user:secret');
+    });
+
     it('an invalid optional Twitch URL drops its button and yields a diagnostic, without blocking the dashboard (P1-R09)', () => {
       const built = buildDashboardPayload(
         baseInput({
@@ -460,7 +535,8 @@ describe('dashboard payload (Slice 2)', () => {
         NY,
         MON_DEC_7_NOON_EST,
       );
-      expect(codePointLength(text)).toBeLessThanOrEqual(4000);
+      // The conservative bound: UTF-16 units, not code points.
+      expect(text.length).toBeLessThanOrEqual(4000);
       for (const label of DAY_LABELS) {
         expect(text).toContain(`**${label}**`);
       }
@@ -476,7 +552,9 @@ describe('dashboard payload (Slice 2)', () => {
         NY,
         MON_DEC_7_NOON_EST,
       );
-      expect(codePointLength(text)).toBeLessThanOrEqual(4000);
+      // Conservative bound: UTF-16 units — 4000 code points of emoji
+      // would be 8000 units, so code-point length alone is not enough.
+      expect(text.length).toBeLessThanOrEqual(4000);
       for (const label of DAY_LABELS) {
         expect(text).toContain(`**${label}**`);
       }
@@ -511,6 +589,107 @@ describe('dashboard payload (Slice 2)', () => {
       expect(footerText).toBe(`${'B'.repeat(499)}…`);
       // The whole payload stays bounded and hashable.
       expect(built.hash).toMatch(/^[0-9a-f]{64}$/);
+    });
+  });
+
+  describe('boundary validation follow-up (Issue #8)', () => {
+    it('normalizes embedded CR/LF in titles and categories to one line per broadcast (R08 follow-up)', () => {
+      const built = buildDashboardPayload(
+        baseInput({
+          instances: [
+            instance({
+              id: 1,
+              scheduled_start_utc: Date.UTC(2026, 11, 8, 0, 0),
+              title: 'Alpha\nBeta',
+              category: 'Gamma\r\nDelta',
+            }),
+            instance({
+              id: 2,
+              scheduled_start_utc: Date.UTC(2026, 11, 10, 0, 0),
+              title: 'One\rTwo',
+            }),
+          ],
+        }),
+      );
+      const upcoming = textContents(built)[1] ?? '';
+      expect(upcoming).toContain('19:00 — Alpha Beta · Gamma Delta');
+      expect(upcoming).toContain('19:00 — One Two');
+      // No broadcast spans two lines: each day block is heading + one line.
+      expect(upcoming).toContain(
+        '**Mon, Dec 7**\n19:00 — Alpha Beta · Gamma Delta\n**Tue, Dec 8**',
+      );
+    });
+
+    it('omitted counts represent broadcasts, not lines, when titles contain line breaks (R08 follow-up)', () => {
+      // Ten broadcasts on one day, each title hiding a newline inside
+      // 100 characters. Without normalization each broadcast would be
+      // two lines and the overflow count would be wrong.
+      const many = Array.from({ length: 10 }, (_, i) =>
+        instance({
+          id: i + 1,
+          scheduled_start_utc: Date.UTC(2026, 11, 8, 0, 0) + i * 1800000,
+          title: `${'T'.repeat(50)}\n${'T'.repeat(49)}`,
+        }),
+      );
+      const text = formatUpcomingWeek(many, NY, MON_DEC_7_NOON_EST);
+      const kept = (text.match(/^\d{2}:\d{2} — /gm) ?? []).length;
+      const omitted = [...text.matchAll(/… (\d+) more broadcasts? not shown/g)].reduce(
+        (sum, match) => sum + Number(match[1]),
+        0,
+      );
+      expect(kept + omitted).toBe(10);
+      // The newline became a space, on one line.
+      expect(text).toContain(`${'T'.repeat(50)} ${'T'.repeat(49)}`);
+      expect(text).not.toContain(`${'T'.repeat(50)}\n${'T'.repeat(49)}`);
+    });
+
+    it('budgets in UTF-16 units: a week that fits in code points but not in UTF-16 units is truncated (R08 follow-up)', () => {
+      // 18 broadcasts × 210 code points each ≈ 3,900 code points total —
+      // inside 4000 by code-point count — but ≈ 7,500 UTF-16 units.
+      // Code-point budgeting would have let it through over the limit.
+      const rows: ScheduleInstanceRow[] = [];
+      let id = 1;
+      for (let day = 0; day < 6; day += 1) {
+        const base = Date.UTC(2026, 11, 8 + day, 0, 0); // 19:00 EST each day
+        for (let i = 0; i < 3; i += 1) {
+          rows.push(
+            instance({
+              id: id++,
+              scheduled_start_utc: base + i * 1800000,
+              title: '🎉'.repeat(100),
+              category: '🎊'.repeat(100),
+            }),
+          );
+        }
+      }
+      const text = formatUpcomingWeek(rows, NY, MON_DEC_7_NOON_EST);
+      expect(codePointLength(text)).toBeLessThanOrEqual(4000);
+      expect(text.length).toBeLessThanOrEqual(4000);
+      expect(text).toContain('🎉'.repeat(100));
+      for (const label of [
+        'Mon, Dec 7',
+        'Tue, Dec 8',
+        'Wed, Dec 9',
+        'Thu, Dec 10',
+        'Fri, Dec 11',
+        'Sat, Dec 12',
+        'Sun, Dec 13',
+      ]) {
+        expect(text).toContain(`**${label}**`);
+      }
+    });
+
+    it('truncateText budgets in UTF-16 units but never splits a surrogate pair (R08 follow-up)', () => {
+      expect(truncateText('🎉'.repeat(100), 100)).toBe(`${'🎉'.repeat(49)}…`);
+      const truncated = truncateText('🎉'.repeat(100), 100);
+      expect(truncated.length).toBe(99);
+      expect(codePointLength(truncated)).toBe(50);
+      expect(truncateText('A'.repeat(150), 100)).toBe(`${'A'.repeat(99)}…`);
+      // The length helpers disagree exactly where they should: an astral
+      // character is one code point, two UTF-16 units.
+      expect(codePointLength('🎉')).toBe(1);
+      expect(utf16Length('🎉')).toBe(2);
+      expect(utf16Length('abc')).toBe(3);
     });
   });
 

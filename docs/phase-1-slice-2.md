@@ -114,9 +114,9 @@ when it does not fit, each day is truncated WITHIN ITS FAIR SHARE of
 the remaining budget (unused budget flows to later days), keeping whole
 broadcast lines only, and every truncated day reports explicitly
 (`… N more broadcasts not shown`). All seven days are always present.
-Budgeting is in Unicode code points (Discord counts characters, not
-UTF-16 units), and truncation never splits a character — the
-code-point-safe `truncateText` helper slices `Array.from(value)`.
+Budgeting was in Unicode code points — superseded by the follow-up
+below, which budgets conservatively in UTF-16 units; truncation
+slices by code points so a surrogate pair is never split.
 Other configurable text is bounded too, following the existing
 validation conventions: branding name 100 (title limit), weekly focus
 500 and branding footer text 500 (note limit), live title/category
@@ -173,6 +173,74 @@ commit:
   in `test/unit/dashboard-payload.test.ts`).
 - `tsc --noEmit`, `eslint src test`, `prettier --check .`,
   `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged; still no Discord
+  API call in this slice.
+
+## Corrective follow-up — Issue #8 boundary validation
+
+Rune's review of `8871382` (CI 46967091594 passed) accepted the core
+P1-R08/R09 corrections and found remaining boundary-validation
+findings, both addressed in the follow-up commit. No schema change,
+no Slice 3 implementation.
+
+### R09 — 512-character button limit and embedded credentials
+
+Both URL parsers accepted arbitrarily long normalized HTTPS URLs, but
+Discord link buttons cap URLs at 512 characters. New constant
+`MAX_LINK_URL_LENGTH = 512`, enforced against the NORMALIZED url
+(`url.toString()` — what is actually sent to Discord):
+
+- Strict `parseLinkUrl` rejects an over-limit normalized URL with a
+  `ValidationError` (write-time, Slice 4).
+- Lenient `parseOptionalLinkUrl` omits the button and yields a new
+  diagnostic reason `url-too-long`.
+- Embedded credentials (`https://user:pass@…` or `https://user@…`)
+  are rejected in both parsers — strict throws, optional omits with
+  new diagnostic reason `embedded-credentials` — so a stored URL can
+  never publish a secret as a button. Error messages and diagnostics
+  never echo the URL value.
+- New tests: 512/513 boundary in the strict validator (exact
+  normalized lengths asserted), a 512-character URL still renders its
+  button, a 513-character URL is omitted with `url-too-long` while the
+  valid other button renders, credentials rejected strictly and
+  omitted leniently with no trace of the secret in the serialized
+  payload.
+
+### R08 — CR/LF normalization and conservative UTF-16 bound
+
+- Embedded CR/LF in instance titles/categories is normalized to a
+  single space (`normalizeLineText`) BEFORE line budgeting, so one
+  broadcast is always exactly one line and the overflow indicator's
+  omitted count counts broadcasts, not lines. New tests: a
+  title/category with `\n`, `\r\n`, and `\r` renders on one line; a
+  10-broadcast day with newline-bearing titles satisfies
+  kept + omitted = 10.
+- Budgeting is now conservative in UTF-16 units (`utf16Length`, i.e.
+  `string.length`): a 4000-code-point string of astral characters is
+  8000 UTF-16 units, so code-point budgeting could overshoot
+  Discord's 4000 limit. All budgets in `truncateDayBlock` /
+  `formatUpcomingWeek` use UTF-16 units; `truncateText` budgets in
+  UTF-16 units while slicing by code points, so a surrogate pair is
+  never split. New tests: a week that fits in code points (~3,900)
+  but not in UTF-16 units (~7,500) is truncated within 4000 UTF-16
+  units with all seven headings present;
+  `truncateText('🎉'×100, 100)` yields 49 whole emoji + '…' (99
+  UTF-16 units); the earlier worst-case assertions now check
+  `text.length` (UTF-16) instead of code-point length.
+- Correction: the earlier claim that `Array.from` preserves combining
+  sequences was wrong — it splits by code point, not by grapheme, so
+  it CAN split a grapheme cluster (base + combining marks, ZWJ
+  sequences). The `truncateText` doc comment now says so plainly;
+  the '…' marks the cut visibly and the result stays valid UTF-16.
+  `codePointLength` is retained as an exported utility (code-point
+  counting for slicing safety) but is no longer the budgeting unit.
+
+## Gates after the follow-up commit
+
+- `npm test`: **16 files, 209 tests, all passing** (was 200; +9 new
+  in `test/unit/dashboard-payload.test.ts`).
+- `tsc --noEmit`, `eslint`, `prettier --check .`, `npm run build`:
+  all clean.
 - Migration 001 untouched; frozen schema unchanged; still no Discord
   API call in this slice.
 
