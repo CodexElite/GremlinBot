@@ -10,9 +10,15 @@ import { Scheduler } from './core/scheduler.js';
 import { checkIntegrity, openDatabase, selectOne } from './db/connection.js';
 import { migrate } from './db/migrations/index.js';
 import { AuditRepository } from './db/repositories/audit-repository.js';
+import { DashboardStateRepository } from './db/repositories/dashboard-state-repository.js';
+import { OutboxRepository } from './db/repositories/outbox-repository.js';
+import { ScheduleInstancesRepository } from './db/repositories/schedule-instances-repository.js';
+import { ScheduleSlotsRepository } from './db/repositories/schedule-slots-repository.js';
 import { SettingsRepository } from './db/repositories/settings-repository.js';
 import { createDiscordClient, registerStatusCommand, type BotStatus } from './discord/client.js';
 import { backupStatusDir, readBackupStatus } from './core/backup.js';
+import { systemClock } from './core/clock.js';
+import { ScheduleService } from './modules/schedule/schedule-service.js';
 
 /**
  * Phase 0 entry point — skeleton only (Spec §11).
@@ -99,7 +105,7 @@ async function main(): Promise<void> {
       new AuditRepository(db),
       logger,
     );
-    void settingsService; // Registry validation runs in the constructor (fail-closed).
+    // Registry validation runs in the constructor (fail-closed).
 
     // OS-level exclusive publisher lock (final-review criterion) — before the
     // DB lock, so a second process on this host is stopped even before it
@@ -164,6 +170,30 @@ async function main(): Promise<void> {
       },
     });
     scheduler.register({ name: 'health-signal', intervalMs: 15_000, run: () => writeHealth() });
+    // Phase 1, Slice 1: roll the schedule forward — materialize
+    // instances 4 weeks ahead, daily. Non-critical: a failure logs and
+    // retries on the next tick; it must never shut the bot down.
+    // Materialization is idempotent, and it enqueues a dashboard-edit
+    // job only when it created an instance (Slice 3 dispatches it).
+    const auditRepository = new AuditRepository(db);
+    const scheduleService = new ScheduleService(db, {
+      slots: new ScheduleSlotsRepository(db),
+      instances: new ScheduleInstancesRepository(db),
+      dashboardState: new DashboardStateRepository(db),
+      outbox: new OutboxRepository(db),
+      audit: auditRepository,
+      settings: settingsService,
+      clock: systemClock,
+      logger,
+      guildId: env.DISCORD_GUILD_ID,
+    });
+    scheduler.register({
+      name: 'schedule-materialization',
+      intervalMs: 24 * 60 * 60 * 1000,
+      run: () => {
+        scheduleService.materialize();
+      },
+    });
     // P0-R17/P0-R18: the OS lock heartbeat refreshes the informational
     // heartbeat in the lock file (it is NOT a liveness proof — the
     // kernel flock is). A failed heartbeat is ownership uncertainty,
@@ -182,6 +212,14 @@ async function main(): Promise<void> {
     });
     scheduler.start();
     writeHealth();
+    // Phase 1, Slice 1: materialize once at startup so the schedule is
+    // current even if the bot was down across a tick. A failure here is
+    // not fatal — the daily job retries; log and continue.
+    try {
+      scheduleService.materialize();
+    } catch (error) {
+      logger.warn({ error }, 'startup schedule materialization failed; daily job will retry');
+    }
 
     client = createDiscordClient({
       token: env.DISCORD_TOKEN,

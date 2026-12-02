@@ -1,0 +1,532 @@
+import type Database from 'better-sqlite3';
+import type { SettingsService } from '../../config/settings-service.js';
+import type { ActorTier } from '../../config/settings.js';
+import type { Clock } from '../../core/clock.js';
+import { NotAuthorizedError, ValidationError } from '../../core/errors.js';
+import type { Logger } from '../../core/logger.js';
+import { AuditRepository } from '../../db/repositories/audit-repository.js';
+import { DashboardStateRepository } from '../../db/repositories/dashboard-state-repository.js';
+import { OutboxRepository } from '../../db/repositories/outbox-repository.js';
+import {
+  ScheduleInstancesRepository,
+  type ScheduleInstanceRow,
+} from '../../db/repositories/schedule-instances-repository.js';
+import {
+  ScheduleSlotsRepository,
+  type ScheduleSlotRow,
+} from '../../db/repositories/schedule-slots-repository.js';
+import {
+  nextOccurrence,
+  parseLocalTime,
+  resolveLocalTime,
+  weekBoundsUtcMs,
+  weekKeyForInstant,
+} from './local-time.js';
+import {
+  parseAddInstance,
+  parseCreateSlot,
+  parseMoveInstance,
+  parseRestDay,
+  parseTimeZone,
+} from './validation.js';
+
+/**
+ * Schedule domain service (Phase 1, Slice 1).
+ *
+ * Owns the recurring template (`schedule_slots`) and concrete broadcasts
+ * (`schedule_instances`): template CRUD, materialization 4 weeks ahead,
+ * instance operations (add / move / tentative / rest / cancel / list).
+ *
+ * Rules enforced here, not only at the command layer (plan P1-28, R2-002):
+ * every mutation takes an actor and requires moderator tier or above;
+ * a denial is audited (actor ID, operation, timestamp only) and throws
+ * NotAuthorizedError. Every mutation runs in ONE transaction with its
+ * audit entry and its dashboard-edit outbox job (plan P1-20) — a
+ * mutation is never persisted without its dashboard job.
+ *
+ * Times are stored as UTC epoch ms; the guild timezone (setting
+ * `timezone`, default America/New_York) is read fresh on every call so
+ * a config change takes effect immediately (criterion 6). A timezone
+ * change never moves existing instances and never creates a second
+ * instance for a week that already has one (P1-29).
+ */
+
+export interface ScheduleActor {
+  id: string;
+  tier: ActorTier;
+}
+
+export interface MaterializationResult {
+  created: number;
+  skipped: number;
+}
+
+const MATERIALIZATION_WEEKS = 4;
+const DAY_MS = 86400000;
+const WEEK_MS = 7 * DAY_MS;
+
+/** Note recorded on an instance whose wall time was shifted for DST (P1-29). */
+function dstShiftNote(localTime: string, shiftMinutes: number, date: string): string {
+  return (
+    `DST shift: ${localTime} does not exist on ${date} — ` +
+    `starts ${shiftMinutes} min later (daylight saving time).`
+  );
+}
+
+export class ScheduleService {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly deps: {
+      slots: ScheduleSlotsRepository;
+      instances: ScheduleInstancesRepository;
+      dashboardState: DashboardStateRepository;
+      outbox: OutboxRepository;
+      audit: AuditRepository;
+      settings: SettingsService;
+      clock: Clock;
+      logger: Logger;
+      guildId: string;
+    },
+  ) {
+    // The dashboard-state repository is part of the Slice 1 surface even
+    // though its lifecycle is Slice 3; keep the reference so the wiring
+    // is complete and the repository is exercised by tests.
+    void this.deps.dashboardState;
+  }
+
+  private inTransaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  /** Guild timezone, read fresh on every call; default America/New_York. */
+  getTimezone(): string {
+    const stored = this.deps.settings.get('timezone');
+    if (stored === undefined || stored === '') return 'America/New_York';
+    return parseTimeZone(stored);
+  }
+
+  private requireModerator(actor: ScheduleActor, operation: string): void {
+    if (actor.tier === 'owner' || actor.tier === 'moderator') return;
+    this.deps.audit.record({
+      actorId: actor.id,
+      action: 'schedule.denied',
+      detail: { operation, at: new Date(this.deps.clock.now()).toISOString() },
+    });
+    this.deps.logger.warn(
+      { actorId: actor.id, operation },
+      'schedule operation denied: insufficient tier',
+    );
+    throw new NotAuthorizedError('Schedule commands require a moderator or the owner.');
+  }
+
+  private enqueueDashboardEdit(reason: string, now: number): void {
+    this.deps.outbox.enqueueDashboardEdit(this.deps.guildId, reason, now);
+  }
+
+  // ---- Templates ----
+
+  createSlot(input: unknown, actor: ScheduleActor): ScheduleSlotRow {
+    const parsed = parseCreateSlot(input);
+    this.requireModerator(actor, 'schedule.slot.create');
+    const now = this.deps.clock.now();
+    const id = this.inTransaction(() => {
+      const slotId = this.deps.slots.create(
+        {
+          weekday: parsed.weekday,
+          localTime: parsed.localTime,
+          title: parsed.title,
+          category: parsed.category,
+        },
+        now,
+      );
+      this.deps.audit.record({
+        actorId: actor.id,
+        action: 'schedule.slot.created',
+        detail: {
+          slotId,
+          weekday: parsed.weekday,
+          localTime: parsed.localTime,
+          title: parsed.title,
+        },
+      });
+      this.enqueueDashboardEdit('slot-created', now);
+      return slotId;
+    });
+    const slot = this.deps.slots.getById(id);
+    if (slot === undefined) throw new ValidationError('Schedule slot was not created.');
+    return slot;
+  }
+
+  listSlots(): ScheduleSlotRow[] {
+    return this.deps.slots.listAll();
+  }
+
+  listActiveSlots(): ScheduleSlotRow[] {
+    return this.deps.slots.listActive();
+  }
+
+  /**
+   * Disable a template. Already-materialized future instances are left
+   * untouched — they are concrete broadcasts, and silently cancelling
+   * them would be a surprise; a moderator cancels them individually.
+   * Materialization skips disabled slots, so no new instances appear.
+   */
+  disableSlot(slotId: number, actor: ScheduleActor): ScheduleSlotRow {
+    this.requireModerator(actor, 'schedule.slot.disable');
+    const slot = this.deps.slots.getById(slotId);
+    if (slot === undefined) throw new ValidationError(`No schedule slot with id ${slotId}.`);
+    if (slot.active === 0) return slot;
+    const now = this.deps.clock.now();
+    this.inTransaction(() => {
+      this.deps.slots.setActive(slotId, false, now);
+      this.deps.audit.record({
+        actorId: actor.id,
+        action: 'schedule.slot.disabled',
+        detail: { slotId },
+      });
+      this.enqueueDashboardEdit('slot-disabled', now);
+    });
+    return this.deps.slots.getById(slotId) as ScheduleSlotRow;
+  }
+
+  // ---- Materialization ----
+
+  /**
+   * Generate instances 4 weeks ahead for every active slot, rolling.
+   * Idempotent: re-running creates nothing (unique partial index + the
+   * one-instance-per-slot-per-week rule). A system job, not an admin
+   * command — no actor. Enqueues a dashboard-edit job only when it
+   * created at least one instance.
+   */
+  materialize(): MaterializationResult {
+    const now = this.deps.clock.now();
+    const timeZone = this.getTimezone();
+    const horizon = now + MATERIALIZATION_WEEKS * WEEK_MS;
+    let created = 0;
+    let skipped = 0;
+    this.inTransaction(() => {
+      for (const slot of this.deps.slots.listActive()) {
+        let cursor = now;
+        for (;;) {
+          const occ = nextOccurrence(slot.weekday, slot.local_time, timeZone, cursor);
+          if (occ.utcMs >= horizon) break;
+          cursor = occ.utcMs;
+          if (this.weekAlreadyCovered(slot.id, occ.utcMs, timeZone)) {
+            skipped += 1;
+            continue;
+          }
+          const note = occ.shifted
+            ? dstShiftNote(
+                slot.local_time,
+                occ.shiftMinutes,
+                `${occ.year}-${String(occ.month).padStart(2, '0')}-${String(occ.day).padStart(2, '0')}`,
+              )
+            : null;
+          const id = this.deps.instances.createIfAbsent(
+            {
+              slotId: slot.id,
+              origin: 'recurring',
+              startUtcMs: occ.utcMs,
+              title: slot.title,
+              category: slot.category,
+              note,
+            },
+            now,
+          );
+          if (id === null) skipped += 1;
+          else created += 1;
+        }
+      }
+      if (created > 0) {
+        this.deps.audit.record({
+          actorId: 'system',
+          action: 'schedule.materialized',
+          detail: { created, skipped, at: new Date(now).toISOString() },
+        });
+        this.enqueueDashboardEdit('materialization', now);
+      }
+    });
+    if (created > 0) {
+      this.deps.logger.info({ created, skipped }, 'schedule materialized');
+    }
+    return { created, skipped };
+  }
+
+  /**
+   * One instance per slot per calendar week in the guild timezone
+   * (P1-29): true when a non-cancelled instance already exists for this
+   * slot in the local week containing the occurrence. This is what makes
+   * a timezone change safe — a week already covered never gains a
+   * second instance at a different UTC instant.
+   */
+  private weekAlreadyCovered(slotId: number, occUtcMs: number, timeZone: string): boolean {
+    const { startUtcMs, endUtcMs } = weekBoundsUtcMs(occUtcMs, timeZone);
+    const existing = this.deps.instances.listBySlotInRange(slotId, startUtcMs, endUtcMs);
+    return existing.some((row) => row.status !== 'cancelled');
+  }
+
+  // ---- Instances ----
+
+  addInstance(input: unknown, actor: ScheduleActor): ScheduleInstanceRow {
+    const parsed = parseAddInstance(input);
+    this.requireModerator(actor, 'schedule.instance.add');
+    const now = this.deps.clock.now();
+    if (parsed.startUtcMs <= now) {
+      throw new ValidationError('A new broadcast must start in the future.');
+    }
+    if (this.deps.instances.findLiveAt(parsed.startUtcMs) !== undefined) {
+      throw new ValidationError('Another broadcast is already scheduled at that time.');
+    }
+    const id = this.inTransaction(() => {
+      const instanceId = this.deps.instances.create(
+        {
+          slotId: null,
+          origin: 'additional',
+          startUtcMs: parsed.startUtcMs,
+          title: parsed.title,
+          category: parsed.category,
+          note: parsed.note,
+          createdBy: actor.id,
+        },
+        now,
+      );
+      this.deps.audit.record({
+        actorId: actor.id,
+        action: 'schedule.instance.added',
+        detail: { instanceId, startUtcMs: parsed.startUtcMs, title: parsed.title },
+      });
+      this.enqueueDashboardEdit('instance-added', now);
+      return instanceId;
+    });
+    return this.deps.instances.getById(id) as ScheduleInstanceRow;
+  }
+
+  /**
+   * Move: never edits a time in place. Cancels the original and creates
+   * a linked moved instance (origin 'moved', original_start_utc set,
+   * moved_from_instance_id set), copying title/category.
+   */
+  moveInstance(
+    instanceId: number,
+    input: unknown,
+    actor: ScheduleActor,
+  ): { original: ScheduleInstanceRow; moved: ScheduleInstanceRow } {
+    const parsed = parseMoveInstance(input);
+    this.requireModerator(actor, 'schedule.instance.move');
+    const original = this.requireMovableInstance(instanceId);
+    const now = this.deps.clock.now();
+    if (parsed.newStartUtcMs <= now) {
+      throw new ValidationError('The new start time must be in the future.');
+    }
+    if (this.deps.instances.findLiveAt(parsed.newStartUtcMs) !== undefined) {
+      throw new ValidationError('Another broadcast is already scheduled at that time.');
+    }
+    const movedId = this.inTransaction(() => {
+      this.deps.instances.setStatus(instanceId, 'cancelled', now);
+      const created = this.deps.instances.create(
+        {
+          slotId: original.slot_id,
+          origin: 'moved',
+          startUtcMs: parsed.newStartUtcMs,
+          originalStartUtcMs: original.scheduled_start_utc,
+          movedFromInstanceId: original.id,
+          title: original.title,
+          category: original.category,
+          note: parsed.note ?? original.note,
+          createdBy: actor.id,
+        },
+        now,
+      );
+      this.deps.audit.record({
+        actorId: actor.id,
+        action: 'schedule.instance.moved',
+        detail: {
+          fromInstanceId: original.id,
+          toInstanceId: created,
+          fromStartUtcMs: original.scheduled_start_utc,
+          toStartUtcMs: parsed.newStartUtcMs,
+        },
+      });
+      this.enqueueDashboardEdit('instance-moved', now);
+      return created;
+    });
+    return {
+      original: this.deps.instances.getById(instanceId) as ScheduleInstanceRow,
+      moved: this.deps.instances.getById(movedId) as ScheduleInstanceRow,
+    };
+  }
+
+  setTentative(instanceId: number, actor: ScheduleActor): ScheduleInstanceRow {
+    return this.setInstanceStatus(instanceId, 'tentative', actor, 'schedule.instance.tentative');
+  }
+
+  setRest(instanceId: number, actor: ScheduleActor): ScheduleInstanceRow {
+    return this.setInstanceStatus(instanceId, 'rest', actor, 'schedule.instance.rest');
+  }
+
+  cancelInstance(instanceId: number, actor: ScheduleActor): ScheduleInstanceRow {
+    return this.setInstanceStatus(instanceId, 'cancelled', actor, 'schedule.instance.cancelled');
+  }
+
+  private setInstanceStatus(
+    instanceId: number,
+    status: 'tentative' | 'rest' | 'cancelled',
+    actor: ScheduleActor,
+    action: string,
+  ): ScheduleInstanceRow {
+    this.requireModerator(actor, action);
+    const instance = this.deps.instances.getById(instanceId);
+    if (instance === undefined) {
+      throw new ValidationError(`No schedule instance with id ${instanceId}.`);
+    }
+    const allowed: Record<string, string[]> = {
+      tentative: ['scheduled'],
+      rest: ['scheduled', 'tentative'],
+      cancelled: ['scheduled', 'tentative', 'rest'],
+    };
+    const allowedFrom = allowed[status];
+    if (allowedFrom === undefined || !allowedFrom.includes(instance.status)) {
+      throw new ValidationError(
+        `Cannot mark instance ${instanceId} as ${status} while it is ${instance.status}.`,
+      );
+    }
+    const now = this.deps.clock.now();
+    this.inTransaction(() => {
+      this.deps.instances.setStatus(instanceId, status, now);
+      this.deps.audit.record({
+        actorId: actor.id,
+        action,
+        detail: { instanceId, fromStatus: instance.status, toStatus: status },
+      });
+      this.enqueueDashboardEdit(`instance-${status}`, now);
+    });
+    return this.deps.instances.getById(instanceId) as ScheduleInstanceRow;
+  }
+
+  /**
+   * Rest day for a recurring slot on a local date: creates a rest
+   * instance (origin 'recurring', status 'rest') that suppresses the
+   * slot for that occurrence — materialization will not create a
+   * scheduled instance for a week that already has one. If the
+   * occurrence is already materialized as scheduled/tentative, that
+   * instance is marked rest instead. The date must fall on the slot's
+   * weekday.
+   */
+  createRestDay(slotId: number, input: unknown, actor: ScheduleActor): ScheduleInstanceRow {
+    const parsed = parseRestDay(input);
+    this.requireModerator(actor, 'schedule.rest_day.create');
+    const slot = this.deps.slots.getById(slotId);
+    if (slot === undefined) throw new ValidationError(`No schedule slot with id ${slotId}.`);
+    if (slot.active === 0) {
+      throw new ValidationError(`Schedule slot ${slotId} is disabled.`);
+    }
+    const timeZone = this.getTimezone();
+    const dateParts = parsed.localDate.split('-').map(Number);
+    const year = dateParts[0];
+    const month = dateParts[1];
+    const day = dateParts[2];
+    if (year === undefined || month === undefined || day === undefined) {
+      throw new ValidationError(`"${parsed.localDate}" is not a real calendar date.`);
+    }
+    const dateUtc = Date.UTC(year, month - 1, day);
+    const roundTrip = new Date(dateUtc);
+    if (
+      roundTrip.getUTCFullYear() !== year ||
+      roundTrip.getUTCMonth() + 1 !== month ||
+      roundTrip.getUTCDate() !== day
+    ) {
+      throw new ValidationError(`"${parsed.localDate}" is not a real calendar date.`);
+    }
+    const localWeekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    if (localWeekday !== slot.weekday) {
+      throw new ValidationError(
+        `Slot "${slot.title}" recurs on weekday ${slot.weekday} (0 = Sunday), ` +
+          `but ${parsed.localDate} is weekday ${localWeekday}.`,
+      );
+    }
+    const { hour, minute } = parseLocalTime(slot.local_time);
+    const resolved = resolveLocalTime(year, month, day, hour, minute, timeZone);
+    const now = this.deps.clock.now();
+    if (resolved.utcMs <= now) {
+      throw new ValidationError('A rest day must be in the future.');
+    }
+    const existing = this.deps.instances.findBySlotAndStart(slotId, resolved.utcMs);
+    // A DST shift is always recorded, even when the moderator also wrote
+    // a note (P1-29): the shift is appended, never silently dropped.
+    const dstNote = resolved.shifted
+      ? dstShiftNote(slot.local_time, resolved.shiftMinutes, parsed.localDate)
+      : null;
+    const note =
+      parsed.note === null ? dstNote : dstNote === null ? parsed.note : `${parsed.note} ${dstNote}`;
+    const id = this.inTransaction(() => {
+      let restId: number;
+      if (existing !== undefined) {
+        // Already a rest day: a no-op — nothing changed, so no audit
+        // entry and no dashboard job.
+        if (existing.status === 'rest') return existing.id;
+        if (existing.status !== 'scheduled' && existing.status !== 'tentative') {
+          throw new ValidationError(
+            `Cannot mark the ${parsed.localDate} occurrence as a rest day while it is ${existing.status}.`,
+          );
+        }
+        this.deps.instances.setStatus(existing.id, 'rest', now);
+        if (note !== null) this.deps.instances.setNote(existing.id, note, now);
+        restId = existing.id;
+      } else {
+        restId = this.deps.instances.create(
+          {
+            slotId: slot.id,
+            origin: 'recurring',
+            startUtcMs: resolved.utcMs,
+            status: 'rest',
+            title: slot.title,
+            category: slot.category,
+            note,
+            createdBy: actor.id,
+          },
+          now,
+        );
+      }
+      this.deps.audit.record({
+        actorId: actor.id,
+        action: 'schedule.rest_day.created',
+        detail: { slotId, instanceId: restId, localDate: parsed.localDate },
+      });
+      this.enqueueDashboardEdit('rest-day', now);
+      return restId;
+    });
+    return this.deps.instances.getById(id) as ScheduleInstanceRow;
+  }
+
+  // ---- Reads ----
+
+  getInstance(id: number): ScheduleInstanceRow | undefined {
+    return this.deps.instances.getById(id);
+  }
+
+  getSlot(id: number): ScheduleSlotRow | undefined {
+    return this.deps.slots.getById(id);
+  }
+
+  listUpcoming(fromUtcMs: number, toUtcMs: number): ScheduleInstanceRow[] {
+    return this.deps.instances.listUpcoming(fromUtcMs, toUtcMs);
+  }
+
+  /** Week key of the local week containing the instant (test helper surface). */
+  weekKeyFor(utcMs: number): string {
+    return weekKeyForInstant(utcMs, this.getTimezone());
+  }
+
+  private requireMovableInstance(instanceId: number): ScheduleInstanceRow {
+    const instance = this.deps.instances.getById(instanceId);
+    if (instance === undefined) {
+      throw new ValidationError(`No schedule instance with id ${instanceId}.`);
+    }
+    if (instance.status !== 'scheduled' && instance.status !== 'tentative') {
+      throw new ValidationError(
+        `Cannot move instance ${instanceId} while it is ${instance.status}.`,
+      );
+    }
+    return instance;
+  }
+}
