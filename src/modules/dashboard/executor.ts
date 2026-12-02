@@ -3,20 +3,25 @@ import { AppError } from '../../core/errors.js';
 /**
  * One shared serialized execution boundary for every dashboard
  * lifecycle operation (Phase 1, Slice 3 corrective, Issue #9
- * P1-R10): startup reattach, poll cycles, ticks, and admin
- * operations (channel change, rebuild) all run through the same
- * executor, so two lifecycle operations can never interleave — the
- * Slice 3 race where a rebuild's deletions and a poll's create ran
- * concurrently, and where startup reattach ran outside the
- * dispatcher's guard, is closed by construction.
+ * P1-R10; mutual exclusion hardened in the Issue #9 follow-up):
+ * startup reattach, poll cycles, ticks, and admin operations
+ * (channel change, rebuild) all run through the same executor, so
+ * two lifecycle operations can never interleave — the Slice 3 race
+ * where a rebuild's deletions and a poll's create ran concurrently,
+ * and where startup reattach ran outside the dispatcher's guard, is
+ * closed by construction.
  *
  * Guarantees:
- * - Serialization, not FIFO fairness: at most one operation runs at
- *   a time; a queued operation waits for its turn, but a new caller
- *   that arrives in the gap between one operation releasing and the
- *   next queued waiter resuming may take the lock first. Ordering
- *   between operations is not promised — only that they never
- *   overlap.
+ * - Mutual exclusion, no barging gap: at most one operation runs at
+ *   a time, and ownership is TRANSFERRED directly from the releasing
+ *   operation to the next queued waiter — the lock is never released
+ *   to "free" and re-acquired, so a new caller arriving between a
+ *   release and a waiter's resume cannot take it first. (The first
+ *   Issue #9 corrective released the lock before waking the waiter,
+ *   which let a barging run acquire in the gap while the resumed
+ *   waiter then set locked=true without rechecking — two operations
+ *   overlapping. That is fixed here: a waiter resumes already owning
+ *   the lock, and queued waiters are served in order.)
  * - Shutdown: `beginStop()` marks the executor stopped and wakes
  *   queued waiters (they throw `ExecutorStoppedError`); `drain()`
  *   waits for the in-flight operation to finish. The shutdown path
@@ -34,7 +39,13 @@ export class ExecutorStoppedError extends AppError {
 export class LifecycleExecutor {
   private stopped = false;
   private locked = false;
-  private waiters: Array<() => void> = [];
+  /**
+   * Queued waiters. Each is resolved with whether it now OWNS the
+   * lock: `true` on a direct transfer from the releasing operation,
+   * `false` when woken by `beginStop()` (no ownership — the waiter
+   * must throw without touching the lock).
+   */
+  private waiters: Array<(ownsLock: boolean) => void> = [];
   private drainResolvers: Array<() => void> = [];
 
   get isStopped(): boolean {
@@ -42,27 +53,49 @@ export class LifecycleExecutor {
   }
 
   /** Queue behind in-flight work. Throws ExecutorStoppedError when
-   * the executor is stopped (before starting, or while waiting). */
+   * the executor is stopped (before starting, or while waiting). A
+   * waiter resumes already owning the lock (transferred on release),
+   * so no new caller can barge in ahead of it. */
   async run<T>(fn: () => Promise<T>): Promise<T> {
     if (this.stopped) throw new ExecutorStoppedError();
     if (this.locked) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
-      if (this.stopped) {
-        this.maybeResolveDrain();
+      const ownsLock = await new Promise<boolean>((resolve) => this.waiters.push(resolve));
+      if (!ownsLock) {
+        // Woken by beginStop(): we never owned the lock.
         throw new ExecutorStoppedError();
       }
+      if (this.stopped) {
+        // Stop was requested after the lock was transferred to us but
+        // before we resumed: hand the lock on and refuse to run.
+        this.release();
+        throw new ExecutorStoppedError();
+      }
+    } else {
+      // No await between the stopped check above and setting the lock
+      // here, so stop() cannot interleave and leave a run starting
+      // after the drain has returned.
+      this.locked = true;
     }
-    // No await between the stopped check above and setting the lock
-    // here, so stop() cannot interleave and leave a run starting
-    // after the drain has returned.
-    this.locked = true;
     try {
       return await fn();
     } finally {
+      this.release();
+    }
+  }
+
+  /**
+   * Hand the lock to the next queued waiter, or free it when nobody
+   * waits. Ownership is transferred directly — `locked` stays true
+   * across the handoff, so there is no gap in which a new `run()`
+   * could acquire ahead of the waiter (P1-R10 follow-up).
+   */
+  private release(): void {
+    const next = this.waiters.shift();
+    if (next !== undefined) {
+      next(true);
+    } else {
       this.locked = false;
-      const next = this.waiters.shift();
-      if (next !== undefined) next();
-      else this.maybeResolveDrain();
+      this.maybeResolveDrain();
     }
   }
 
@@ -74,7 +107,7 @@ export class LifecycleExecutor {
   beginStop(): void {
     this.stopped = true;
     const queued = this.waiters.splice(0);
-    for (const wake of queued) wake();
+    for (const wake of queued) wake(false);
     if (!this.locked) this.maybeResolveDrain();
   }
 

@@ -560,3 +560,106 @@ describe('dashboard lifecycle — Issue #9 corrective (P1-R12, P1-R13, P1-R14)',
     expect(JSON.parse(rows[0]!.detail)).toMatchObject({ action: 'stored-message-gone' });
   });
 });
+
+describe('dashboard lifecycle — Issue #9 follow-up (durable recovery intent)', () => {
+  it('an ambiguous create on the no-job path leaves a durable barrier that blocks the next cycle', async () => {
+    const { lifecycle, gateway, outbox } = buildHarness();
+    await lifecycle.ensureDashboard();
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    gateway.failNext('send', new Error('network down'));
+    // Tick-like cycle: no job exists, so nothing is parked — the
+    // barrier recorded before the send is the only gate.
+    const failed = await lifecycle.ensureDashboard();
+    expect(failed).toEqual({ outcome: 'needs-review', reason: 'create-failed' });
+    expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
+      'create-in-progress',
+    ]);
+    // The failed send attempt is recorded in the call log; the
+    // blocked cycle below must not add another one.
+    const sendsAfterFailure = gateway.callsOf('send').length;
+    const blocked = await lifecycle.ensureDashboard();
+    expect(blocked).toEqual({ outcome: 'needs-review', reason: 'review-gate' });
+    expect(gateway.callsOf('send')).toHaveLength(sendsAfterFailure);
+  });
+
+  it('a create that landed but reported failure is adopted on the next cycle and clears the barrier', async () => {
+    const { lifecycle, gateway, outbox } = buildHarness();
+    await lifecycle.ensureDashboard();
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    gateway.sendAppliesThenFails = true;
+    const failed = await lifecycle.ensureDashboard();
+    expect(failed).toEqual({ outcome: 'needs-review', reason: 'create-failed' });
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
+    expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
+      'create-in-progress',
+    ]);
+    const adopted = await lifecycle.ensureDashboard();
+    expect(adopted).toEqual({ outcome: 'delivered', action: 'adopted', messageId: '1001' });
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+    expect(gateway.callsOf('send')).toHaveLength(2);
+  });
+
+  it('a verified no-op clears a stale create barrier (crash between persist and clear)', async () => {
+    const { lifecycle, outbox } = buildHarness();
+    await lifecycle.ensureDashboard();
+    // The dashboard is healthy, but a create barrier lingers from a
+    // crash after persistState and before the clear.
+    outbox.recordReviewBarrier(GUILD_ID, 'create-in-progress', NOW);
+    expect(outbox.listNeedsReviewDashboardEdits()).toHaveLength(1);
+    const result = await lifecycle.ensureDashboard();
+    expect(result).toEqual({ outcome: 'delivered', action: 'no-op', messageId: '1000' });
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+
+  it('a rebuild partial-deletion failure leaves a barrier; adopt does not clear it, admin rebuild does', async () => {
+    const { lifecycle, gateway, outbox, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    gateway.failNext('delete', new Error('network down'));
+    const result = await lifecycle.rebuild(owner);
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'delete-failed' });
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(2);
+    expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
+      'rebuild-delete-in-progress',
+    ]);
+    // The stored message vanishes: the next automatic cycle adopts
+    // the seeded stale message, but the failed deletion is still
+    // unresolved — the barrier must survive the adopt.
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    const adopted = await lifecycle.ensureDashboard();
+    expect(adopted).toEqual({ outcome: 'delivered', action: 'adopted', messageId: 'seed-stale' });
+    expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
+      'rebuild-delete-in-progress',
+    ]);
+    // Only a delivered admin rebuild resolves it.
+    const rebuilt = await lifecycle.rebuild(owner);
+    expect(rebuilt.outcome).toBe('delivered');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+
+  it('a failed channel-change deletion leaves a barrier that blocks automatic creates', async () => {
+    const { lifecycle, gateway, settings, outbox, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.failNext('delete', new Error('network down'));
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'delete-failed' });
+    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
+    expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
+      'change-channel-delete-in-progress',
+    ]);
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    const blocked = await lifecycle.ensureDashboard();
+    expect(blocked).toEqual({ outcome: 'needs-review', reason: 'review-gate' });
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    // The admin retry succeeds and clears the barrier.
+    const moved = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(moved.outcome).toBe('changed');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+});

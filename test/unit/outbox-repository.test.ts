@@ -184,3 +184,47 @@ describe('outbox park / reconcile / counts (P1-17, P1-R11, P1-R12)', () => {
     expect(outbox.countByKindAndState('announce', 'pending')).toBe(0);
   });
 });
+
+describe('outbox review barriers (P1-R10/R12/R13 follow-up)', () => {
+  it('records a barrier visible to the review gate and clears it by reason', () => {
+    const { outbox } = buildHarness();
+    const id = outbox.recordReviewBarrier(FIXTURES.guildId, 'create-in-progress', 2000);
+    expect(typeof id).toBe('number');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([
+      { id, parkedReason: 'create-in-progress' },
+    ]);
+    expect(outbox.countByKindAndState('dashboard-edit', 'needs_review')).toBe(1);
+    expect(outbox.clearNeedsReviewByReasons(['create-in-progress'], 3000)).toBe(1);
+    expect(outbox.getById(id)?.state).toBe('superseded');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+    expect(outbox.clearNeedsReviewByReasons(['create-in-progress'], 3001)).toBe(0);
+  });
+
+  it('clearing is scoped to the listed reasons; other barriers survive', () => {
+    const { outbox } = buildHarness();
+    const a = outbox.recordReviewBarrier(FIXTURES.guildId, 'create-in-progress', 2000);
+    const b = outbox.recordReviewBarrier(FIXTURES.guildId, 'rebuild-delete-in-progress', 2001);
+    expect(outbox.clearNeedsReviewByReasons(['create-in-progress'], 3000)).toBe(1);
+    expect(outbox.getById(a)?.state).toBe('superseded');
+    expect(outbox.getById(b)?.state).toBe('needs_review');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([
+      { id: b, parkedReason: 'rebuild-delete-in-progress' },
+    ]);
+  });
+
+  it('a barrier does not disturb the pending queue', () => {
+    const { outbox, jobId } = buildHarness();
+    outbox.recordReviewBarrier(FIXTURES.guildId, 'create-in-progress', 2000);
+    expect(outbox.getPendingDashboardEdit()?.id).toBe(jobId);
+    expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(1);
+    expect(outbox.countByKindAndState('dashboard-edit', 'needs_review')).toBe(1);
+  });
+
+  it('a barrier survives stale-dispatching reconciliation', () => {
+    const { outbox, lock, jobId } = buildHarness();
+    outbox.claimDashboardEdit(jobId, lock.instanceId, lock.ownershipEpoch!, 2000);
+    const barrierId = outbox.recordReviewBarrier(FIXTURES.guildId, 'create-in-progress', 2001);
+    expect(outbox.reconcileStaleDispatching(3000)).toEqual({ requeued: 1, superseded: 0 });
+    expect(outbox.getById(barrierId)?.state).toBe('needs_review');
+  });
+});

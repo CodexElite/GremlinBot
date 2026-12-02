@@ -82,6 +82,15 @@ export class FakeDashboardGateway implements DashboardGateway {
    * next cycle instead of blindly retrying the edit.
    */
   editAppliesThenFails = false;
+  /**
+   * When true, the next send creates the message and THEN throws an
+   * ambiguous error — the applied-but-timeout case for creates
+   * (P1-R10/R12/R13 follow-up): the server accepted the POST but the
+   * response was lost. The next cycle must ADOPT the created message
+   * (clearing the create-intent gates) instead of creating a second
+   * one.
+   */
+  sendAppliesThenFails = false;
   /** Per-channel access; default is full access everywhere. */
   private readonly access = new Map<string, ChannelAccess>();
   /** nonce -> the message it created (P1-R13 dedup). */
@@ -181,6 +190,10 @@ export class FakeDashboardGateway implements DashboardGateway {
     list.push(message);
     this.channels.set(channelId, list);
     if (body.nonce !== undefined) this.nonceToId.set(body.nonce, id);
+    if (this.sendAppliesThenFails) {
+      this.sendAppliesThenFails = false;
+      throw new Error('send response lost');
+    }
     return { id, channelId };
   }
 

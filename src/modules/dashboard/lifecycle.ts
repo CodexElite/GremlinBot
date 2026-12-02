@@ -136,6 +136,28 @@ const CHANNEL_ID_PATTERN = /^\d{16,20}$/;
  * automatic creates until an admin resolves it. */
 const REVIEW_GATE_NON_BLOCKING = new Set(['not-configured', 'invalid-channel-id']);
 
+/**
+ * Reasons whose uncertainty is resolved by verifying the live
+ * dashboard is the intended payload (P1-R10/R12/R13 follow-up): the
+ * create barrier itself, a park after an ambiguous create, and a
+ * park recorded when a cycle was blocked by the gate. A create that
+ * succeeded, a single-candidate adopt, or a verified no-op all prove
+ * the live dashboard matches the intended payload, so these three
+ * are stale afterwards. Any other reason (a failed deletion, an
+ * identity mismatch) is NOT in this set — only an admin operation
+ * resolves those.
+ */
+const CREATE_INTENT_REASONS = ['create-in-progress', 'create-failed', 'review-gate'] as const;
+
+/** Barrier reasons recorded before destructive operations (P1-R10/
+ * R12/R13 follow-up). These are cleared only by a delivered admin
+ * operation — an adopt or no-op never clears them, because the
+ * failed deletion they record is not resolved by the dashboard
+ * merely existing again. */
+const REBUILD_BARRIER_REASON = 'rebuild-delete-in-progress';
+const CHANGE_CHANNEL_BARRIER_REASON = 'change-channel-delete-in-progress';
+const CREATE_BARRIER_REASON = 'create-in-progress';
+
 export class DashboardLifecycle {
   constructor(private readonly deps: DashboardLifecycleDeps) {}
 
@@ -294,6 +316,42 @@ export class DashboardLifecycle {
     }
   }
 
+  /**
+   * Record durable operation intent (P1-R10/R12/R13 follow-up): a
+   * review barrier persisted BEFORE an ambiguous or destructive
+   * external call, so a crash before any park — or a failure on a
+   * path that has no job to park (tick, startup reattach, admin) —
+   * still leaves a gate that blocks automatic creates. The barrier
+   * is a needs_review dashboard-edit job, so the existing review
+   * gate reads it with no schema change.
+   */
+  private recordBarrier(reason: string): void {
+    this.deps.outbox.recordReviewBarrier(this.deps.guildId, reason, this.deps.clock.now());
+  }
+
+  /**
+   * Clear create-intent gates once their outcome is VERIFIED
+   * resolved (P1-R10/R12/R13 follow-up): a create that succeeded, a
+   * single-candidate adopt, or a verified no-op all prove the live
+   * dashboard is the intended one, so the create barrier, a park
+   * after an ambiguous create, and a park recorded when a cycle was
+   * blocked by the gate are all stale. Reasons unrelated to the
+   * create intent (a failed deletion, an identity mismatch) are
+   * untouched — only an admin operation resolves those.
+   */
+  private clearCreateIntentGates(): void {
+    const cleared = this.deps.outbox.clearNeedsReviewByReasons(
+      [...CREATE_INTENT_REASONS],
+      this.deps.clock.now(),
+    );
+    if (cleared > 0) {
+      this.deps.logger.info(
+        { cleared },
+        'dashboard create-intent gates cleared by verified resolution',
+      );
+    }
+  }
+
   /** Record a self-healing recovery (P1-R14): a stored message that
    * vanished, or a crash-created message that was adopted, is logged
    * and audited — silently recreating a dashboard is not acceptable. */
@@ -347,7 +405,7 @@ export class DashboardLifecycle {
    * procedure already confirmed deletion/absence, and the admin is
    * the resolution. Automatic cycles never set it.
    */
-  async ensureDashboard(opts: { adminRetry?: boolean } = {}): Promise<EnsureResult> {
+  async ensureDashboard(opts: { adminRetry?: boolean | undefined } = {}): Promise<EnsureResult> {
     const configured = this.configuredChannelId();
     if (!configured.ok) {
       if (configured.reason === 'not-configured') return { outcome: 'not-configured' };
@@ -365,6 +423,7 @@ export class DashboardLifecycle {
         state.channel_id,
         built,
         now,
+        opts,
       );
     } else {
       result = await this.recoverAndCreate(configured.channelId, built, now, opts);
@@ -385,6 +444,7 @@ export class DashboardLifecycle {
     storedChannelId: string | null,
     built: BuiltDashboardPayload,
     now: number,
+    opts: { adminRetry?: boolean | undefined },
   ): Promise<EnsureResult> {
     let stored: ApiMessageShape | null;
     try {
@@ -401,7 +461,7 @@ export class DashboardLifecycle {
       // configured channel. The recreation is self-healing, so it is
       // audited, not silent (P1-R14).
       this.auditSelfHealed({ action: 'stored-message-gone', messageId: storedMessageId });
-      return this.recoverAndCreate(configuredChannelId, built, now, {});
+      return this.recoverAndCreate(configuredChannelId, built, now, opts);
     }
     // P1-R12: validate identity BEFORE touching the message — a
     // stored ID pointing at a stranger's message is never edited.
@@ -419,14 +479,19 @@ export class DashboardLifecycle {
         built,
         now,
         wrongChannel: true,
+        adminRetry: opts.adminRetry,
       });
     }
     // P1-R13: compare the LIVE message's payload hash against the
     // intended one — not the stored hash. If they match, the last
     // (possibly ambiguous) edit DID apply: no-op, no blind retry. If
-    // they differ, the edit genuinely did not land.
+    // they differ, the edit genuinely did not land. A match also
+    // VERIFIES any outstanding create intent resolved (P1-R10/R12/
+    // R13 follow-up): the live dashboard is the intended one, so
+    // create barriers and create-failed/review-gate parks are stale.
     const fetchedHash = hashFetchedDashboard(stored);
     if (fetchedHash !== null && fetchedHash === built.hash) {
+      this.clearCreateIntentGates();
       return { outcome: 'delivered', action: 'no-op', messageId: stored.id };
     }
     return this.editInPlace({
@@ -436,6 +501,7 @@ export class DashboardLifecycle {
       built,
       now,
       wrongChannel: false,
+      adminRetry: opts.adminRetry,
     });
   }
 
@@ -446,6 +512,7 @@ export class DashboardLifecycle {
     built: BuiltDashboardPayload;
     now: number;
     wrongChannel: boolean;
+    adminRetry?: boolean | undefined;
   }): Promise<EnsureResult> {
     this.verifyEpoch();
     try {
@@ -455,7 +522,9 @@ export class DashboardLifecycle {
       if (isUnknownMessage(error)) {
         // Authoritative absence discovered by the edit — recover in
         // the configured channel (P1-22).
-        return this.recoverAndCreate(args.recoveryChannelId, args.built, args.now, {});
+        return this.recoverAndCreate(args.recoveryChannelId, args.built, args.now, {
+          adminRetry: args.adminRetry,
+        });
       }
       // Ambiguous outcome (P1-23): never blindly retry.
       return this.needsReview('edit-ambiguous', { error: describeDiscordError(error) });
@@ -491,7 +560,7 @@ export class DashboardLifecycle {
     channelId: string,
     built: BuiltDashboardPayload,
     now: number,
-    opts: { adminRetry?: boolean },
+    opts: { adminRetry?: boolean | undefined },
   ): Promise<EnsureResult> {
     this.verifyEpoch();
     const searchable = await this.assertSearchable(channelId);
@@ -546,6 +615,10 @@ export class DashboardLifecycle {
           candidates: candidates.length,
         });
       }
+      // Single-candidate adopt VERIFIES the create intent resolved
+      // (P1-R10/R12/R13 follow-up): the crash-created message is the
+      // current dashboard, so create-intent gates are stale.
+      this.clearCreateIntentGates();
       return { outcome: 'delivered', action: 'adopted', messageId: newest.id };
     }
     this.verifyEpoch();
@@ -578,6 +651,9 @@ export class DashboardLifecycle {
         candidates: candidates.length,
       });
     }
+    // Single-candidate adopt after a reconciling edit: same verified
+    // resolution as the hash-match adopt above.
+    this.clearCreateIntentGates();
     return { outcome: 'delivered', action: 'adopted', messageId: newest.id };
   }
 
@@ -587,6 +663,13 @@ export class DashboardLifecycle {
     now: number,
   ): Promise<EnsureResult> {
     this.verifyEpoch();
+    // P1-R10/R12/R13 follow-up: record the intent BEFORE the
+    // ambiguous call. If the send fails ambiguously — or the process
+    // dies before anything parks a job — the barrier still blocks
+    // automatic creates until the outcome is verified or an admin
+    // resolves it. A nonce is not a substitute: it changes with the
+    // payload and expires within minutes.
+    this.recordBarrier(CREATE_BARRIER_REASON);
     let sent: { id: string; channelId: string };
     try {
       // P1-R13: deterministic per-(channel, payload) nonce with
@@ -600,7 +683,9 @@ export class DashboardLifecycle {
       this.rethrowIfLockLost(error);
       // Ambiguous: the send may have been accepted. Do not retry
       // blindly — the next cycle's recovery search will adopt the
-      // message if it exists (P1-21).
+      // message if it exists (P1-21). The barrier recorded above
+      // stays: the outcome is unverified until an adopt, a verified
+      // no-op, or an admin operation resolves it.
       return this.needsReview('create-failed', { error: describeDiscordError(error) });
     }
     this.persistState({
@@ -609,6 +694,10 @@ export class DashboardLifecycle {
       lastPayloadHash: built.hash,
       lastRenderedAt: now,
     });
+    // The create succeeded and the state is persisted: verified
+    // resolution — clear create-intent gates (including the barrier
+    // this call recorded).
+    this.clearCreateIntentGates();
     return { outcome: 'delivered', action: 'created', messageId: sent.id };
   }
 
@@ -677,6 +766,11 @@ export class DashboardLifecycle {
       return destination;
     }
     this.verifyEpoch();
+    // P1-R10/R12/R13 follow-up: record the intent BEFORE any
+    // deletion. If a deletion fails ambiguously — or the process dies
+    // before the failure is parked — the barrier still blocks
+    // automatic creates until an admin operation resolves it.
+    this.recordBarrier(CHANGE_CHANNEL_BARRIER_REASON);
     const state = this.deps.dashboardState.get(this.deps.guildId);
     if (state?.message_id !== null && state?.message_id !== undefined) {
       const oldChannelId = state.channel_id ?? (configured.ok ? configured.channelId : undefined);
@@ -922,6 +1016,12 @@ export class DashboardLifecycle {
         toDelete.set(message.id, { channelId: message.channel_id, id: message.id });
       }
     }
+    // P1-R10/R12/R13 follow-up: record the intent BEFORE the first
+    // deletion. A partial deletion failure leaves a durable barrier
+    // (a rebuild has no job to park), so no automatic cycle creates
+    // while the deletion is unresolved — the failure is resolved
+    // only by an explicit admin operation.
+    this.recordBarrier(REBUILD_BARRIER_REASON);
     for (const target of toDelete.values()) {
       this.verifyEpoch();
       try {

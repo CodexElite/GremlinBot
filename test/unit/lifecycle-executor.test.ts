@@ -114,3 +114,73 @@ describe('lifecycle executor — shutdown drain (P1-R10)', () => {
     expect(executor.isStopped).toBe(true);
   });
 });
+
+describe('lifecycle executor — mutual exclusion (P1-R10 follow-up)', () => {
+  it('a new run cannot barge in ahead of a queued waiter', async () => {
+    // Regression for the release-then-wake gap: the first corrective
+    // set locked=false before waking the waiter, so a run arriving
+    // in the gap acquired the lock and then the resumed waiter set
+    // locked=true without rechecking — two operations overlapping.
+    // Ownership is now transferred directly, so the barging run must
+    // queue behind the waiter. The microtask order here is
+    // deterministic: resolving the gate queues A's continuation ahead
+    // of this test's continuation, and A's release queues B's
+    // continuation behind it — so the barging run() below executes
+    // after A's release and before B resumes.
+    const executor = new LifecycleExecutor();
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    const order: string[] = [];
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    const track = async (name: string): Promise<void> => {
+      concurrent += 1;
+      maxConcurrent = Math.max(maxConcurrent, concurrent);
+      order.push(name);
+      await Promise.resolve();
+      concurrent -= 1;
+    };
+    const a = executor.run(async () => {
+      await gate;
+    });
+    const b = executor.run(() => track('b'));
+    resolveGate();
+    await Promise.resolve();
+    const c = executor.run(() => track('c'));
+    await Promise.all([a, b, c]);
+    expect(order).toEqual(['b', 'c']);
+    expect(maxConcurrent).toBe(1);
+  });
+
+  it('stop() rejects a queued waiter and still waits for the in-flight operation', async () => {
+    const executor = new LifecycleExecutor();
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    let waiterRan = false;
+    const a = executor.run(() => gate);
+    const b = executor.run(async () => {
+      waiterRan = true;
+    });
+    // Silence the expected rejection (asserted below).
+    void b.catch(() => undefined);
+    let stopResolved = false;
+    const stopping = executor.stop();
+    void stopping.then(() => {
+      stopResolved = true;
+    });
+    await Promise.resolve();
+    // The waiter was rejected, but stop() is still waiting on A.
+    expect(stopResolved).toBe(false);
+    await expect(b).rejects.toBeInstanceOf(ExecutorStoppedError);
+    resolveGate();
+    await stopping;
+    expect(stopResolved).toBe(true);
+    expect(waiterRan).toBe(false);
+    await expect(executor.run(async () => 'x')).rejects.toBeInstanceOf(ExecutorStoppedError);
+    await a;
+  });
+});

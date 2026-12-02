@@ -83,6 +83,7 @@ function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {
   schedule.materialize();
   return {
     db,
+    audit,
     settings,
     lock,
     gateway,
@@ -446,5 +447,82 @@ describe('dashboard dispatcher — Issue #9 corrective (P1-R10, P1-R11, P1-R14)'
       reason: 'not-ready',
     });
     expect(gateway.calls).toHaveLength(0);
+  });
+});
+
+describe('dashboard dispatcher — Issue #9 follow-up (durable recovery intent)', () => {
+  it('a barrier survives restart: a fresh dispatcher with a new lock epoch still sees the gate', async () => {
+    const {
+      db,
+      lock,
+      settings,
+      schedule,
+      dashboardState,
+      outbox,
+      audit,
+      dispatcher,
+      gateway,
+      owner,
+    } = buildHarness();
+    dispatcher.start();
+    await dispatcher.poll();
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    // Tick-path ambiguous create: no job exists, so nothing is
+    // parked — the barrier recorded before the send is the only gate.
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    gateway.failNext('send', new Error('network down'));
+    await dispatcher.tick();
+    expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
+      'create-in-progress',
+    ]);
+    // The failed send attempt is recorded in the call log; the
+    // restart cycles below must not add another one.
+    const sendsAfterFailure = gateway.callsOf('send').length;
+    // Simulate a process restart: the old process is gone (its lock
+    // released, as on a clean exit — a crash leaves the lock stale
+    // instead, which is lock behavior already covered elsewhere), a
+    // new lock epoch, a new lifecycle and dispatcher, the same
+    // database and gateway.
+    lock.release();
+    const lock2 = new InstanceLock(db, 60, testLogger);
+    expect(lock2.acquire()).toBe(true);
+    const lifecycle2 = new DashboardLifecycle({
+      dashboardState,
+      audit,
+      settings,
+      schedule,
+      gateway,
+      lock: lock2,
+      clock: { now: () => NOW },
+      logger: testLogger,
+      guildId: GUILD_ID,
+      outbox,
+    });
+    const lostCalls2: { jobId?: number; reason: string }[] = [];
+    const dispatcher2 = new DashboardDispatcher({
+      lifecycle: lifecycle2,
+      outbox,
+      audit,
+      lock: lock2,
+      clock: { now: () => NOW },
+      logger: testLogger,
+      onOwnershipLost: (detail) => {
+        lostCalls2.push(detail);
+      },
+    });
+    dispatcher2.markReady();
+    dispatcher2.start();
+    // Startup reattach must not create while the barrier stands.
+    expect(await dispatcher2.reattach()).toEqual({
+      outcome: 'needs-review',
+      reason: 'review-gate',
+    });
+    expect(gateway.callsOf('send')).toHaveLength(sendsAfterFailure);
+    // An admin rebuild resolves it and posts fresh.
+    const rebuilt = await dispatcher2.rebuild(owner);
+    expect(rebuilt.outcome).toBe('delivered');
+    expect(gateway.callsOf('send')).toHaveLength(sendsAfterFailure + 1);
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+    expect(lostCalls2).toEqual([]);
   });
 });

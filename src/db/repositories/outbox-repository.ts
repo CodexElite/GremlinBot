@@ -271,6 +271,65 @@ export class OutboxRepository {
     return result.changes;
   }
 
+  /**
+   * Record durable operation intent (P1-R10/R12/R13 follow-up): a
+   * review barrier persisted BEFORE an ambiguous or destructive
+   * external call (a create, a rebuild deletion, a channel-change
+   * deletion), so a crash before any park — or a failure on a path
+   * that has no job to park (tick, startup reattach, admin) — still
+   * leaves a gate that blocks automatic creates. The barrier IS a
+   * needs_review dashboard-edit job carrying its reason in
+   * `parkedReason`, so the existing review gate reads it with no
+   * schema change, and it never disturbs the pending queue (only
+   * `pending` jobs are subject to the unique pending index, and
+   * enqueueing supersedes pending jobs only). Cleared only on
+   * verified resolution (see `clearNeedsReviewByReasons`) or by a
+   * delivered admin operation (`resolveNeedsReviewDashboardEdits`).
+   */
+  recordReviewBarrier(guildId: string, reason: string, now = Date.now()): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO outbox_jobs (idempotency_key, kind, payload, state, attempts, created_at, updated_at)
+         VALUES (?, 'dashboard-edit', ?, 'needs_review', 0, ?, ?)`,
+      )
+      .run(
+        `barrier:${reason}:${now}:${randomUUID()}`,
+        JSON.stringify({ guildId, parkedReason: reason, barrier: true }),
+        now,
+        now,
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  /**
+   * Clear needs_review dashboard-edit jobs (parked jobs and review
+   * barriers alike — both carry their reason in `parkedReason`)
+   * whose reason is one of `reasons`, superseding them (rows
+   * preserved). Call only when the outcome those reasons describe
+   * is VERIFIED resolved — e.g. a single-candidate adopt or a
+   * verified no-op proves the live dashboard is the intended one,
+   * so create-intent gates recorded against it are stale. Reasons
+   * unrelated to the verified outcome (a failed deletion, an
+   * identity mismatch) are untouched: only an admin operation
+   * resolves those.
+   */
+  clearNeedsReviewByReasons(reasons: string[], now = Date.now()): number {
+    if (reasons.length === 0) return 0;
+    const jobs = this.listNeedsReviewDashboardEdits();
+    const ids = jobs
+      .filter((job) => job.parkedReason !== null && reasons.includes(job.parkedReason))
+      .map((job) => job.id);
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    const result = this.db
+      .prepare(
+        `UPDATE outbox_jobs SET state = 'superseded', updated_at = ?
+         WHERE id IN (${placeholders}) AND kind = 'dashboard-edit' AND state = 'needs_review'`,
+      )
+      .run(now, ...ids);
+    return result.changes;
+  }
+
   /** Stuck-job visibility for /status (P1-17): count by kind + state. */
   countByKindAndState(kind: string, state: string): number {
     const row = this.db

@@ -384,6 +384,133 @@ and creates nothing.
   (`test/unit/discord-gateway.test.ts`); the first live Discord
   exercise is still the Slice 6 test-guild run.
 
+## Corrective follow-up — Issue #9, executor mutual exclusion + durable recovery intent
+
+Rune's follow-up review of the corrective commit `5a075ce0` (CI
+run #24 green) found two remaining blocking findings. Both are
+addressed here; no schema change, no Slice 4 work.
+
+### Executor mutual exclusion (P1-R10 follow-up)
+
+Rune: the first corrective's executor released `locked=false`
+before waking the waiter; a new `run()` arriving in the gap could
+acquire, and the resumed waiter then set `locked=true` without
+rechecking — two operations overlapping. Mutual exclusion failure,
+not merely FIFO fairness.
+
+Fix (`src/modules/dashboard/executor.ts`): ownership is
+transferred directly on release. The lock is never set free and
+re-acquired — `release()` hands it to the next queued waiter,
+which resumes already owning it, so there is no gap for a barging
+run to take. Waiters resolve with whether they own the lock:
+`true` on a direct transfer, `false` when woken by `beginStop()`
+(no ownership — the waiter throws without touching the lock). A
+waiter transferred just before a stop was requested releases the
+lock and refuses to run. Queued waiters are served in order. The
+docstring's old barging caveat is removed — it described the bug,
+not a design choice.
+
+Regression tests (`test/unit/lifecycle-executor.test.ts`, +2):
+a deterministic barging test (a run arriving between a release
+and the waiter's resume must queue behind it — order `['b', 'c']`,
+max concurrency 1) and a drain test (`stop()` rejects the queued
+waiter and still waits for the in-flight operation).
+
+### Durable recovery intent (P1-R12/R13 follow-up)
+
+Rune: the review gate only queried parked outbox jobs, but
+tick/startup/admin failure paths do not park a job — a rebuild
+partial deletion or an ambiguous create could therefore leave no
+durable gate, including a crash before parking. The nonce is not a
+substitute: it changes with the payload and expires within
+minutes.
+
+Fix: operation intent is now persisted BEFORE the ambiguous or
+destructive external call, using existing storage. New
+`OutboxRepository.recordReviewBarrier(guildId, reason, now)` inserts
+a `needs_review` dashboard-edit job carrying its reason in
+`parkedReason` — the existing review gate reads it with no schema
+change, and it never disturbs the pending queue (only `pending`
+jobs are subject to the unique pending index). Barriers are
+recorded in:
+
+- `createFresh`, reason `'create-in-progress'` — before the send.
+- `rebuild`, reason `'rebuild-delete-in-progress'` — before the
+  first deletion.
+- `changeChannel`, reason `'change-channel-delete-in-progress'` —
+  before the deletion phase (after the destination check).
+
+Clearing is verified-resolution-only (new
+`clearNeedsReviewByReasons(reasons, now)`, reason-scoped,
+superseding rows preserved):
+
+- A create that succeeds clears the create-intent reasons.
+- A single-candidate adopt clears them too — the crash-created
+  message IS the current dashboard, so the create intent is
+  verified resolved. A multiple-candidate adopt does NOT clear
+  them (the duplication is unresolved).
+- A verified no-op clears them too — the live message matches
+  the intended payload, so any outstanding create intent is
+  moot. This also covers the crash window between `persistState`
+  and the clear.
+- Rebuild/change-channel barriers are cleared only by a delivered
+  admin operation (`resolveReviewGate`) — an adopt or no-op never
+  clears them, because the failed deletion they record is not
+  resolved by the dashboard merely existing again.
+
+The create-intent set is `['create-in-progress', 'create-failed',
+'review-gate']` — the barrier, a park after an ambiguous create,
+and a park recorded when a cycle was blocked by the gate. The
+`'review-gate'` park is no longer self-sustaining: it clears when
+the underlying create intent is verified resolved, because the
+gate is a live query over all blocking reasons — removing a stale
+marker cannot unblock anything whose cause persists.
+
+Bug found while writing the tests: `ensureDashboard` passed
+`adminRetry` to the direct `recoverAndCreate` call but
+`reattachToStored` and `editInPlace` dropped it on their recovery
+paths (passing `{}`), so an admin operation's own barrier blocked
+its own create — `changeChannel` returned `'review-gate'`
+instead of `'changed'`. `adminRetry` is now threaded through
+both. (It was latent before the barriers existed: with no parked
+jobs, the gate never engaged, so the dropped flag had no effect.)
+
+Tests added (+10):
+
+- `test/unit/outbox-repository.test.ts` (+4): barrier record +
+  reason-scoped clear, clearing scoped to listed reasons, barrier
+  leaves the pending queue alone, barrier survives stale-dispatching
+  reconciliation.
+- `test/unit/dashboard-lifecycle.test.ts` (+5): ambiguous create
+  on the no-job path leaves a barrier that blocks the next cycle;
+  applied-but-timeout create is adopted next cycle and clears the
+  barrier (new fake flag `sendAppliesThenFails`); verified no-op
+  clears a stale create barrier; rebuild partial deletion leaves a
+  barrier that survives adopt and is cleared only by an admin
+  rebuild; failed channel-change deletion leaves a barrier that
+  blocks automatic creates until the admin retry succeeds.
+- `test/integration/dashboard-dispatcher.test.ts` (+1): barrier
+  survives restart — a fresh dispatcher with a new lock epoch
+  (same DB, same gateway) sees the gate on startup reattach, and
+  an admin rebuild resolves it.
+
+Two test bugs found while writing (both in the tests, not the
+code): the fake records a send attempt in its call log before the
+scripted failure throws, so the failed attempt counts — assertions
+now capture the count after the failure and assert no growth; and
+the restart test first tried to acquire a second lock while the
+first lock's heartbeat was still fresh (correctly refused) — the
+old lock is now released first to simulate the old process being
+gone.
+
+## Gates after the follow-up commit
+
+- `npm test`: **22 files, 325 tests, all passing** (was 22 files /
+  313 tests; +12 new).
+- `tsc --noEmit`, `eslint src test`, `prettier --check .`,
+  `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged.
+
 ## Open items / not in this slice
 
 - Slice 4 — admin commands (`/schedule`, `/dashboard`,
