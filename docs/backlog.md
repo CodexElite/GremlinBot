@@ -31,12 +31,14 @@ rewrite was requested. Spec v0.2 + Addendum R2 remain the technical baseline.
 - GitHub Actions CI (lint, typecheck, tests, audit, licence inventory, Docker build)
 - Backlog + acceptance matrix (this document and docs/acceptance-matrix.md)
 
-## Phase 1 — authorized, pending Phase 0 report review
+## Phase 1 — authorized Dec 2, 2026 (Phase 0 formally accepted; Issues #1–#5 closed)
 
 Dashboard, schedule services/commands, Components V2 persistent dashboard,
 settings commands, privacy statement (docs/privacy.md), deletion procedures
-(F-2, F-3), dashboard edit serialization (F-5). Do not start until the Phase 0
-report is reviewed.
+(F-2, F-3), dashboard edit serialization (F-5). Implementation plan:
+`docs/phase-1-plan.md` (traceability P1-01–P1-18, six-slice sequence,
+acceptance gate, testing strategy). Phase 1 report goes to independent
+review before Phase 2 starts.
 
 ## Phase 2 — NOT authorized
 
