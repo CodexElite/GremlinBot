@@ -91,40 +91,93 @@ describe('outbox claim / complete (P1-19)', () => {
   });
 });
 
-describe('outbox park / requeue / counts (P1-17, P1-21)', () => {
-  it('parks a pending job as needs_review; parking a delivered job is a no-op', () => {
+describe('outbox park / reconcile / counts (P1-17, P1-R11, P1-R12)', () => {
+  it('parks a pending job as needs_review with a reason; parking a delivered job is a no-op', () => {
     const { outbox, lock, jobId } = buildHarness();
-    expect(outbox.parkNeedsReview(jobId, 2000)).toBe(true);
+    const epoch = lock.ownershipEpoch!;
+    expect(outbox.parkNeedsReview(jobId, 2000, epoch, lock.instanceId, 'delete-failed')).toBe(true);
     expect(outbox.getById(jobId)?.state).toBe('needs_review');
-    expect(outbox.parkNeedsReview(jobId, 2001)).toBe(false);
-    const second = outbox.enqueueDashboardEdit(FIXTURES.guildId, 'second', 3000);
-    expect(outbox.claimDashboardEdit(second, lock.instanceId, lock.ownershipEpoch!, 3001)).toBe(
-      true,
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([
+      { id: jobId, parkedReason: 'delete-failed' },
+    ]);
+    expect(outbox.parkNeedsReview(jobId, 2001, epoch, lock.instanceId, 'delete-failed')).toBe(
+      false,
     );
-    expect(
-      outbox.completeDashboardEdit(second, lock.instanceId, lock.ownershipEpoch!, null, 3002),
-    ).toBe(true);
-    expect(outbox.parkNeedsReview(second, 3003)).toBe(false);
+    const second = outbox.enqueueDashboardEdit(FIXTURES.guildId, 'second', 3000);
+    expect(outbox.claimDashboardEdit(second, lock.instanceId, epoch, 3001)).toBe(true);
+    expect(outbox.completeDashboardEdit(second, lock.instanceId, epoch, null, 3002)).toBe(true);
+    expect(outbox.parkNeedsReview(second, 3003, epoch, lock.instanceId, 'delete-failed')).toBe(
+      false,
+    );
   });
 
-  it('requeues dispatching jobs to pending and clears the claim', () => {
-    const { outbox, lock, jobId } = buildHarness();
-    expect(outbox.claimDashboardEdit(jobId, lock.instanceId, lock.ownershipEpoch!, 2000)).toBe(
-      true,
+  it('park fails when the epoch has moved; parked reason stays readable', () => {
+    const { db, outbox, lock, jobId } = buildHarness();
+    const epoch = lock.ownershipEpoch!;
+    takeOver(db);
+    expect(outbox.parkNeedsReview(jobId, 2000, epoch, lock.instanceId, 'delete-failed')).toBe(
+      false,
     );
-    expect(outbox.requeueDispatching(3000)).toBe(1);
-    const requeued = outbox.getById(jobId);
-    expect(requeued?.state).toBe('pending');
-    expect(requeued?.claimed_by).toBeNull();
-    expect(requeued?.claiming_epoch).toBeNull();
-    expect(outbox.requeueDispatching(3001)).toBe(0);
+    expect(outbox.getById(jobId)?.state).toBe('pending');
+    // A park with a stale claimer also fails.
+    const second = outbox.enqueueDashboardEdit(FIXTURES.guildId, 'second', 3000);
+    expect(outbox.parkNeedsReview(second, 3001, epoch, 'someone-else', 'delete-failed')).toBe(
+      false,
+    );
+  });
+
+  it('reconcileStaleDispatching coalesces a stale job when a pending job already exists', () => {
+    const { outbox, lock, jobId } = buildHarness();
+    const epoch = lock.ownershipEpoch!;
+    // Two jobs: the first claimed (stale after a crash), the second
+    // pending (enqueued by a later schedule change).
+    expect(outbox.claimDashboardEdit(jobId, lock.instanceId, epoch, 2000)).toBe(true);
+    const second = outbox.enqueueDashboardEdit(FIXTURES.guildId, 'second', 3000);
+    const result = outbox.reconcileStaleDispatching(4000);
+    expect(result).toEqual({ requeued: 0, superseded: 1 });
+    // The stale job is preserved as history, not requeued — the
+    // unique pending index must never be violated (P1-R11).
+    expect(outbox.getById(jobId)?.state).toBe('superseded');
+    expect(outbox.getById(jobId)?.claimed_by).toBe(lock.instanceId);
+    expect(outbox.getById(second)?.state).toBe('pending');
+    expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(1);
+  });
+
+  it('reconcileStaleDispatching requeues the newest stale job when no pending job exists', () => {
+    const { outbox, lock, jobId } = buildHarness();
+    const epoch = lock.ownershipEpoch!;
+    expect(outbox.claimDashboardEdit(jobId, lock.instanceId, epoch, 2000)).toBe(true);
+    // A second dispatching job (older) — only the newest returns.
+    const second = outbox.enqueueDashboardEdit(FIXTURES.guildId, 'second', 3000);
+    expect(outbox.claimDashboardEdit(second, lock.instanceId, epoch, 3001)).toBe(true);
+    const result = outbox.reconcileStaleDispatching(4000);
+    expect(result).toEqual({ requeued: 1, superseded: 1 });
+    const newest = outbox.getById(second);
+    expect(newest?.state).toBe('pending');
+    expect(newest?.claimed_by).toBeNull();
+    expect(newest?.claiming_epoch).toBeNull();
+    const oldest = outbox.getById(jobId);
+    expect(oldest?.state).toBe('superseded');
+    expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(1);
+    // Idempotent: a second reconcile finds nothing stale.
+    expect(outbox.reconcileStaleDispatching(5000)).toEqual({ requeued: 0, superseded: 0 });
+  });
+
+  it('resolveNeedsReviewDashboardEdits supersedes parked jobs and preserves them', () => {
+    const { outbox, lock, jobId } = buildHarness();
+    const epoch = lock.ownershipEpoch!;
+    expect(outbox.parkNeedsReview(jobId, 2000, epoch, lock.instanceId, 'delete-failed')).toBe(true);
+    expect(outbox.resolveNeedsReviewDashboardEdits(3000)).toBe(1);
+    expect(outbox.getById(jobId)?.state).toBe('superseded');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+    expect(outbox.resolveNeedsReviewDashboardEdits(3001)).toBe(0);
   });
 
   it('counts by kind and state', () => {
-    const { outbox, jobId } = buildHarness();
+    const { outbox, lock, jobId } = buildHarness();
     expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(1);
     expect(outbox.countByKindAndState('dashboard-edit', 'needs_review')).toBe(0);
-    outbox.parkNeedsReview(jobId, 2000);
+    outbox.parkNeedsReview(jobId, 2000, lock.ownershipEpoch!, lock.instanceId, 'not-configured');
     expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(0);
     expect(outbox.countByKindAndState('dashboard-edit', 'needs_review')).toBe(1);
     expect(outbox.countByKindAndState('dashboard-edit', 'dead')).toBe(0);

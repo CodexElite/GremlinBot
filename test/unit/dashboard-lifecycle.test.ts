@@ -36,11 +36,12 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
   expect(lock.acquire()).toBe(true);
   const gateway = new FakeDashboardGateway(BOT_ID);
   const dashboardState = new DashboardStateRepository(db);
+  const outbox = new OutboxRepository(db);
   const schedule = new ScheduleService(db, {
     slots: new ScheduleSlotsRepository(db),
     instances: new ScheduleInstancesRepository(db),
     dashboardState,
-    outbox: new OutboxRepository(db),
+    outbox,
     audit,
     settings,
     clock: { now: () => NOW },
@@ -57,6 +58,7 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     clock: { now: () => NOW },
     logger: testLogger,
     guildId: GUILD_ID,
+    outbox,
   });
   const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
   const member = { id: FIXTURES.memberId, tier: 'member' as const };
@@ -65,7 +67,18 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
   }
   schedule.createSlot({ weekday: 1, localTime: '19:00', title: 'Test Stream' }, owner);
   schedule.materialize();
-  return { db, settings, lock, gateway, schedule, lifecycle, dashboardState, owner, member };
+  return {
+    db,
+    settings,
+    lock,
+    gateway,
+    schedule,
+    lifecycle,
+    dashboardState,
+    owner,
+    member,
+    outbox,
+  };
 }
 
 describe('dashboard lifecycle — post / edit / hash (P1-01, P1-04, P1-07)', () => {
@@ -370,5 +383,180 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
   it('a member cannot rebuild', async () => {
     const { lifecycle, member } = buildHarness();
     await expect(lifecycle.rebuild(member)).rejects.toBeInstanceOf(NotAuthorizedError);
+  });
+});
+
+describe('dashboard lifecycle — Issue #9 corrective (P1-R12, P1-R13, P1-R14)', () => {
+  it('an applied-but-timed-out edit is recognised by the fetched hash: next cycle is a no-op', async () => {
+    const { lifecycle, gateway, schedule, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    schedule.addInstance(
+      { startUtcMs: Date.UTC(2026, 11, 10, 0, 0), title: 'Extra Broadcast' },
+      owner,
+    );
+    // The edit lands server-side but the response is lost (ambiguous).
+    gateway.editAppliesThenFails = true;
+    const ambiguous = await lifecycle.ensureDashboard();
+    expect(ambiguous).toEqual({ outcome: 'needs-review', reason: 'edit-ambiguous' });
+    // The live message already carries the new payload, so the next
+    // cycle compares the FETCHED hash and does NOT edit again.
+    const retry = await lifecycle.ensureDashboard();
+    expect(retry).toEqual({ outcome: 'delivered', action: 'no-op', messageId: '1000' });
+    expect(gateway.callsOf('edit')).toHaveLength(1);
+  });
+
+  it('a genuinely failed edit retries on the next cycle (delayed acceptance)', async () => {
+    const { lifecycle, gateway, schedule, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    schedule.addInstance(
+      { startUtcMs: Date.UTC(2026, 11, 10, 0, 0), title: 'Extra Broadcast' },
+      owner,
+    );
+    gateway.failNext('edit', new Error('network down'));
+    const ambiguous = await lifecycle.ensureDashboard();
+    expect(ambiguous).toEqual({ outcome: 'needs-review', reason: 'edit-ambiguous' });
+    // The live message still carries the OLD payload, so the next
+    // cycle edits again — exactly one more edit, then delivered.
+    const retry = await lifecycle.ensureDashboard();
+    expect(retry).toEqual({ outcome: 'delivered', action: 'edited', messageId: '1000' });
+    expect(gateway.callsOf('edit')).toHaveLength(2);
+  });
+
+  it('a stored ID pointing at a stranger message is never edited or deleted (identity-mismatch)', async () => {
+    const { lifecycle, gateway, dashboardState } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.seed(CHANNEL_ID, {
+      id: 'human-2',
+      channel_id: CHANNEL_ID,
+      author: { id: '555555555555555555' },
+      timestamp: '2026-12-01T18:30:00.000Z',
+      components: [{ type: 10, content: 'not a dashboard' }],
+    });
+    dashboardState.upsert(GUILD_ID, { messageId: 'human-2' });
+    const result = await lifecycle.ensureDashboard();
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'identity-mismatch' });
+    expect(gateway.callsOf('edit')).toHaveLength(0);
+    expect(gateway.callsOf('delete')).toHaveLength(0);
+    expect(gateway.messagesIn(CHANNEL_ID).some((m) => m.id === 'human-2')).toBe(true);
+  });
+
+  it('channel change with no stored ID searches the old channel and deletes the stray dashboard', async () => {
+    const { lifecycle, gateway, settings, owner, dashboardState } = buildHarness();
+    await lifecycle.ensureDashboard();
+    // Crash after create but before the ID was persisted: the state
+    // has no message, but the old channel still holds a dashboard.
+    dashboardState.clearMessage(GUILD_ID);
+    const searchesBefore = gateway.callsOf('search').length;
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result.outcome).toBe('changed');
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+    // Two searches from the change itself: the old-channel clearance
+    // search, then the new-channel recovery search before the create.
+    expect(gateway.callsOf('search').length - searchesBefore).toBe(2);
+  });
+
+  it('channel change with no stored ID fails closed when the old-channel search is incomplete', async () => {
+    const { lifecycle, gateway, settings, owner, dashboardState } = buildHarness();
+    await lifecycle.ensureDashboard();
+    dashboardState.clearMessage(GUILD_ID);
+    gateway.searchIncomplete = true;
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'search-incomplete' });
+    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.callsOf('send')).toHaveLength(1);
+  });
+
+  it('channel change with no stored ID fails closed on multiple candidates in the old channel', async () => {
+    const { lifecycle, gateway, settings, owner, dashboardState } = buildHarness();
+    await lifecycle.ensureDashboard();
+    dashboardState.clearMessage(GUILD_ID);
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'multiple-candidates' });
+    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(2);
+    expect(gateway.callsOf('send')).toHaveLength(1);
+  });
+
+  it('channel change refuses a destination the bot cannot send in', async () => {
+    const { lifecycle, gateway, settings, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.setChannelAccess(OTHER_CHANNEL_ID, {
+      canView: true,
+      canReadHistory: true,
+      canSend: false,
+    });
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'destination-unavailable' });
+    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.callsOf('delete')).toHaveLength(0);
+  });
+
+  it('recovery without ReadMessageHistory fails closed without searching', async () => {
+    const { lifecycle, gateway } = buildHarness();
+    await lifecycle.ensureDashboard();
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    gateway.setChannelAccess(CHANNEL_ID, {
+      canView: true,
+      canReadHistory: false,
+      canSend: true,
+    });
+    const searchesBefore = gateway.callsOf('search').length;
+    const result = await lifecycle.ensureDashboard();
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'cannot-read-history' });
+    expect(gateway.callsOf('search').length - searchesBefore).toBe(0);
+    expect(gateway.callsOf('send')).toHaveLength(1);
+  });
+
+  it('the review gate blocks automatic creation until an admin rebuild resolves it', async () => {
+    const { lifecycle, gateway, lock, outbox, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    const parked = outbox.enqueueDashboardEdit(GUILD_ID, 'test', NOW);
+    expect(
+      outbox.parkNeedsReview(parked, NOW, lock.ownershipEpoch!, lock.instanceId, 'delete-failed'),
+    ).toBe(true);
+    // Stored message gone: recovery would create — but the gate blocks it.
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    const blocked = await lifecycle.ensureDashboard();
+    expect(blocked).toEqual({ outcome: 'needs-review', reason: 'review-gate' });
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    // An explicit admin rebuild delivers AND clears the stale park.
+    const rebuilt = await lifecycle.rebuild(owner);
+    expect(rebuilt.outcome).toBe('delivered');
+    expect(rebuilt.action).toBe('created');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+    expect(outbox.getById(parked)?.state).toBe('superseded');
+  });
+
+  it('render diagnostics are surfaced on the result (invalid optional link)', async () => {
+    const { lifecycle, settings, owner } = buildHarness();
+    settings.set('twitch_channel_url', 'not-a-url', owner);
+    const result = await lifecycle.ensureDashboard();
+    expect(result.outcome).toBe('delivered');
+    expect(result.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'invalid-url' }]);
+  });
+
+  it('self-healing recreation is audited', async () => {
+    const { db, lifecycle, gateway } = buildHarness();
+    await lifecycle.ensureDashboard();
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    const result = await lifecycle.ensureDashboard();
+    expect(result.outcome).toBe('delivered');
+    const rows = db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'dashboard.self_healed'")
+      .all() as { detail: string }[];
+    expect(rows.length).toBeGreaterThan(0);
+    expect(JSON.parse(rows[0]!.detail)).toMatchObject({ action: 'stored-message-gone' });
   });
 });

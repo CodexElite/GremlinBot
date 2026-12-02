@@ -1,4 +1,11 @@
-import { DiscordAPIError, Routes, type APIMessage, type Client } from 'discord.js';
+import {
+  DiscordAPIError,
+  PermissionFlagsBits,
+  Routes,
+  type APIMessage,
+  type Client,
+} from 'discord.js';
+import { LockLostError } from '../core/errors.js';
 
 /**
  * Discord port for dashboard operations (Phase 1, Slice 3). A narrow
@@ -27,11 +34,26 @@ export interface ApiMessageShape {
 }
 
 /** The built dashboard message JSON (Slice 2 payload). Plain JSON
- * already — `ContainerBuilder.toJSON()` output — so it is sent as-is. */
+ * already — `ContainerBuilder.toJSON()` output — so it is sent as-is.
+ * `nonce` is set by the lifecycle on creates only (P1-R13): a
+ * deterministic per-(channel, payload) value, so a retried create
+ * deduplicates server-side instead of posting twice. */
 export interface DashboardMessageBody {
   flags: number;
   components: unknown[];
   allowed_mentions: { parse: readonly string[] };
+  nonce?: string | undefined;
+}
+
+/** What the bot may do in a channel, from the channel's own
+ * permission overwrite resolution for the bot user. The lifecycle
+ * checks this BEFORE searching (a channel without ReadMessageHistory
+ * returns empty history — an empty search there proves nothing,
+ * P1-R13) and BEFORE any destructive move (P1-R12). */
+export interface ChannelAccess {
+  canView: boolean;
+  canReadHistory: boolean;
+  canSend: boolean;
 }
 
 export interface ChannelSearchResult {
@@ -65,8 +87,18 @@ export interface DashboardGateway {
   deleteMessage(channelId: string, messageId: string): Promise<void>;
   /** Page the channel's recent history (newest first) for the
    * recovery search (P1-21). Bounded: at most MAX_SEARCH_PAGES pages
-   * of 100; hitting the cap with a full last page is incomplete. */
-  searchChannel(channelId: string): Promise<ChannelSearchResult>;
+   * of 100; hitting the cap with a full last page is incomplete.
+   * `isAlive` is checked before EVERY page (P1-R13): ownership can
+   * be lost mid-pagination, and a page fetched after loss must not
+   * be used. A false check throws LockLostError. */
+  searchChannel(
+    channelId: string,
+    opts?: { isAlive?: () => boolean },
+  ): Promise<ChannelSearchResult>;
+  /** Resolve the bot's permissions in a channel (P1-R12/R13). An
+   * unknown channel (10003) or Missing Access (50001) is reported as
+   * no access — fail closed, not a throw. Any other failure throws. */
+  checkChannelAccess(channelId: string): Promise<ChannelAccess>;
 }
 
 /** True when the error is Discord's Unknown Message (10008) — the
@@ -75,13 +107,23 @@ export function isUnknownMessage(error: unknown): boolean {
   return error instanceof DiscordAPIError && error.code === 10008;
 }
 
-/** Short, safe error summary for logs (code + status only — never a
- * request body or URL, which could carry a token). */
+/** Short, safe error summary for logs and audit detail (code +
+ * status only — never a request body or URL, which could carry a
+ * token). Non-Discord errors are NEVER summarised from their message
+ * (P1-R14): a network error's message can contain a hostname or URL,
+ * so only a Node-style error code (a safe token like ECONNRESET) is
+ * reported, and anything else is just "unknown error". */
 export function describeDiscordError(error: unknown): string {
   if (error instanceof DiscordAPIError) {
     return `Discord API error ${error.code} (HTTP ${error.status})`;
   }
-  if (error instanceof Error) return error.message;
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && /^[A-Z0-9_-]+$/.test(code)) {
+      return `network error (${code})`;
+    }
+    return 'unknown error';
+  }
   return 'unknown error';
 }
 
@@ -129,8 +171,14 @@ export class DiscordDashboardGateway implements DashboardGateway {
     channelId: string,
     body: DashboardMessageBody,
   ): Promise<{ id: string; channelId: string }> {
+    // P1-R13: a create carries a nonce with enforce_nonce, so a
+    // retried send (same nonce, same author) returns the original
+    // message instead of creating a duplicate. Discord checks the
+    // nonce for uniqueness only for the past few minutes — the
+    // recovery search is the backstop for longer windows.
+    const requestBody = body.nonce === undefined ? body : { ...body, enforce_nonce: true };
     const message = (await this.client.rest.post(Routes.channelMessages(channelId), {
-      body,
+      body: requestBody,
     })) as APIMessage;
     return { id: message.id, channelId: message.channel_id };
   }
@@ -147,10 +195,20 @@ export class DiscordDashboardGateway implements DashboardGateway {
     await this.client.rest.delete(Routes.channelMessage(channelId, messageId));
   }
 
-  async searchChannel(channelId: string): Promise<ChannelSearchResult> {
+  async searchChannel(
+    channelId: string,
+    opts?: { isAlive?: () => boolean },
+  ): Promise<ChannelSearchResult> {
     const messages: ApiMessageShape[] = [];
     let before: string | undefined;
     for (let page = 0; page < MAX_SEARCH_PAGES; page += 1) {
+      // P1-R13: verify ownership before EACH page, not just at search
+      // entry — a takeover mid-pagination must stop the search here.
+      if (opts?.isAlive !== undefined && !opts.isAlive()) {
+        throw new LockLostError('Instance lock ownership lost during channel search.', {
+          epoch: null,
+        });
+      }
       const query = new URLSearchParams({ limit: String(SEARCH_PAGE_SIZE) });
       if (before !== undefined) query.set('before', before);
       const pageMessages = (await this.client.rest.get(Routes.channelMessages(channelId), {
@@ -166,5 +224,38 @@ export class DiscordDashboardGateway implements DashboardGateway {
     }
     // Cap hit with a full last page: the search did not complete.
     return { messages, complete: false };
+  }
+
+  async checkChannelAccess(channelId: string): Promise<ChannelAccess> {
+    const noAccess: ChannelAccess = { canView: false, canReadHistory: false, canSend: false };
+    let channel: Awaited<ReturnType<Client['channels']['fetch']>>;
+    try {
+      channel = await this.client.channels.fetch(channelId);
+    } catch (error) {
+      // Unknown channel / Missing Access: the bot cannot operate
+      // there — report no access, fail closed, do not throw.
+      if (error instanceof DiscordAPIError && (error.code === 10003 || error.code === 50001)) {
+        return noAccess;
+      }
+      throw error;
+    }
+    if (channel === null || !channel.isTextBased()) return noAccess;
+    const permissionsFor = (
+      channel as unknown as {
+        permissionsFor?: (
+          user: NonNullable<Client['user']>,
+        ) => { has: (flag: bigint) => boolean } | null;
+      }
+    ).permissionsFor;
+    if (typeof permissionsFor !== 'function') return noAccess;
+    const me = this.client.user;
+    if (me === null) throw new Error('Discord client is not logged in (no user).');
+    const perms = permissionsFor.call(channel, me);
+    if (perms === null) return noAccess;
+    return {
+      canView: perms.has(PermissionFlagsBits.ViewChannel),
+      canReadHistory: perms.has(PermissionFlagsBits.ReadMessageHistory),
+      canSend: perms.has(PermissionFlagsBits.SendMessages),
+    };
   }
 }

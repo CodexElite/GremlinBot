@@ -25,6 +25,7 @@ const STATUS: BotStatus = {
   lastEventReceived: null,
   lastBackup: { state: 'never-run' },
   dashboardJobs: { pending: 0, needsReview: 0, dead: 0 },
+  dashboardDiagnostics: [],
 };
 
 function recordingLogger(): { logger: Logger; warns: unknown[][] } {
@@ -226,5 +227,38 @@ describe('formatStatus — dashboard state (Slice 3, P1-17)', () => {
     const rendered = formatStatus(STATUS);
     expect(rendered).toContain('Last dashboard update: none yet');
     expect(rendered).toContain('Dashboard jobs: 0 pending · 0 need review · 0 dead');
+  });
+});
+
+describe('client REST retries and status diagnostics (Issue #9, P1-R13, P1-R14)', () => {
+  it('disables discord.js REST retries: dashboard operations are single-attempt by design', () => {
+    const { logger } = recordingLogger();
+    const client = createDiscordClient({
+      token: 'x'.repeat(59),
+      clientId: FIXTURES.clientId,
+      guildId: FIXTURES.guildId,
+      logger,
+      getStatus: () => STATUS,
+    });
+    // `client.options.rest` carries the RESTOptions passed at
+    // construction; retries must be 0, not the discord.js default 3.
+    expect((client.options.rest as { retries?: number } | undefined)?.retries).toBe(0);
+    client.destroy();
+  });
+
+  it('renders the diagnostics line only when diagnostics exist, never a raw URL', () => {
+    const clean = formatStatus(STATUS);
+    expect(clean).toContain('Dashboard diagnostics: none');
+    const withDiagnostics = formatStatus({
+      ...STATUS,
+      dashboardDiagnostics: [
+        { field: 'twitchUrl', reason: 'invalid-url' },
+        { field: 'vodUrl', reason: 'url-too-long' },
+      ],
+    });
+    expect(withDiagnostics).toContain(
+      'Dashboard diagnostics: twitchUrl=invalid-url, vodUrl=url-too-long',
+    );
+    expect(withDiagnostics).not.toContain('http');
   });
 });

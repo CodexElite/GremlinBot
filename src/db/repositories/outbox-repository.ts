@@ -130,36 +130,142 @@ export class OutboxRepository {
   }
 
   /**
-   * Park a pending or dispatching job as needs_review (Slice 3, P1-23).
-   * The job stays visible for an admin (/status) instead of being
-   * blindly retried; a later change enqueues a fresh job that
-   * regenerates from current DB state. Never throws when the job is
-   * already in a terminal state — the park is a no-op then.
+   * Park a pending or dispatching job as needs_review (Slice 3, P1-23),
+   * epoch-fenced (P1-R14): the park only lands while the parking owner
+   * still holds the claiming epoch — a process that lost ownership
+   * between dispatch and park cannot rewrite the job's state. The
+   * park reason is recorded in the payload (P1-R12 review gate): the
+   * payload is a trigger only, so carrying the reason there costs no
+   * schema change and lets the lifecycle tell a blocking park
+   * (dashboard state uncertain) from a transient one. Returns false
+   * when the job is already terminal or ownership has moved — the
+   * caller treats a false return as the loss signal.
    */
-  parkNeedsReview(jobId: number, now = Date.now()): boolean {
+  parkNeedsReview(
+    jobId: number,
+    now: number,
+    claimingEpoch: number,
+    claimedBy: string,
+    reason: string,
+  ): boolean {
+    const row = this.db
+      .prepare('SELECT payload FROM outbox_jobs WHERE id = ? AND kind = ?')
+      .get(jobId, 'dashboard-edit') as { payload: string } | undefined;
+    if (row === undefined) return false;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(row.payload) as Record<string, unknown>;
+    } catch {
+      payload = {};
+    }
+    payload['parkedReason'] = reason;
     const result = this.db
       .prepare(
-        `UPDATE outbox_jobs SET state = 'needs_review', updated_at = ?
-         WHERE id = ? AND kind = 'dashboard-edit' AND state IN ('pending', 'dispatching')`,
+        `UPDATE outbox_jobs SET state = 'needs_review', payload = ?, updated_at = ?
+         WHERE id = ? AND kind = 'dashboard-edit' AND state IN ('pending', 'dispatching')
+           AND ? = (SELECT ownership_epoch FROM instance_lock WHERE id = 1)
+           AND ? = (SELECT owner_instance_id FROM instance_lock WHERE id = 1)`,
       )
-      .run(now, jobId);
+      .run(JSON.stringify(payload), now, jobId, claimingEpoch, claimedBy);
     return result.changes === 1;
   }
 
   /**
-   * Return stale `dispatching` dashboard-edit jobs to pending (Slice 3,
-   * P1-21 note). A job in `dispatching` at startup was claimed by a
-   * process that died before completing it; the payload is regenerated
-   * at dispatch and the hash check decides whether an edit is even
-   * needed, so re-dispatch cannot duplicate anything visible. Called
-   * once at startup, before the poll loop starts.
+   * Atomically coalesce stale `dispatching` jobs with the pending
+   * queue (P1-R11). A job in `dispatching` at startup was claimed by
+   * a process that died before completing it. The old
+   * `requeueDispatching` blindly set them all pending, which violates
+   * the unique pending index (`uq_outbox_one_pending_dashboard`) when
+   * a follow-up already exists. Instead, in ONE transaction: if a
+   * pending job already exists, every stale job is superseded (rows
+   * preserved — history, never deleted); otherwise the NEWEST stale
+   * job returns to pending (claim cleared) and any older ones are
+   * superseded. The payload is regenerated at dispatch and the hash
+   * check decides whether an edit is even needed, so re-dispatch
+   * cannot duplicate anything visible.
    */
-  requeueDispatching(now = Date.now()): number {
+  reconcileStaleDispatching(now = Date.now()): { requeued: number; superseded: number } {
+    const reconcile = this.db.transaction(() => {
+      const stale = this.db
+        .prepare(
+          `SELECT id FROM outbox_jobs
+           WHERE kind = 'dashboard-edit' AND state = 'dispatching'
+           ORDER BY created_at DESC, id DESC`,
+        )
+        .all() as { id: number }[];
+      if (stale.length === 0) return { requeued: 0, superseded: 0 };
+      const pending = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM outbox_jobs
+           WHERE kind = 'dashboard-edit' AND state = 'pending'`,
+        )
+        .get() as { n: number };
+      if (pending.n > 0) {
+        this.db
+          .prepare(
+            `UPDATE outbox_jobs SET state = 'superseded', updated_at = ?
+             WHERE kind = 'dashboard-edit' AND state = 'dispatching'`,
+          )
+          .run(now);
+        return { requeued: 0, superseded: stale.length };
+      }
+      const newest = stale[0];
+      if (newest === undefined) return { requeued: 0, superseded: 0 };
+      this.db
+        .prepare(
+          `UPDATE outbox_jobs
+           SET state = 'pending', claimed_by = NULL, claimed_at = NULL, claiming_epoch = NULL, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, newest.id);
+      if (stale.length > 1) {
+        this.db
+          .prepare(
+            `UPDATE outbox_jobs SET state = 'superseded', updated_at = ?
+             WHERE kind = 'dashboard-edit' AND state = 'dispatching'`,
+          )
+          .run(now);
+      }
+      return { requeued: 1, superseded: stale.length - 1 };
+    });
+    return reconcile();
+  }
+
+  /** Parked dashboard-edit jobs, with the reason each was parked under
+   * (P1-R12 review gate). A corrupt payload reads as an unknown reason
+   * (null) — the gate treats unknown as blocking, fail closed. */
+  listNeedsReviewDashboardEdits(): { id: number; parkedReason: string | null }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, payload FROM outbox_jobs
+         WHERE kind = 'dashboard-edit' AND state = 'needs_review'
+         ORDER BY created_at DESC`,
+      )
+      .all() as { id: number; payload: string }[];
+    return rows.map((row) => {
+      let parkedReason: string | null = null;
+      try {
+        const payload = JSON.parse(row.payload) as Record<string, unknown>;
+        parkedReason = typeof payload['parkedReason'] === 'string' ? payload['parkedReason'] : null;
+      } catch {
+        parkedReason = null;
+      }
+      return { id: row.id, parkedReason };
+    });
+  }
+
+  /**
+   * Resolve parked dashboard-edit jobs after an explicit admin
+   * operation completed (P1-R12 review gate): the admin's rebuild or
+   * channel change is the resolution, so stale needs_review jobs are
+   * superseded — rows preserved, never deleted. Automatic cycles never
+   * call this; only a delivered admin operation does.
+   */
+  resolveNeedsReviewDashboardEdits(now = Date.now()): number {
     const result = this.db
       .prepare(
-        `UPDATE outbox_jobs
-         SET state = 'pending', claimed_by = NULL, claimed_at = NULL, claiming_epoch = NULL, updated_at = ?
-         WHERE kind = 'dashboard-edit' AND state = 'dispatching'`,
+        `UPDATE outbox_jobs SET state = 'superseded', updated_at = ?
+         WHERE kind = 'dashboard-edit' AND state = 'needs_review'`,
       )
       .run(now);
     return result.changes;

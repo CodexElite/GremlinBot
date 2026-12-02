@@ -7,7 +7,9 @@
 export {
   buildDashboardPayload,
   codePointLength,
+  createDashboardNonce,
   formatUpcomingWeek,
+  hashFetchedDashboard,
   parseAccentColor,
   parseLinkUrl,
   parseOptionalLinkUrl,
@@ -19,6 +21,7 @@ export {
   type DashboardRenderInput,
   type LinkDiagnostic,
 } from './payload.js';
+export { ExecutorStoppedError, LifecycleExecutor } from './executor.js';
 export {
   isDashboardMessage,
   sortCandidatesNewestFirst,

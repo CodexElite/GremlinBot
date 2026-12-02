@@ -4,11 +4,14 @@ import type { InstanceLock } from '../../core/instance-lock.js';
 import type { Logger } from '../../core/logger.js';
 import type { AuditRepository } from '../../db/repositories/audit-repository.js';
 import type { OutboxJobRow, OutboxRepository } from '../../db/repositories/outbox-repository.js';
-import type { DashboardLifecycle } from './lifecycle.js';
+import { describeDiscordError } from '../../discord/gateway.js';
+import { ExecutorStoppedError, LifecycleExecutor } from './executor.js';
+import type { ChangeChannelResult, DashboardLifecycle, EnsureResult } from './lifecycle.js';
+import type { LinkDiagnostic } from './payload.js';
 
 /**
  * Dashboard-edit dispatcher (Phase 1, Slice 3; plan D-P1-01, D-P1-02,
- * P1-08, P1-09, P1-17, P1-19, P1-20).
+ * P1-08, P1-09, P1-17, P1-19, P1-20; Issue #9 corrective P1-R10–R14).
  *
  * Scoped to `dashboard-edit` jobs ONLY — the general outbox
  * dispatcher (announce/recap kinds, channel-search reconciliation,
@@ -19,6 +22,17 @@ import type { DashboardLifecycle } from './lifecycle.js';
  * state even with no job — window rollover, and the demonstrably
  * recoverable fallback when a mutation's enqueue was lost (P1-20).
  *
+ * Serialization (P1-R10): startup reattach, poll, tick, and admin
+ * operations (channel change, rebuild) ALL run through one shared
+ * `LifecycleExecutor` — a single serialized boundary, so lifecycle
+ * operations can never interleave. The dispatcher gates on readiness
+ * (logged in, P1-R10): poll/tick are no-ops until `markReady()` runs
+ * after login, and admin operations return needs-review 'not-ready'.
+ * `stop()` drains the in-flight operation before the publisher lock
+ * is released (P1-R10); the ownership-loss path only requests the
+ * stop synchronously (awaiting the drain from inside a running
+ * operation would deadlock).
+ *
  * Dispatch safety (P1-19): the job is claimed conditionally (only
  * while the claiming epoch is still current), the lifecycle verifies
  * epoch ownership immediately before every Discord call, and the job
@@ -27,11 +41,11 @@ import type { DashboardLifecycle } from './lifecycle.js';
  * owner. A zero-row completion is the loss signal and follows the
  * terminal loss path (stop publishing, log, notify the owner).
  *
- * Serialization (P1-09/F-5): at most one cycle runs at a time — poll
- * and tick share one `running` guard, so edits cannot complete out
- * of order. A wake during a cycle sets a flag the cycle drains
- * afterwards; a change during dispatch enqueues exactly one
- * follow-up job (R2-007 coalescing), which the drain picks up.
+ * No-progress bound (P1-R11): a claim that fails because ownership
+ * moved is verified and takes the terminal path; a claim that fails
+ * because the job was superseded re-reads the queue, but the same
+ * job failing to claim repeatedly is bounded — the loop breaks
+ * instead of spinning forever on one pending row.
  */
 
 export interface DashboardDispatcherDeps {
@@ -52,104 +66,268 @@ export interface DashboardJobCounts {
   dead: number;
 }
 
+/** Same job failing to claim this many times in a row ends the poll
+ * cycle (P1-R11). A claim fails legitimately when a schedule change
+ * supersedes the pending job between the read and the claim — but
+ * that advances the queue to a NEW job, so the same ID failing
+ * repeatedly means something is wrong, not racing. */
+export const MAX_NO_PROGRESS_CLAIMS = 3;
+
 export class DashboardDispatcher {
-  private running = false;
-  private wakeRequested = false;
+  private readonly executor = new LifecycleExecutor();
+  private ready = false;
   private stopped = false;
+  private lastDiagnostics: LinkDiagnostic[] = [];
 
   constructor(private readonly deps: DashboardDispatcherDeps) {}
 
+  /** Latest render diagnostics (P1-R14), for /status. Empty when the
+   * last render was clean. */
+  get diagnostics(): LinkDiagnostic[] {
+    return [...this.lastDiagnostics];
+  }
+
   /**
-   * Startup (P1-21 note): return stale `dispatching` jobs to pending
-   * before the poll loop starts. A job in `dispatching` at startup was
-   * claimed by a process that died before completing it; the payload
-   * is regenerated at dispatch and the hash check decides whether an
+   * Startup (P1-21 note, P1-R11): atomically coalesce stale
+   * `dispatching` jobs with the pending queue before the poll loop
+   * starts. A job in `dispatching` at startup was claimed by a
+   * process that died before completing it; the payload is
+   * regenerated at dispatch and the hash check decides whether an
    * edit is even needed, so re-dispatch cannot duplicate anything
-   * visible. Called once, before the scheduler starts.
+   * visible. Called once, after login, before the first poll.
    */
   start(): void {
-    const requeued = this.deps.outbox.requeueDispatching(this.deps.clock.now());
-    if (requeued > 0) {
-      this.deps.logger.info({ requeued }, 'dashboard dispatcher requeued stale dispatching jobs');
+    const { requeued, superseded } = this.deps.outbox.reconcileStaleDispatching(
+      this.deps.clock.now(),
+    );
+    if (requeued > 0 || superseded > 0) {
+      this.deps.logger.info(
+        { requeued, superseded },
+        'dashboard dispatcher reconciled stale dispatching jobs',
+      );
+      this.deps.audit.record({
+        actorId: 'system',
+        action: 'dashboard.dispatcher.reconciled',
+        detail: { requeued, superseded, at: new Date(this.deps.clock.now()).toISOString() },
+      });
     }
   }
 
-  stop(): void {
+  /** Mark the dispatcher ready to publish (P1-R10): called after
+   * Discord login succeeds. Before this, poll/tick are no-ops and
+   * admin operations fail closed as 'not-ready'. */
+  markReady(): void {
+    this.ready = true;
+  }
+
+  /** Request a stop (P1-R10): no new work starts, queued work is
+   * cancelled, and the in-flight operation is awaited before this
+   * resolves — the shutdown path awaits it before releasing the
+   * publisher lock. */
+  async stop(): Promise<void> {
     this.stopped = true;
+    await this.executor.stop();
+  }
+
+  /** Synchronous stop request for use INSIDE a running operation
+   * (ownership loss): marks stopped and cancels queued work, but
+   * does not await the drain — awaiting it from inside the operation
+   * would deadlock. The shutdown path's stop() drains afterwards. */
+  private requestStop(): void {
+    this.stopped = true;
+    this.executor.beginStop();
   }
 
   /**
    * Wake the dispatcher immediately after an enqueue (D-P1-02).
-   * Serialized with the poll loop: a wake during a cycle only sets
-   * the flag, and the cycle drains it afterwards.
+   * Serialized with the poll loop through the shared executor; a
+   * wake during a cycle queues behind it. A rejection is logged, not
+   * left unhandled (P1-R11) — poll() itself never throws, so this is
+   * defence in depth.
    */
   wake(): void {
-    this.wakeRequested = true;
-    void this.poll();
+    void this.poll().catch((error: unknown) => {
+      this.deps.logger.error(
+        { error: describeDiscordError(error) },
+        'dashboard dispatcher wake failed',
+      );
+    });
   }
 
   /**
    * One poll cycle: dispatch the pending job (if any), draining
    * follow-ups enqueued during dispatch (P1-08). Called by the 2 s
-   * scheduler job and by `wake()`.
+   * scheduler job and by `wake()`. Never throws.
    */
   async poll(): Promise<void> {
-    if (this.stopped) return;
-    if (this.running) {
-      this.wakeRequested = true;
-      return;
-    }
-    this.running = true;
+    if (this.stopped || !this.ready) return;
     try {
-      // Yield past the current synchronous stack: wake() is called
-      // from inside the mutation transaction that enqueued the job,
-      // and the poll must not read or claim the outbox until that
-      // transaction commits.
-      await Promise.resolve();
-      for (;;) {
-        if (this.stopped) break;
-        const job = this.deps.outbox.getPendingDashboardEdit();
-        if (job === undefined) break;
-        await this.dispatchJob(job);
-      }
-    } finally {
-      this.releaseCycle();
+      await this.executor.run(async () => {
+        // Yield past the current synchronous stack: wake() is called
+        // from inside the mutation transaction that enqueued the job,
+        // and the poll must not read or claim the outbox until that
+        // transaction commits.
+        await Promise.resolve();
+        let noProgress = 0;
+        let lastFailedJobId: number | undefined;
+        for (;;) {
+          if (this.stopped) break;
+          const job = this.deps.outbox.getPendingDashboardEdit();
+          if (job === undefined) break;
+          const outcome = await this.dispatchJob(job);
+          if (outcome === 'done') {
+            noProgress = 0;
+            lastFailedJobId = undefined;
+            continue;
+          }
+          if (outcome === 'claim-failed') {
+            // The job was superseded between the read and the claim
+            // — the queue advanced, so re-read. The same ID failing
+            // repeatedly is bounded (P1-R11).
+            if (job.id === lastFailedJobId) {
+              noProgress += 1;
+              if (noProgress >= MAX_NO_PROGRESS_CLAIMS) {
+                this.deps.logger.warn(
+                  { jobId: job.id, attempts: noProgress },
+                  'dashboard poll: same job failed to claim repeatedly; ending cycle',
+                );
+                break;
+              }
+            } else {
+              noProgress = 1;
+              lastFailedJobId = job.id;
+            }
+            continue;
+          }
+          // 'not-owner': the terminal loss path already ran (or the
+          // lock was never acquired) — end the cycle.
+          break;
+        }
+      });
+    } catch (error) {
+      if (error instanceof ExecutorStoppedError) return;
+      this.deps.logger.error({ error: describeDiscordError(error) }, 'dashboard poll failed');
     }
   }
 
   /**
    * Periodic tick (D-P1-02, 5 min): regenerate from DB state even
-   * with no job. Shares the cycle guard with poll(), so a tick never
-   * runs concurrently with a dispatch.
+   * with no job. Shares the executor with poll(), so a tick never
+   * runs concurrently with a dispatch. Never throws.
    */
   async tick(): Promise<void> {
-    if (this.stopped || this.running) return;
-    this.running = true;
+    if (this.stopped || !this.ready) return;
     try {
-      await Promise.resolve();
-      if (this.stopped) return;
-      try {
-        const result = await this.deps.lifecycle.ensureDashboard();
-        if (result.outcome === 'needs-review') {
-          this.deps.audit.record({
-            actorId: 'system',
-            action: 'dashboard.tick.needs_review',
-            detail: {
-              reason: result.reason ?? 'needs-review',
-              at: new Date(this.deps.clock.now()).toISOString(),
-            },
-          });
-          this.deps.logger.warn({ reason: result.reason }, 'dashboard tick needs review');
+      await this.executor.run(async () => {
+        await Promise.resolve();
+        if (this.stopped) return;
+        try {
+          const result = await this.deps.lifecycle.ensureDashboard();
+          this.surfaceDiagnostics(result.diagnostics);
+          // Terminal loss check after the last call (P1-R14).
+          if (this.deps.lock.isLost) {
+            this.handleOwnershipLost(undefined, 'tick-terminal-loss');
+            return;
+          }
+          if (result.outcome === 'needs-review') {
+            this.deps.audit.record({
+              actorId: 'system',
+              action: 'dashboard.tick.needs_review',
+              detail: {
+                reason: result.reason ?? 'needs-review',
+                at: new Date(this.deps.clock.now()).toISOString(),
+              },
+            });
+            this.deps.logger.warn({ reason: result.reason }, 'dashboard tick needs review');
+          }
+        } catch (error) {
+          if (error instanceof LockLostError) {
+            this.handleOwnershipLost(undefined, 'tick-lock-lost');
+            return;
+          }
+          this.deps.logger.error({ error: describeDiscordError(error) }, 'dashboard tick failed');
         }
-      } catch (error) {
-        if (error instanceof LockLostError) {
-          this.handleOwnershipLost(undefined, 'tick-lock-lost');
-          return;
-        }
-        this.deps.logger.error({ error }, 'dashboard tick failed');
+      });
+    } catch (error) {
+      if (error instanceof ExecutorStoppedError) return;
+      this.deps.logger.error({ error: describeDiscordError(error) }, 'dashboard tick failed');
+    }
+  }
+
+  /**
+   * Startup reattach (P1-18) through the shared boundary (P1-R10):
+   * the stored message is re-used, never re-posted. Non-fatal — a
+   * needs-review outcome is logged and the poll loop retries.
+   */
+  async reattach(): Promise<EnsureResult> {
+    if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
+    try {
+      const result = await this.executor.run(() => this.deps.lifecycle.reattach());
+      this.surfaceDiagnostics(result.diagnostics);
+      if (this.deps.lock.isLost) {
+        this.handleOwnershipLost(undefined, 'reattach-terminal-loss');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
       }
-    } finally {
-      this.releaseCycle();
+      return result;
+    } catch (error) {
+      if (error instanceof ExecutorStoppedError) {
+        return { outcome: 'needs-review', reason: 'stopped' };
+      }
+      if (error instanceof LockLostError) {
+        this.handleOwnershipLost(undefined, 'reattach-lock-lost');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      throw error;
+    }
+  }
+
+  /** Admin channel change through the shared boundary (P1-R10).
+   * Authorization/validation errors propagate to the caller (the
+   * Slice 4 command turns them into an ephemeral reply). */
+  async changeChannel(newChannelId: string, actor: unknown): Promise<ChangeChannelResult> {
+    if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
+    try {
+      const result = await this.executor.run(() =>
+        this.deps.lifecycle.changeChannel(newChannelId, actor),
+      );
+      this.surfaceDiagnostics(result.diagnostics);
+      if (this.deps.lock.isLost) {
+        this.handleOwnershipLost(undefined, 'admin-terminal-loss');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ExecutorStoppedError) {
+        return { outcome: 'needs-review', reason: 'stopped' };
+      }
+      if (error instanceof LockLostError) {
+        this.handleOwnershipLost(undefined, 'admin-lock-lost');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      throw error;
+    }
+  }
+
+  /** Admin rebuild through the shared boundary (P1-R10). */
+  async rebuild(actor: unknown): Promise<EnsureResult> {
+    if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
+    try {
+      const result = await this.executor.run(() => this.deps.lifecycle.rebuild(actor));
+      this.surfaceDiagnostics(result.diagnostics);
+      if (this.deps.lock.isLost) {
+        this.handleOwnershipLost(undefined, 'admin-terminal-loss');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ExecutorStoppedError) {
+        return { outcome: 'needs-review', reason: 'stopped' };
+      }
+      if (error instanceof LockLostError) {
+        this.handleOwnershipLost(undefined, 'admin-lock-lost');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      throw error;
     }
   }
 
@@ -162,22 +340,38 @@ export class DashboardDispatcher {
     };
   }
 
-  private releaseCycle(): void {
-    this.running = false;
-    if (this.wakeRequested && !this.stopped) {
-      this.wakeRequested = false;
-      void this.poll();
-    }
+  /**
+   * Surface render diagnostics (P1-R14): the dispatcher keeps the
+   * latest set for /status and audits + logs when they CHANGE (not
+   * on every cycle — an invalid stored URL would otherwise spam the
+   * audit log every 5 minutes). Diagnostics are already sanitized
+   * (field + reason code, never the raw URL).
+   */
+  private surfaceDiagnostics(diagnostics: LinkDiagnostic[] | undefined): void {
+    const next = diagnostics ?? [];
+    if (JSON.stringify(next) === JSON.stringify(this.lastDiagnostics)) return;
+    this.lastDiagnostics = [...next];
+    if (next.length === 0) return;
+    this.deps.audit.record({
+      actorId: 'system',
+      action: 'dashboard.render.diagnostics',
+      detail: { diagnostics: next, at: new Date(this.deps.clock.now()).toISOString() },
+    });
+    this.deps.logger.warn({ diagnostics: next }, 'dashboard render diagnostics');
   }
 
-  private async dispatchJob(job: OutboxJobRow): Promise<void> {
+  private async dispatchJob(job: OutboxJobRow): Promise<'done' | 'claim-failed' | 'not-owner'> {
     const now = this.deps.clock.now();
     const epoch = this.deps.lock.ownershipEpoch;
     if (epoch === undefined || !this.deps.lock.isOwner) {
       // No ownership (e.g. shutting down) — leave the job pending;
       // the lock-loss path owns the shutdown decision.
-      this.deps.logger.warn({ jobId: job.id }, 'dashboard dispatch skipped: lock not owned');
-      return;
+      if (this.deps.lock.isLost) {
+        this.handleOwnershipLost(job.id, 'dispatch-not-owner');
+      } else {
+        this.deps.logger.warn({ jobId: job.id }, 'dashboard dispatch skipped: lock not owned');
+      }
+      return 'not-owner';
     }
     const claimed = this.deps.outbox.claimDashboardEdit(
       job.id,
@@ -185,18 +379,37 @@ export class DashboardDispatcher {
       epoch,
       now,
     );
-    if (!claimed) return; // superseded, claimed elsewhere, or ownership moved
-    let result: Awaited<ReturnType<DashboardLifecycle['ensureDashboard']>>;
+    if (!claimed) {
+      // Ownership moved between the read and the claim, or the job
+      // was superseded. Verify (marks lost on mismatch) and take the
+      // terminal path on loss; otherwise the queue advanced and the
+      // poll loop re-reads (P1-R11).
+      if (!this.deps.lock.verifyOwnership()) {
+        this.handleOwnershipLost(job.id, 'claim-epoch-mismatch');
+        return 'not-owner';
+      }
+      return 'claim-failed';
+    }
+    let result: EnsureResult;
     try {
       result = await this.deps.lifecycle.ensureDashboard();
     } catch (error) {
       if (error instanceof LockLostError) {
         this.handleOwnershipLost(job.id, 'dispatch-lock-lost');
-        return;
+        return 'not-owner';
       }
       // Unexpected failure (bug, DB error): park so it does not spin.
       this.park(job, 'dispatch-error');
-      return;
+      return 'done';
+    }
+    this.surfaceDiagnostics(result.diagnostics);
+    // Terminal loss check after the last call (P1-R14): do not
+    // complete or park a job for a process that no longer owns the
+    // lock — the conditional completion below would fail anyway, but
+    // the explicit check takes the terminal path instead of parking.
+    if (this.deps.lock.isLost) {
+      this.handleOwnershipLost(job.id, 'dispatch-terminal-loss');
+      return 'not-owner';
     }
     if (result.outcome === 'delivered') {
       const completed = this.deps.outbox.completeDashboardEdit(
@@ -210,27 +423,54 @@ export class DashboardDispatcher {
         // Ownership moved between claim and completion (P1-19) — the
         // conditional update affecting zero rows is the loss signal.
         this.handleOwnershipLost(job.id, 'complete-epoch-mismatch');
+        return 'not-owner';
       }
-      return;
+      return 'done';
     }
     if (result.outcome === 'needs-review') {
       this.park(job, result.reason ?? 'needs-review');
-      return;
+      return 'done';
     }
     // not-configured: park so an admin sees it in /status (P1-17).
     this.park(job, 'not-configured');
+    return 'done';
   }
 
+  /**
+   * Park a job as needs_review, epoch-fenced (P1-R14): the park only
+   * lands while this dispatcher still holds the claiming epoch. A
+   * false return means ownership moved — take the terminal path
+   * instead of silently continuing.
+   */
   private park(job: OutboxJobRow, reason: string): void {
     const now = this.deps.clock.now();
-    if (this.deps.outbox.parkNeedsReview(job.id, now)) {
-      this.deps.audit.record({
-        actorId: 'system',
-        action: 'dashboard.job.needs_review',
-        detail: { jobId: job.id, reason, at: new Date(now).toISOString() },
-      });
-      this.deps.logger.warn({ jobId: job.id, reason }, 'dashboard job parked as needs_review');
+    const epoch = this.deps.lock.ownershipEpoch;
+    if (epoch === undefined) {
+      this.deps.logger.warn({ jobId: job.id, reason }, 'dashboard park skipped: no epoch');
+      return;
     }
+    const parked = this.deps.outbox.parkNeedsReview(
+      job.id,
+      now,
+      epoch,
+      this.deps.lock.instanceId,
+      reason,
+    );
+    if (!parked) {
+      // Ownership moved between dispatch and park, or the job left
+      // pending/dispatching some other way — verify and take the
+      // terminal path on loss.
+      if (!this.deps.lock.verifyOwnership()) {
+        this.handleOwnershipLost(job.id, 'park-epoch-mismatch');
+      }
+      return;
+    }
+    this.deps.audit.record({
+      actorId: 'system',
+      action: 'dashboard.job.needs_review',
+      detail: { jobId: job.id, reason, at: new Date(now).toISOString() },
+    });
+    this.deps.logger.warn({ jobId: job.id, reason }, 'dashboard job parked as needs_review');
   }
 
   private handleOwnershipLost(jobId: number | undefined, reason: string): void {
@@ -238,7 +478,9 @@ export class DashboardDispatcher {
       { jobId, reason, claimingEpoch: this.deps.lock.ownershipEpoch ?? null },
       'dashboard dispatcher lost ownership — stopping publishing (terminal for this run)',
     );
-    this.stop();
+    // Synchronous only: awaiting the drain from inside a running
+    // operation would deadlock (P1-R10). The shutdown path drains.
+    this.requestStop();
     this.deps.onOwnershipLost?.(jobId === undefined ? { reason } : { jobId, reason });
   }
 }

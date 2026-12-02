@@ -9,7 +9,9 @@ import {
 import {
   buildDashboardPayload,
   codePointLength,
+  createDashboardNonce,
   formatUpcomingWeek,
+  hashFetchedDashboard,
   parseAccentColor,
   parseLinkUrl,
   truncateText,
@@ -745,6 +747,45 @@ describe('dashboard payload (Slice 2)', () => {
       // This is the exact check Slice 3's recovery performs (P1-31):
       // last child, text display, exact constant content.
       expect(last).toEqual({ type: 10, content: 'Dashboard' });
+    });
+  });
+
+  describe('fetched-message hash and create nonce (Issue #9, P1-R13)', () => {
+    it('hashFetchedDashboard round-trips a built payload', () => {
+      const built = buildDashboardPayload(baseInput());
+      expect(hashFetchedDashboard({ components: built.message.components })).toBe(built.hash);
+    });
+
+    it('hashFetchedDashboard returns null when the marker is not last', () => {
+      const built = buildDashboardPayload(baseInput());
+      const children = [...(built.message.components[0] as { components: unknown[] }).components];
+      // Swap the marker (last) with the text display before it.
+      const last = children[children.length - 1];
+      children[children.length - 1] = children[children.length - 2];
+      children[children.length - 2] = last;
+      expect(hashFetchedDashboard({ components: [{ type: 17, components: children }] })).toBeNull();
+    });
+
+    it('hashFetchedDashboard returns null with no container', () => {
+      expect(hashFetchedDashboard({ components: [{ type: 10, content: 'Dashboard' }] })).toBeNull();
+      expect(hashFetchedDashboard({})).toBeNull();
+      expect(hashFetchedDashboard({ components: [] })).toBeNull();
+    });
+
+    it('a different accent colour changes the fetched hash', () => {
+      const a = buildDashboardPayload(baseInput());
+      const b = buildDashboardPayload(baseInput({ brandingColor: '#ff0000' }));
+      expect(a.hash).not.toBe(b.hash);
+      expect(hashFetchedDashboard({ components: a.message.components })).toBe(a.hash);
+      expect(hashFetchedDashboard({ components: b.message.components })).toBe(b.hash);
+    });
+
+    it('createDashboardNonce is at most 25 chars, deterministic, and channel- and hash-scoped', () => {
+      const nonce = createDashboardNonce('666666666666666666', 'a'.repeat(64));
+      expect(nonce.length).toBeLessThanOrEqual(25);
+      expect(createDashboardNonce('666666666666666666', 'a'.repeat(64))).toBe(nonce);
+      expect(createDashboardNonce('777777777777777777', 'a'.repeat(64))).not.toBe(nonce);
+      expect(createDashboardNonce('666666666666666666', 'b'.repeat(64))).not.toBe(nonce);
     });
   });
 

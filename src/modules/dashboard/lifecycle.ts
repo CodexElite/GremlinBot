@@ -6,24 +6,31 @@ import { InstanceLock } from '../../core/instance-lock.js';
 import type { Logger } from '../../core/logger.js';
 import type { AuditRepository } from '../../db/repositories/audit-repository.js';
 import type { DashboardStateRepository } from '../../db/repositories/dashboard-state-repository.js';
+import type { OutboxRepository } from '../../db/repositories/outbox-repository.js';
 import type { ScheduleInstanceRow } from '../../db/repositories/schedule-instances-repository.js';
 import {
   describeDiscordError,
   isUnknownMessage,
   type ApiMessageShape,
+  type ChannelAccess,
   type ChannelSearchResult,
   type DashboardGateway,
 } from '../../discord/gateway.js';
 import { isDashboardMessage, sortCandidatesNewestFirst } from './identity.js';
 import {
   buildDashboardPayload,
+  createDashboardNonce,
+  hashFetchedDashboard,
   upcomingWindowUtcMs,
+  type BuiltDashboardPayload,
   type DashboardRenderInput,
+  type LinkDiagnostic,
 } from './payload.js';
 
 /**
  * Dashboard lifecycle (Phase 1, Slice 3; plan P1-01, P1-04, P1-07,
- * P1-17, P1-18, P1-21, P1-22, P1-23, P1-31, P1-32).
+ * P1-17, P1-18, P1-21, P1-22, P1-23, P1-31, P1-32; Issue #9
+ * corrective P1-R10–P1-R14).
  *
  * Owns the persistent dashboard message: post on first build, edit
  * in place, recreate when the stored message is gone, reattach on
@@ -32,10 +39,14 @@ import {
  * verification (P1-19); ownership loss throws LockLostError, which
  * the dispatcher turns into the terminal loss path.
  *
- * Safety invariants (from the accepted plan):
+ * Safety invariants (from the accepted plan, as corrected in Issue #9):
  * - The stored message ID in `dashboard_state` is authoritative
  *   whenever present and verified; the channel search is a recovery
  *   path only (P1-31/32).
+ * - A fetched message is EDITED or DELETED only after its identity
+ *   is validated (bot author + V2 container + marker last, P1-31) —
+ *   a stored ID pointing at a stranger's message is never touched
+ *   (P1-R12).
  * - A replacement is created ONLY after confirmed deletion or
  *   authoritative absence (fetch 10008, or a completed search
  *   finding no candidate). A failed/ambiguous deletion or an
@@ -43,14 +54,31 @@ import {
  *   and retains the old identity (P1-22).
  * - A recovery search must COMPLETE authoritatively before any
  *   create; a failed or incomplete search parks needs_review and
- *   creates nothing (P1-21).
+ *   creates nothing (P1-21). The search first establishes
+ *   ReadMessageHistory — a channel that returns empty history without
+ *   it proves nothing (P1-R13). The 1000-message cap is the accepted
+ *   bound, fail-closed on incomplete (PO decision, Dec 2 2026).
  * - A wrong-channel stored message is never treated as missing: the
  *   bot keeps operating on it in its actual channel and parks
  *   needs_review (P1-32).
  * - An ambiguous edit outcome parks needs_review and is never
- *   blindly retried (P1-23). No exactly-once promise (D-P1-11).
+ *   blindly retried (P1-23). Retries compare the LIVE message's
+ *   payload hash against the intended one — if they match, the
+ *   ambiguous operation DID apply (no-op); if they differ, the edit
+ *   genuinely did not land (P1-R13). No exactly-once promise (D-P1-11).
+ * - Creates carry a deterministic per-(channel, payload) nonce with
+ *   enforce_nonce, so a retried send returns the original message
+ *   instead of posting twice (P1-R13). The nonce only covers a few
+ *   minutes; the recovery search is the backstop for longer windows.
+ * - A durable review gate (P1-R12): while a blocking needs_review
+ *   dashboard-edit job exists, automatic cycles never CREATE — only
+ *   an explicit admin operation (rebuild / channel change) resolves
+ *   it, and a delivered admin operation clears the stale parks.
  * - The hash check gates EDITS only — it never suppresses
  *   missing-message recovery, channel changes, or rebuilds (P1-22).
+ * - State writes, setting mutations, and job parks are epoch-fenced
+ *   (P1-R14): a write after an awaited call verifies ownership first,
+ *   so a stale process cannot persist a message ID it no longer owns.
  */
 
 export interface DashboardActor {
@@ -72,12 +100,16 @@ export interface EnsureResult {
   action?: DashboardAction;
   messageId?: string;
   reason?: string;
+  /** Render diagnostics (invalid optional links, …) — present only
+   * when non-empty; absence means the render was clean. */
+  diagnostics?: LinkDiagnostic[];
 }
 
 export interface ChangeChannelResult {
   outcome: 'changed' | 'no-op' | 'needs-review';
   messageId?: string;
   reason?: string;
+  diagnostics?: LinkDiagnostic[];
 }
 
 export interface DashboardLifecycleDeps {
@@ -90,17 +122,28 @@ export interface DashboardLifecycleDeps {
   clock: Clock;
   logger: Logger;
   guildId: string;
+  /** Outbox access for the durable review gate (P1-R12): the
+   * lifecycle reads parked jobs and clears them on admin success. */
+  outbox: OutboxRepository;
 }
 
 const CHANNEL_ID_PATTERN = /^\d{16,20}$/;
+
+/** Park reasons that do NOT engage the review gate (P1-R12): the
+ * dashboard was never touched, so there is no uncertain state to
+ * protect. Every other parked reason — including an unknown one
+ * (null, e.g. a job parked before this field existed) — blocks
+ * automatic creates until an admin resolves it. */
+const REVIEW_GATE_NON_BLOCKING = new Set(['not-configured', 'invalid-channel-id']);
 
 export class DashboardLifecycle {
   constructor(private readonly deps: DashboardLifecycleDeps) {}
 
   /**
-   * Verify epoch ownership immediately before a Discord call
-   * (P1-19, R2-001.4). A mismatch marks the instance lost (terminal)
-   * and throws — the caller must not make the call.
+   * Verify epoch ownership immediately before a Discord call or a
+   * state write (P1-19, R2-001.4). A mismatch marks the instance lost
+   * (terminal) and throws — the caller must not make the call or
+   * write.
    */
   private verifyEpoch(): void {
     if (!this.deps.lock.verifyOwnership()) {
@@ -108,6 +151,13 @@ export class DashboardLifecycle {
         epoch: this.deps.lock.ownershipEpoch ?? null,
       });
     }
+  }
+
+  /** A LockLostError must never be swallowed into a needs-review
+   * outcome — it is the terminal loss signal (P1-R13/R14). Call first
+   * in every gateway catch. */
+  private rethrowIfLockLost(error: unknown): void {
+    if (error instanceof LockLostError) throw error;
   }
 
   /**
@@ -153,6 +203,28 @@ export class DashboardLifecycle {
     return { outcome: 'needs-review', reason };
   }
 
+  /**
+   * Public-boundary completion (P1-R14): attach the render
+   * diagnostics when the render had any, and verify epoch ownership
+   * one final time after the last awaited call — a loss detected
+   * here is terminal (throw), not a parked job. The stored hash is
+   * still written on every edit/create as the durable record of what
+   * was last rendered; the no-op decision itself compares the LIVE
+   * message's hash (P1-R13), not the stored one.
+   */
+  private complete(result: EnsureResult, built: BuiltDashboardPayload): EnsureResult {
+    this.verifyEpoch();
+    if (built.diagnostics.length === 0) return result;
+    return { ...result, diagnostics: built.diagnostics };
+  }
+
+  private completeChange(result: ChangeChannelResult): ChangeChannelResult {
+    // Terminal loss check after the last call (P1-R14): a loss
+    // detected here is terminal (throw), not a parked result.
+    this.verifyEpoch();
+    return result;
+  }
+
   private configuredChannelId():
     | { ok: true; channelId: string }
     | { ok: false; reason: 'not-configured' | 'invalid-channel-id' } {
@@ -183,13 +255,83 @@ export class DashboardLifecycle {
     };
   }
 
+  /** Epoch-fenced state write (P1-R14): verify ownership immediately
+   * before the write, so a process that lost ownership during an
+   * awaited call cannot persist a message ID it no longer owns. */
   private persistState(update: {
     channelId?: string;
     messageId?: string;
     lastPayloadHash?: string;
     lastRenderedAt?: number;
   }): void {
+    this.verifyEpoch();
     this.deps.dashboardState.upsert(this.deps.guildId, update);
+  }
+
+  /** Epoch-fenced identity clear (rebuild, P1-R14). */
+  private clearStoredMessage(): void {
+    this.verifyEpoch();
+    this.deps.dashboardState.clearMessage(this.deps.guildId);
+  }
+
+  /** Durable review gate (P1-R12): true while a blocking needs_review
+   * dashboard-edit job exists. Automatic cycles must not create while
+   * it is engaged; only an explicit admin operation resolves it. */
+  private reviewGateBlocks(): boolean {
+    return this.deps.outbox
+      .listNeedsReviewDashboardEdits()
+      .some((job) => job.parkedReason === null || !REVIEW_GATE_NON_BLOCKING.has(job.parkedReason));
+  }
+
+  /** Resolve the gate after an explicit admin operation completed
+   * (P1-R12): the admin's rebuild or channel change is the resolution,
+   * so stale needs_review jobs are superseded — rows preserved, never
+   * deleted. Automatic cycles never call this. */
+  private resolveReviewGate(): void {
+    const cleared = this.deps.outbox.resolveNeedsReviewDashboardEdits(this.deps.clock.now());
+    if (cleared > 0) {
+      this.deps.logger.info({ cleared }, 'dashboard review gate resolved by admin operation');
+    }
+  }
+
+  /** Record a self-healing recovery (P1-R14): a stored message that
+   * vanished, or a crash-created message that was adopted, is logged
+   * and audited — silently recreating a dashboard is not acceptable. */
+  private auditSelfHealed(detail: Record<string, unknown>): void {
+    this.deps.audit.record({
+      actorId: 'system',
+      action: 'dashboard.self_healed',
+      detail: { at: new Date(this.deps.clock.now()).toISOString(), ...detail },
+    });
+    this.deps.logger.info(detail, 'dashboard self-healed');
+  }
+
+  /**
+   * Resolve the bot's permissions in a channel (P1-R12/R13). The
+   * gateway maps unknown channel / missing access to no-access;
+   * anything else throws. Callers map a throw to 'access-check-failed'.
+   */
+  private async getChannelAccess(channelId: string): Promise<ChannelAccess> {
+    this.verifyEpoch();
+    return this.deps.gateway.checkChannelAccess(channelId);
+  }
+
+  /**
+   * The search precondition (P1-R13): a channel without
+   * ReadMessageHistory returns empty history, so an empty search
+   * there proves nothing. Returns a needs-review result when the
+   * channel cannot be searched, null when it can.
+   */
+  private async assertSearchable(channelId: string): Promise<EnsureResult | null> {
+    let access: ChannelAccess;
+    try {
+      access = await this.getChannelAccess(channelId);
+    } catch (error) {
+      this.rethrowIfLockLost(error);
+      return this.needsReview('access-check-failed', { error: describeDiscordError(error) });
+    }
+    if (!access.canReadHistory) return this.needsReview('cannot-read-history');
+    return null;
   }
 
   // ---- Core cycle ----
@@ -199,8 +341,13 @@ export class DashboardLifecycle {
    * current DB state. Used by the dispatcher for jobs and by the
    * periodic tick (no job), and by startup reattach (P1-18). Returns
    * the outcome; the dispatcher maps it onto the job.
+   *
+   * `adminRetry` marks an explicit admin operation (rebuild / channel
+   * change): it bypasses the review gate (P1-R12) — the admin's own
+   * procedure already confirmed deletion/absence, and the admin is
+   * the resolution. Automatic cycles never set it.
    */
-  async ensureDashboard(): Promise<EnsureResult> {
+  async ensureDashboard(opts: { adminRetry?: boolean } = {}): Promise<EnsureResult> {
     const configured = this.configuredChannelId();
     if (!configured.ok) {
       if (configured.reason === 'not-configured') return { outcome: 'not-configured' };
@@ -210,21 +357,24 @@ export class DashboardLifecycle {
     const now = this.deps.clock.now();
     const built = buildDashboardPayload(this.renderInput(now));
     const state = this.deps.dashboardState.get(this.deps.guildId);
+    let result: EnsureResult;
     if (state?.message_id !== null && state?.message_id !== undefined) {
-      return this.reattachToStored(
+      result = await this.reattachToStored(
         configured.channelId,
         state.message_id,
         state.channel_id,
-        state.last_payload_hash,
         built,
         now,
       );
+    } else {
+      result = await this.recoverAndCreate(configured.channelId, built, now, opts);
     }
-    return this.recoverAndCreate(configured.channelId, built, now);
+    return this.complete(result, built);
   }
 
   /** Startup reattach (P1-18): the same cycle, with no job — the
-   * stored message is re-used, never re-posted. */
+   * stored message is re-used, never re-posted. Runs through the
+   * dispatcher's serialized boundary (P1-R10), not directly. */
   async reattach(): Promise<EnsureResult> {
     return this.ensureDashboard();
   }
@@ -233,8 +383,7 @@ export class DashboardLifecycle {
     configuredChannelId: string,
     storedMessageId: string,
     storedChannelId: string | null,
-    storedHash: string | null,
-    built: ReturnType<typeof buildDashboardPayload>,
+    built: BuiltDashboardPayload,
     now: number,
   ): Promise<EnsureResult> {
     let stored: ApiMessageShape | null;
@@ -244,12 +393,20 @@ export class DashboardLifecycle {
         storedMessageId,
       );
     } catch (error) {
+      this.rethrowIfLockLost(error);
       return this.needsReview('fetch-failed', { error: describeDiscordError(error) });
     }
     if (stored === null) {
       // Authoritative absence (10008 on fetch) — recover in the
-      // configured channel.
-      return this.recoverAndCreate(configuredChannelId, built, now);
+      // configured channel. The recreation is self-healing, so it is
+      // audited, not silent (P1-R14).
+      this.auditSelfHealed({ action: 'stored-message-gone', messageId: storedMessageId });
+      return this.recoverAndCreate(configuredChannelId, built, now, {});
+    }
+    // P1-R12: validate identity BEFORE touching the message — a
+    // stored ID pointing at a stranger's message is never edited.
+    if (!isDashboardMessage(stored, this.deps.gateway.botUserId, stored.channel_id)) {
+      return this.needsReview('identity-mismatch', { messageId: stored.id });
     }
     if (stored.channel_id !== configuredChannelId) {
       // P1-32 wrong-channel: the stored message is NOT missing. Keep
@@ -259,23 +416,23 @@ export class DashboardLifecycle {
         actualChannelId: stored.channel_id,
         recoveryChannelId: configuredChannelId,
         messageId: stored.id,
-        storedHash,
         built,
         now,
         wrongChannel: true,
       });
     }
-    if (storedHash === built.hash) {
-      // Hash-equal: no Discord edit (P1-04). The fetch above is a
-      // read, not an edit — it is how the message's existence is
-      // verified each cycle.
+    // P1-R13: compare the LIVE message's payload hash against the
+    // intended one — not the stored hash. If they match, the last
+    // (possibly ambiguous) edit DID apply: no-op, no blind retry. If
+    // they differ, the edit genuinely did not land.
+    const fetchedHash = hashFetchedDashboard(stored);
+    if (fetchedHash !== null && fetchedHash === built.hash) {
       return { outcome: 'delivered', action: 'no-op', messageId: stored.id };
     }
     return this.editInPlace({
       actualChannelId: configuredChannelId,
       recoveryChannelId: configuredChannelId,
       messageId: stored.id,
-      storedHash,
       built,
       now,
       wrongChannel: false,
@@ -286,8 +443,7 @@ export class DashboardLifecycle {
     actualChannelId: string;
     recoveryChannelId: string;
     messageId: string;
-    storedHash: string | null;
-    built: ReturnType<typeof buildDashboardPayload>;
+    built: BuiltDashboardPayload;
     now: number;
     wrongChannel: boolean;
   }): Promise<EnsureResult> {
@@ -295,10 +451,11 @@ export class DashboardLifecycle {
     try {
       await this.deps.gateway.editMessage(args.actualChannelId, args.messageId, args.built.message);
     } catch (error) {
+      this.rethrowIfLockLost(error);
       if (isUnknownMessage(error)) {
         // Authoritative absence discovered by the edit — recover in
         // the configured channel (P1-22).
-        return this.recoverAndCreate(args.recoveryChannelId, args.built, args.now);
+        return this.recoverAndCreate(args.recoveryChannelId, args.built, args.now, {});
       }
       // Ambiguous outcome (P1-23): never blindly retry.
       return this.needsReview('edit-ambiguous', { error: describeDiscordError(error) });
@@ -324,22 +481,28 @@ export class DashboardLifecycle {
   /**
    * Bounded crash-create recovery (P1-21, D-P1-10): search the
    * dashboard channel for a bot-authored dashboard message before
-   * creating anything. Zero → create; exactly one → adopt + one
-   * reconciling edit; more than one → adopt the newest + park
-   * needs_review. A failed or incomplete search parks needs_review
-   * and creates nothing. This is NOT Phase 2 reconciliation (one
-   * channel, one message shape).
+   * creating anything. Zero → create; exactly one → adopt (with one
+   * reconciling edit only when the live payload differs); more than
+   * one → adopt the newest + park needs_review. A failed or
+   * incomplete search parks needs_review and creates nothing. This is
+   * NOT Phase 2 reconciliation (one channel, one message shape).
    */
   private async recoverAndCreate(
     channelId: string,
-    built: ReturnType<typeof buildDashboardPayload>,
+    built: BuiltDashboardPayload,
     now: number,
+    opts: { adminRetry?: boolean },
   ): Promise<EnsureResult> {
     this.verifyEpoch();
+    const searchable = await this.assertSearchable(channelId);
+    if (searchable !== null) return searchable;
     let search: ChannelSearchResult;
     try {
-      search = await this.deps.gateway.searchChannel(channelId);
+      search = await this.deps.gateway.searchChannel(channelId, {
+        isAlive: () => this.deps.lock.verifyOwnership(),
+      });
     } catch (error) {
+      this.rethrowIfLockLost(error);
       return this.needsReview('search-failed', { error: describeDiscordError(error) });
     }
     if (!search.complete) {
@@ -349,18 +512,47 @@ export class DashboardLifecycle {
       search.messages.filter((m) => isDashboardMessage(m, this.deps.gateway.botUserId, channelId)),
     );
     if (candidates.length === 0) {
+      // P1-R12 review gate: while a blocking needs_review job exists,
+      // automatic cycles never create. Admin retries bypass it.
+      if (opts.adminRetry !== true && this.reviewGateBlocks()) {
+        return this.needsReview('review-gate');
+      }
       return this.createFresh(channelId, built, now);
     }
     const newest = candidates[0];
     if (newest === undefined) {
       return this.needsReview('search-incomplete');
     }
-    // Adopt the newest and perform exactly one reconciling edit so
-    // the stored hash and the live message agree from then on (P1-32).
+    // Adopt the newest. If the live payload already matches the
+    // intended one, no reconciling edit is needed (P1-04/P1-R13) —
+    // the crash-created message already IS the current dashboard.
+    const fetchedHash = hashFetchedDashboard(newest);
+    if (fetchedHash !== null && fetchedHash === built.hash) {
+      this.persistState({
+        channelId,
+        messageId: newest.id,
+        lastPayloadHash: built.hash,
+        lastRenderedAt: now,
+      });
+      this.auditSelfHealed({
+        action: 'adopted',
+        messageId: newest.id,
+        candidates: candidates.length,
+      });
+      if (candidates.length > 1) {
+        return this.needsReview('multiple-candidates', {
+          action: 'adopted',
+          messageId: newest.id,
+          candidates: candidates.length,
+        });
+      }
+      return { outcome: 'delivered', action: 'adopted', messageId: newest.id };
+    }
     this.verifyEpoch();
     try {
       await this.deps.gateway.editMessage(channelId, newest.id, built.message);
     } catch (error) {
+      this.rethrowIfLockLost(error);
       if (isUnknownMessage(error)) {
         // The adopted message vanished between search and edit — do
         // not guess; park and let the next cycle re-run recovery.
@@ -374,6 +566,11 @@ export class DashboardLifecycle {
       lastPayloadHash: built.hash,
       lastRenderedAt: now,
     });
+    this.auditSelfHealed({
+      action: 'adopted',
+      messageId: newest.id,
+      candidates: candidates.length,
+    });
     if (candidates.length > 1) {
       return this.needsReview('multiple-candidates', {
         action: 'adopted',
@@ -386,14 +583,21 @@ export class DashboardLifecycle {
 
   private async createFresh(
     channelId: string,
-    built: ReturnType<typeof buildDashboardPayload>,
+    built: BuiltDashboardPayload,
     now: number,
   ): Promise<EnsureResult> {
     this.verifyEpoch();
     let sent: { id: string; channelId: string };
     try {
-      sent = await this.deps.gateway.sendMessage(channelId, built.message);
+      // P1-R13: deterministic per-(channel, payload) nonce with
+      // enforce_nonce — a retried send returns the original message
+      // instead of creating a duplicate.
+      sent = await this.deps.gateway.sendMessage(channelId, {
+        ...built.message,
+        nonce: createDashboardNonce(channelId, built.hash),
+      });
     } catch (error) {
+      this.rethrowIfLockLost(error);
       // Ambiguous: the send may have been accepted. Do not retry
       // blindly — the next cycle's recovery search will adopt the
       // message if it exists (P1-21).
@@ -408,7 +612,7 @@ export class DashboardLifecycle {
     return { outcome: 'delivered', action: 'created', messageId: sent.id };
   }
 
-  // ---- Channel change (P1-22) ----
+  // ---- Channel change (P1-22, P1-R12) ----
 
   /**
    * Move the dashboard to another channel. Replacement requires
@@ -416,6 +620,14 @@ export class DashboardLifecycle {
    * before anything is created (P1-22). A failed or ambiguous
    * deletion parks needs_review WITHOUT creating and leaves the
    * channel setting unchanged — the old dashboard stays active.
+   *
+   * P1-R12 additions: the destination's permissions are verified
+   * BEFORE anything is deleted (a move into a channel the bot cannot
+   * use would strand the dashboard); when no stored message ID
+   * exists, the OLD configured channel is searched first — a
+   * crash-after-create-before-persist leaves a dashboard there, and
+   * moving without checking it would duplicate across channels; a
+   * fetched old message is identity-validated before deletion.
    *
    * Order note: the setting is updated BEFORE the create, not after.
    * If the create then fails, the next cycle finds the stored message
@@ -425,7 +637,9 @@ export class DashboardLifecycle {
    * old one. The setting update and the state write are deliberately
    * not one transaction: the Discord create sits between them, and a
    * failed local transaction after a successful create is the
-   * stranding case this order avoids.
+   * stranding case this order avoids. The setting write is
+   * epoch-fenced (P1-R14): verifyEpoch runs immediately before it,
+   * with no await in between.
    */
   async changeChannel(newChannelId: string, actor: unknown): Promise<ChangeChannelResult> {
     this.requireModerator(actor, 'dashboard.channel.change');
@@ -438,54 +652,188 @@ export class DashboardLifecycle {
       if (state?.message_id !== null && state?.message_id !== undefined) {
         return { outcome: 'no-op', messageId: state.message_id };
       }
-      const result = await this.ensureDashboard();
+      const result = await this.ensureDashboard({ adminRetry: true });
+      const diagnostics =
+        result.diagnostics !== undefined ? { diagnostics: result.diagnostics } : {};
       if (result.outcome === 'delivered' && result.messageId !== undefined) {
-        return { outcome: 'changed', messageId: result.messageId };
+        this.resolveReviewGate();
+        return this.completeChange({
+          outcome: 'changed',
+          messageId: result.messageId,
+          ...diagnostics,
+        });
       }
-      return { outcome: 'needs-review', reason: result.reason ?? result.outcome };
+      return this.completeChange({
+        outcome: 'needs-review',
+        reason: result.reason ?? result.outcome,
+        ...diagnostics,
+      });
+    }
+    // Destination first: never delete the old dashboard for a channel
+    // the bot cannot use (P1-R12).
+    const destination = await this.destinationUsable(newChannelId);
+    if (destination !== null) {
+      this.verifyEpoch();
+      return destination;
     }
     this.verifyEpoch();
     const state = this.deps.dashboardState.get(this.deps.guildId);
     if (state?.message_id !== null && state?.message_id !== undefined) {
       const oldChannelId = state.channel_id ?? (configured.ok ? configured.channelId : undefined);
       if (oldChannelId !== undefined) {
-        let old: ApiMessageShape | null;
-        try {
-          old = await this.deps.gateway.fetchMessage(oldChannelId, state.message_id);
-        } catch (error) {
-          return this.needsReviewChange('fetch-failed', {
-            error: describeDiscordError(error),
-          });
-        }
-        if (old !== null) {
+        const deleted = await this.deleteStoredMessage(oldChannelId, state.message_id);
+        if (deleted !== null) {
           this.verifyEpoch();
-          try {
-            await this.deps.gateway.deleteMessage(old.channel_id, old.id);
-          } catch (error) {
-            if (!isUnknownMessage(error)) {
-              // Deletion failed: fail closed — setting unchanged, the
-              // old dashboard stays active (P1-22).
-              return this.needsReviewChange('delete-failed', {
-                error: describeDiscordError(error),
-              });
-            }
-            // 10008 on delete is confirmed absence — proceed.
-          }
+          return deleted;
         }
-        // old === null: authoritative absence (10008 on fetch) — proceed.
+      }
+    } else if (configured.ok) {
+      // No stored ID: the old channel may still hold a dashboard
+      // from a crash after create but before the ID was persisted
+      // (P1-R12). Search it and confirm absence/deletion before the
+      // setting moves.
+      const cleared = await this.clearOldChannel(configured.channelId);
+      if (cleared !== null) {
+        this.verifyEpoch();
+        return cleared;
       }
     }
     // The old message is confirmed deleted or authoritatively absent.
     // (The moderator check above already narrowed the actor.)
+    this.verifyEpoch();
     this.deps.settings.set('dashboard_channel_id', newChannelId, actor);
-    const result = await this.ensureDashboard();
+    const result = await this.ensureDashboard({ adminRetry: true });
+    const diagnostics = result.diagnostics !== undefined ? { diagnostics: result.diagnostics } : {};
     if (result.outcome === 'delivered' && result.messageId !== undefined) {
-      return { outcome: 'changed', messageId: result.messageId };
+      this.resolveReviewGate();
+      return this.completeChange({
+        outcome: 'changed',
+        messageId: result.messageId,
+        ...diagnostics,
+      });
     }
-    return { outcome: 'needs-review', reason: result.reason ?? result.outcome };
+    return this.completeChange({
+      outcome: 'needs-review',
+      reason: result.reason ?? result.outcome,
+      ...diagnostics,
+    });
   }
 
-  // ---- Rebuild (P1-32) ----
+  /**
+   * Verify the destination channel is usable before a destructive
+   * move (P1-R12): the bot must be able to view it, read its history
+   * (recovery depends on it), and send in it. Returns a
+   * needs-review result when it cannot, null when it can.
+   */
+  private async destinationUsable(newChannelId: string): Promise<ChangeChannelResult | null> {
+    let access: ChannelAccess;
+    try {
+      access = await this.getChannelAccess(newChannelId);
+    } catch (error) {
+      this.rethrowIfLockLost(error);
+      return this.needsReviewChange('access-check-failed', {
+        error: describeDiscordError(error),
+      });
+    }
+    if (!access.canView || !access.canReadHistory || !access.canSend) {
+      return this.needsReviewChange('destination-unavailable');
+    }
+    return null;
+  }
+
+  /**
+   * Delete the stored message after fetching and identity-validating
+   * it (P1-R12). Returns a needs-review result when the move must
+   * stop (fetch failed, identity mismatch, deletion failed), null
+   * when the old message is confirmed deleted or authoritatively
+   * absent and the move may proceed.
+   */
+  private async deleteStoredMessage(
+    oldChannelId: string,
+    storedMessageId: string,
+  ): Promise<ChangeChannelResult | null> {
+    let old: ApiMessageShape | null;
+    try {
+      old = await this.deps.gateway.fetchMessage(oldChannelId, storedMessageId);
+    } catch (error) {
+      this.rethrowIfLockLost(error);
+      return this.needsReviewChange('fetch-failed', { error: describeDiscordError(error) });
+    }
+    if (old !== null) {
+      if (!isDashboardMessage(old, this.deps.gateway.botUserId, old.channel_id)) {
+        return this.needsReviewChange('identity-mismatch', { messageId: old.id });
+      }
+      this.verifyEpoch();
+      try {
+        await this.deps.gateway.deleteMessage(old.channel_id, old.id);
+      } catch (error) {
+        this.rethrowIfLockLost(error);
+        if (!isUnknownMessage(error)) {
+          // Deletion failed: fail closed — setting unchanged, the
+          // old dashboard stays active (P1-22).
+          return this.needsReviewChange('delete-failed', {
+            error: describeDiscordError(error),
+          });
+        }
+        // 10008 on delete is confirmed absence — proceed.
+      }
+    }
+    // old === null: authoritative absence (10008 on fetch) — proceed.
+    return null;
+  }
+
+  /**
+   * Search the OLD configured channel for a dashboard left by a
+   * crash after create but before the ID was persisted (P1-R12).
+   * Zero candidates → proceed. Exactly one → delete it (confirmed),
+   * then proceed. More than one, or an incomplete/failed search →
+   * needs_review, setting unchanged: ambiguous, fail closed per plan.
+   */
+  private async clearOldChannel(oldChannelId: string): Promise<ChangeChannelResult | null> {
+    const searchable = await this.assertSearchable(oldChannelId);
+    if (searchable !== null) {
+      return { outcome: 'needs-review', reason: searchable.reason ?? 'cannot-read-history' };
+    }
+    let search: ChannelSearchResult;
+    try {
+      search = await this.deps.gateway.searchChannel(oldChannelId, {
+        isAlive: () => this.deps.lock.verifyOwnership(),
+      });
+    } catch (error) {
+      this.rethrowIfLockLost(error);
+      return this.needsReviewChange('search-failed', { error: describeDiscordError(error) });
+    }
+    if (!search.complete) {
+      return this.needsReviewChange('search-incomplete');
+    }
+    const candidates = sortCandidatesNewestFirst(
+      search.messages.filter((m) =>
+        isDashboardMessage(m, this.deps.gateway.botUserId, oldChannelId),
+      ),
+    );
+    if (candidates.length === 0) return null;
+    if (candidates.length > 1) {
+      return this.needsReviewChange('multiple-candidates', {
+        candidates: candidates.length,
+      });
+    }
+    const only = candidates[0];
+    if (only === undefined) return this.needsReviewChange('search-incomplete');
+    this.verifyEpoch();
+    try {
+      await this.deps.gateway.deleteMessage(oldChannelId, only.id);
+    } catch (error) {
+      this.rethrowIfLockLost(error);
+      if (!isUnknownMessage(error)) {
+        return this.needsReviewChange('delete-failed', {
+          error: describeDiscordError(error),
+        });
+      }
+    }
+    return null;
+  }
+
+  // ---- Rebuild (P1-32, P1-R12) ----
 
   /**
    * Explicit rebuild: delete the stored message AND any other
@@ -495,7 +843,12 @@ export class DashboardLifecycle {
    * (P1-32); recovery never auto-deletes on a guess. A deletion
    * failure parks needs_review with NO create; messages already
    * deleted stay deleted, and the next rebuild attempt cleans the
-   * rest.
+   * rest. While a deletion failure is unresolved, no automatic cycle
+   * creates either (P1-R12 review gate) — the failure is resolved
+   * only by an explicit admin operation.
+   *
+   * The stored message is fetched and identity-validated before
+   * deletion (P1-R12) — rebuild no longer deletes a stored ID blind.
    */
   async rebuild(actor: unknown): Promise<EnsureResult> {
     this.requireModerator(actor, 'dashboard.rebuild');
@@ -504,25 +857,65 @@ export class DashboardLifecycle {
       if (configured.reason === 'not-configured') return { outcome: 'not-configured' };
       return this.needsReview('invalid-channel-id');
     }
-    this.verifyEpoch();
     const now = this.deps.clock.now();
     const built = buildDashboardPayload(this.renderInput(now));
+    const destination = await this.destinationUsable(configured.channelId);
+    if (destination !== null) {
+      return this.complete(
+        {
+          outcome: 'needs-review',
+          reason: destination.reason ?? 'destination-unavailable',
+        },
+        built,
+      );
+    }
+    this.verifyEpoch();
+    const searchable = await this.assertSearchable(configured.channelId);
+    if (searchable !== null) return this.complete(searchable, built);
     let search: ChannelSearchResult;
     try {
-      search = await this.deps.gateway.searchChannel(configured.channelId);
+      search = await this.deps.gateway.searchChannel(configured.channelId, {
+        isAlive: () => this.deps.lock.verifyOwnership(),
+      });
     } catch (error) {
-      return this.needsReview('search-failed', { error: describeDiscordError(error) });
+      this.rethrowIfLockLost(error);
+      return this.complete(
+        this.needsReview('search-failed', { error: describeDiscordError(error) }),
+        built,
+      );
     }
     if (!search.complete) {
-      return this.needsReview('search-incomplete');
+      return this.complete(this.needsReview('search-incomplete'), built);
     }
     const state = this.deps.dashboardState.get(this.deps.guildId);
     const toDelete = new Map<string, { channelId: string; id: string }>();
     if (state?.message_id !== null && state?.message_id !== undefined) {
-      toDelete.set(state.message_id, {
-        channelId: state.channel_id ?? configured.channelId,
-        id: state.message_id,
-      });
+      // Fetch + validate the stored message before deleting it
+      // (P1-R12): a stored ID pointing at a stranger's message is
+      // never deleted.
+      let stored: ApiMessageShape | null;
+      try {
+        stored = await this.deps.gateway.fetchMessage(
+          state.channel_id ?? configured.channelId,
+          state.message_id,
+        );
+      } catch (error) {
+        this.rethrowIfLockLost(error);
+        return this.complete(
+          this.needsReview('fetch-failed', { error: describeDiscordError(error) }),
+          built,
+        );
+      }
+      if (stored !== null) {
+        if (!isDashboardMessage(stored, this.deps.gateway.botUserId, stored.channel_id)) {
+          return this.complete(
+            this.needsReview('identity-mismatch', { messageId: stored.id }),
+            built,
+          );
+        }
+        toDelete.set(stored.id, { channelId: stored.channel_id, id: stored.id });
+      }
+      // stored === null: already gone (10008) — nothing to delete.
     }
     for (const message of search.messages) {
       if (isDashboardMessage(message, this.deps.gateway.botUserId, configured.channelId)) {
@@ -534,15 +927,25 @@ export class DashboardLifecycle {
       try {
         await this.deps.gateway.deleteMessage(target.channelId, target.id);
       } catch (error) {
+        this.rethrowIfLockLost(error);
         if (isUnknownMessage(error)) continue; // already gone — confirmed absence
-        return this.needsReview('delete-failed', {
-          error: describeDiscordError(error),
-          messageId: target.id,
-        });
+        return this.complete(
+          this.needsReview('delete-failed', {
+            error: describeDiscordError(error),
+            messageId: target.id,
+          }),
+          built,
+        );
       }
     }
     // All deletions confirmed: clear the stored identity, then create.
-    this.deps.dashboardState.clearMessage(this.deps.guildId);
-    return this.createFresh(configured.channelId, built, now);
+    // A partial deletion failure above returns before this point, so
+    // no automatic create can run while one is unresolved (P1-R12) —
+    // and the review gate blocks automatic creates from other cycles
+    // until an admin operation completes.
+    this.clearStoredMessage();
+    const created = await this.createFresh(configured.channelId, built, now);
+    if (created.outcome === 'delivered') this.resolveReviewGate();
+    return this.complete(created, built);
   }
 }

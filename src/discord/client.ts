@@ -12,6 +12,7 @@ import {
 import type { Logger } from '../core/logger.js';
 import type { BackupStatusRead } from '../core/backup.js';
 import { EVENTSUB_STATE } from '../twitch/eventsub.js';
+import type { LinkDiagnostic } from '../modules/dashboard/payload.js';
 
 /** Runtime state reported by /status. Last dashboard update is the
  * real `last_rendered_at` from `dashboard_state` (Slice 3, P1-17);
@@ -32,6 +33,10 @@ export interface BotStatus {
   lastEventReceived: number | null;
   lastBackup: BackupStatusRead;
   dashboardJobs: { pending: number; needsReview: number; dead: number };
+  /** Latest dashboard render diagnostics (P1-R14): invalid optional
+   * links dropped from the render, as field + reason code — never a
+   * raw URL. Empty when the last render was clean. */
+  dashboardDiagnostics: LinkDiagnostic[];
 }
 
 export const STATUS_COMMAND = new SlashCommandBuilder()
@@ -54,6 +59,10 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
           : status.lastBackup.outcome.outcome === 'success'
             ? `${new Date(status.lastBackup.outcome.at).toISOString()} ok (${status.lastBackup.outcome.backupFile ?? 'unknown file'})`
             : `FAILED at ${new Date(status.lastBackup.outcome.at).toISOString()} (${status.lastBackup.outcome.reason ?? 'unknown reason'})`;
+  const diagnostics =
+    status.dashboardDiagnostics.length === 0
+      ? 'none'
+      : status.dashboardDiagnostics.map((d) => `${d.field}=${d.reason}`).join(', ');
   const lines = [
     'Saber Lounge Bot — status',
     `Uptime: ${uptimeSeconds}s`,
@@ -62,6 +71,7 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     `Instance lock: ${status.lockOwned ? `owned (epoch ${String(status.lockEpoch)})` : 'NOT owned'}`,
     `Last dashboard update: ${status.lastDashboardUpdate === null ? 'none yet' : new Date(status.lastDashboardUpdate).toISOString()}`,
     `Dashboard jobs: ${status.dashboardJobs.pending} pending · ${status.dashboardJobs.needsReview} need review · ${status.dashboardJobs.dead} dead`,
+    `Dashboard diagnostics: ${diagnostics}`,
     `Last event received: ${status.lastEventReceived === null ? 'none yet' : new Date(status.lastEventReceived).toISOString()}`,
     `Last backup: ${lastBackup}`,
   ];
@@ -123,9 +133,16 @@ export interface DiscordBotOptions {
   onDiscordDisconnected?: (event: string) => void;
 }
 
-/** Minimal intents for the Phase 0 skeleton: Guilds only (Spec §6). */
+/** Minimal intents for the Phase 0 skeleton: Guilds only (Spec §6).
+ * REST retries are disabled (P1-R13): dashboard operations are
+ * single-attempt by design — a transient failure surfaces as
+ * needs-review and reconciles via the recovery search / tick, instead
+ * of discord.js silently retrying a POST that may already have been
+ * accepted. Login and command registration fail fast on a transient
+ * error instead; the process exits non-zero and the operator (or
+ * Docker's restart policy) restarts it. */
 export function createDiscordClient(options: DiscordBotOptions): Client {
-  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  const client = new Client({ intents: [GatewayIntentBits.Guilds], rest: { retries: 0 } });
 
   // P0-R14: `ClientReady` is registered with `on`, not `once`, and the
   // shard lifecycle events are covered too. Previously only the initial

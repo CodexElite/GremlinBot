@@ -26,7 +26,7 @@ const NOW = Date.UTC(2026, 11, 7, 17, 0);
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-function buildHarness(opts: { channelConfigured?: boolean } = {}) {
+function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {}) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
   const settings = new SettingsService(new SettingsRepository(db), audit, testLogger);
@@ -57,6 +57,7 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     clock: { now: () => NOW },
     logger: testLogger,
     guildId: GUILD_ID,
+    outbox,
   });
   const lostCalls: { jobId?: number; reason: string }[] = [];
   const dispatcher = new DashboardDispatcher({
@@ -70,6 +71,10 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
       lostCalls.push(detail);
     },
   });
+  // P1-R10 readiness: the dispatcher only publishes after login.
+  // The harness marks it ready unless the test opts out (not-ready
+  // test below).
+  if (opts.ready !== false) dispatcher.markReady();
   const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
   if (opts.channelConfigured !== false) {
     settings.set('dashboard_channel_id', CHANNEL_ID, owner);
@@ -218,7 +223,13 @@ describe('dashboard dispatcher — epoch fencing (P1-19)', () => {
       return originalEdit(channelId, messageId, body);
     };
     await dispatcher.poll();
-    expect(lostCalls).toEqual([{ jobId: job!.id, reason: 'complete-epoch-mismatch' }]);
+    // P1-R14: the lifecycle's final epoch check (at the end of the
+    // cycle) fires before the conditional completion — the loss is
+    // still terminal and the job is never marked delivered. The
+    // zero-row conditional-completion signal remains as the backstop
+    // for a loss in the smaller window after that check, and is
+    // unit-tested in outbox-repository.test.ts.
+    expect(lostCalls).toEqual([{ jobId: job!.id, reason: 'dispatch-lock-lost' }]);
     // The job is NOT delivered — it stays dispatching for the new
     // owner to reconcile (R2-001.5). The edit itself did go through
     // (at-most-one-visible-change), which is the accepted outcome.
@@ -275,6 +286,165 @@ describe('dashboard dispatcher — tick (P1-20)', () => {
     const { dispatcher, gateway } = buildHarness({ channelConfigured: false });
     dispatcher.start();
     await dispatcher.tick();
+    expect(gateway.calls).toHaveLength(0);
+  });
+});
+
+describe('dashboard dispatcher — Issue #9 corrective (P1-R10, P1-R11, P1-R14)', () => {
+  it('stale+pending restart coalesces: the stale job is superseded, the pending job delivers', async () => {
+    const { dispatcher, outbox, lock, gateway } = buildHarness();
+    const jobA = outbox.getPendingDashboardEdit();
+    expect(jobA).toBeDefined();
+    // Job A claimed by a process that died before completing it.
+    expect(outbox.claimDashboardEdit(jobA!.id, lock.instanceId, lock.ownershipEpoch!, NOW)).toBe(
+      true,
+    );
+    // A later schedule change enqueued job B (pending).
+    const jobB = outbox.enqueueDashboardEdit(GUILD_ID, 'second', NOW);
+    dispatcher.start();
+    // P1-R11: the stale job must NOT be requeued alongside the
+    // pending one (that would violate the unique pending index) —
+    // it is preserved as superseded history.
+    expect(outbox.getById(jobA!.id)?.state).toBe('superseded');
+    expect(outbox.getById(jobB)?.state).toBe('pending');
+    await dispatcher.poll();
+    expect(outbox.getById(jobB)?.state).toBe('delivered');
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(dispatcher.getJobCounts()).toEqual({ pending: 0, needsReview: 0, dead: 0 });
+  });
+
+  it('a failed claim ends the poll cycle (no infinite loop) and takes the terminal loss path', async () => {
+    const { db, dispatcher, outbox, gateway, lostCalls } = buildHarness();
+    const job = outbox.getPendingDashboardEdit();
+    expect(job).toBeDefined();
+    // Ownership moved to another process before the poll.
+    db.prepare(
+      "UPDATE instance_lock SET owner_instance_id = 'other-process', ownership_epoch = ownership_epoch + 1 WHERE id = 1",
+    ).run();
+    // The poll must RESOLVE (this test completing is the proof) —
+    // the same pending row must not spin the loop forever (P1-R11).
+    await dispatcher.poll();
+    expect(lostCalls).toEqual([{ jobId: job!.id, reason: 'claim-epoch-mismatch' }]);
+    expect(outbox.getById(job!.id)?.state).toBe('pending');
+    // The dispatcher stopped: a further poll does nothing.
+    await dispatcher.poll();
+    expect(gateway.calls).toHaveLength(0);
+  });
+
+  it('overlapping poll and admin channel change are serialized through one boundary', async () => {
+    const { dispatcher, outbox, gateway, schedule, owner, settings } = buildHarness();
+    const OTHER_CHANNEL_ID = '777777777777777777';
+    dispatcher.start();
+    await dispatcher.poll();
+    schedule.addInstance({ startUtcMs: Date.UTC(2026, 11, 10, 0, 0), title: 'Extra' }, owner);
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    const originalEdit = gateway.editMessage.bind(gateway);
+    gateway.editMessage = async (channelId, messageId, body) => {
+      concurrent += 1;
+      maxConcurrent = Math.max(maxConcurrent, concurrent);
+      await sleep(30);
+      try {
+        await originalEdit(channelId, messageId, body);
+      } finally {
+        concurrent -= 1;
+      }
+    };
+    // P1-R10: poll and channel change run concurrently from the
+    // caller's view, but the shared executor serializes them — the
+    // gateway never sees two lifecycle operations at once.
+    const [pollResult, changeResult] = await Promise.all([
+      dispatcher.poll(),
+      dispatcher.changeChannel(OTHER_CHANNEL_ID, owner),
+    ]);
+    expect(pollResult).toBeUndefined();
+    expect(changeResult.outcome).toBe('changed');
+    expect(maxConcurrent).toBe(1);
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(0);
+  });
+
+  it('stop() drains the in-flight operation before resolving; poll is a no-op after stop', async () => {
+    const { dispatcher, gateway, schedule, owner } = buildHarness();
+    dispatcher.start();
+    await dispatcher.poll();
+    schedule.addInstance({ startUtcMs: Date.UTC(2026, 11, 10, 0, 0), title: 'Extra' }, owner);
+    const originalEdit = gateway.editMessage.bind(gateway);
+    gateway.editMessage = async (channelId, messageId, body) => {
+      await sleep(50);
+      await originalEdit(channelId, messageId, body);
+    };
+    const pollPromise = dispatcher.poll();
+    await sleep(10); // the edit is in flight
+    let stopResolved = false;
+    const stopPromise = dispatcher.stop();
+    void stopPromise.then(() => {
+      stopResolved = true;
+    });
+    await sleep(20);
+    // The edit (50 ms) has not finished — stop() must still be waiting.
+    expect(stopResolved).toBe(false);
+    await pollPromise;
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+    expect(gateway.callsOf('edit')).toHaveLength(1);
+    // After stop, poll does nothing.
+    schedule.addInstance({ startUtcMs: Date.UTC(2026, 11, 11, 0, 0), title: 'Later' }, owner);
+    await dispatcher.poll();
+    expect(gateway.callsOf('edit')).toHaveLength(1);
+  });
+
+  it('wake() after stop is a no-op with no unhandled rejection', async () => {
+    const { dispatcher, gateway } = buildHarness();
+    await dispatcher.stop();
+    dispatcher.wake();
+    await sleep(20);
+    expect(gateway.calls).toHaveLength(0);
+  });
+
+  it('render diagnostics surface on the dispatcher for /status', async () => {
+    const { dispatcher, settings, owner } = buildHarness();
+    settings.set('twitch_channel_url', 'not-a-url', owner);
+    dispatcher.start();
+    await dispatcher.poll();
+    expect(dispatcher.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'invalid-url' }]);
+  });
+
+  it('the review gate parks a new job via the dispatcher instead of creating', async () => {
+    const { dispatcher, outbox, lock, gateway } = buildHarness();
+    dispatcher.start();
+    await dispatcher.poll();
+    // A blocking needs_review job exists (e.g. an earlier
+    // delete-failed) and the stored message is gone.
+    const parked = outbox.enqueueDashboardEdit(GUILD_ID, 'test', NOW);
+    expect(
+      outbox.parkNeedsReview(parked, NOW, lock.ownershipEpoch!, lock.instanceId, 'delete-failed'),
+    ).toBe(true);
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    outbox.enqueueDashboardEdit(GUILD_ID, 'second', NOW);
+    await dispatcher.poll();
+    // The new job is parked as 'review-gate' — no create happened.
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    const needsReview = outbox.listNeedsReviewDashboardEdits();
+    expect(needsReview).toContainEqual({ id: parked, parkedReason: 'delete-failed' });
+    const second = needsReview.find((j) => j.id !== parked);
+    expect(second?.parkedReason).toBe('review-gate');
+    expect(dispatcher.getJobCounts().needsReview).toBe(2);
+  });
+
+  it('before markReady, poll is a no-op and admin operations fail closed as not-ready', async () => {
+    const { dispatcher, outbox, gateway, owner } = buildHarness({ ready: false });
+    dispatcher.start();
+    await dispatcher.poll();
+    expect(gateway.calls).toHaveLength(0);
+    expect(outbox.countByKindAndState('dashboard-edit', 'pending')).toBe(1);
+    expect(await dispatcher.reattach()).toEqual({ outcome: 'needs-review', reason: 'not-ready' });
+    expect(await dispatcher.changeChannel('777777777777777777', owner)).toEqual({
+      outcome: 'needs-review',
+      reason: 'not-ready',
+    });
     expect(gateway.calls).toHaveLength(0);
   });
 });

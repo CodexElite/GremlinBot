@@ -72,6 +72,7 @@ const BASE_STATUS: BotStatus = {
   lastEventReceived: null,
   lastBackup: { state: 'never-run' },
   dashboardJobs: { pending: 0, needsReview: 0, dead: 0 },
+  dashboardDiagnostics: [],
 };
 
 describe('backup preflight (P0-R21, R2-008.3)', () => {

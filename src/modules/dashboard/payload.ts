@@ -1,6 +1,7 @@
 import { ActionRowBuilder, ButtonBuilder, ContainerBuilder, TextDisplayBuilder } from 'discord.js';
 import {
   DASHBOARD_ALLOWED_MENTIONS,
+  DASHBOARD_MARKER,
   DASHBOARD_MESSAGE_FLAGS,
   DEFAULT_ACCENT_COLOR,
   DEFAULT_BRANDING_NAME,
@@ -216,6 +217,60 @@ export function parseOptionalLinkUrl(
     return { url: null, diagnostic: { field, reason: 'url-too-long' } };
   }
   return { url: normalized, diagnostic: null };
+}
+
+/** Deterministic create nonce (P1-R13): Discord deduplicates creates
+ * by (author, nonce) for a few minutes when enforce_nonce is set, so
+ * a retried create returns the original message instead of posting
+ * twice. The nonce is derived from the channel AND the payload hash —
+ * the same intended post retried reuses it, a different channel or
+ * payload gets a different one (a bare payload hash would collide
+ * across channels). Capped at 25 characters, Discord's nonce limit. */
+export function createDashboardNonce(channelId: string, hash: string): string {
+  return payloadHash(`dashboard-create:${channelId}:${hash}`).slice(0, 25);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+/**
+ * Hash a FETCHED dashboard message's stable payload, the same way
+ * buildDashboardPayload hashes the built one (P1-R13). The fetched
+ * container's children are [stable..., volatile last-updated footer,
+ * marker], so the stable children are everything except the
+ * second-to-last, plus the marker. Returns null when the message is
+ * not a recognisable dashboard message — the caller treats that as
+ * "cannot compare", never as "equal".
+ *
+ * This is the ambiguity resolver: after an edit (or create) whose
+ * outcome was ambiguous, the next cycle compares the LIVE message
+ * against the intended payload instead of trusting the stored hash.
+ * If they match, the ambiguous operation DID apply — no-op, no blind
+ * retry. If they differ, the edit genuinely did not land, and a fresh
+ * edit is a decision from ground truth, not a retry.
+ */
+export function hashFetchedDashboard(message: {
+  components?: unknown[] | undefined;
+}): string | null {
+  const components = message.components;
+  if (!Array.isArray(components)) return null;
+  const container = components.find(
+    (child): child is Record<string, unknown> => isRecord(child) && child['type'] === 17,
+  );
+  if (container === undefined) return null;
+  const children = container['components'];
+  if (!Array.isArray(children) || children.length < 2) return null;
+  const last = children[children.length - 1];
+  if (!isRecord(last) || last['type'] !== 10 || last['content'] !== DASHBOARD_MARKER) {
+    return null;
+  }
+  const stable = [...children.slice(0, -2), last];
+  const accent =
+    typeof container['accent_color'] === 'number'
+      ? container['accent_color']
+      : DEFAULT_ACCENT_COLOR;
+  return payloadHash({ accent_color: accent, components: stable });
 }
 
 const DAY_MS = 86400000;

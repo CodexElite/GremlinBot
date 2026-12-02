@@ -174,6 +174,7 @@ async function main(): Promise<void> {
       // are reported as such, never as a success.
       lastBackup: readBackupStatus(backupStatusDir(env.DATABASE_PATH)),
       dashboardJobs: dispatcher?.getJobCounts() ?? { pending: 0, needsReview: 0, dead: 0 },
+      dashboardDiagnostics: dispatcher?.diagnostics ?? [],
     });
 
     // The Discord client is created before the dashboard objects:
@@ -223,6 +224,9 @@ async function main(): Promise<void> {
       clock: systemClock,
       logger,
       guildId: env.DISCORD_GUILD_ID,
+      // P1-R12 review gate: the lifecycle reads parked jobs and
+      // clears them on delivered admin operations.
+      outbox: outboxRepository,
     });
     dispatcher = new DashboardDispatcher({
       lifecycle,
@@ -242,9 +246,12 @@ async function main(): Promise<void> {
       },
     });
     scheduleService.setDashboardEditListener(() => dispatcher?.wake());
-    // Reset any jobs a dead process left in `dispatching` before the
-    // poll loop starts (P1-21 note).
-    dispatcher.start();
+    // The dispatcher gates on readiness (P1-R10): the scheduler jobs
+    // and wake listener are registered before login, but poll/tick
+    // are no-ops and admin operations fail closed until markReady()
+    // runs after login below. start() (stale-job reconciliation) also
+    // runs after login, so no dispatch can happen before the client
+    // is usable.
 
     scheduler.register({
       name: 'instance-lock-heartbeat',
@@ -322,11 +329,16 @@ async function main(): Promise<void> {
     });
     await client.login(env.DISCORD_TOKEN);
     await bus.emit('bot:started', { instanceId: instanceLock.instanceId, startedAt });
+    // P1-R10: the dispatcher becomes ready only now that login has
+    // succeeded; stale-job reconciliation and startup reattach run
+    // through its shared serialized boundary, never outside it.
+    dispatcher.markReady();
+    dispatcher.start();
     // Slice 3 (P1-18): reattach to the stored dashboard message on
     // startup — never re-post. Non-fatal: a failure here is logged and
     // the poll loop retries on the next cycle.
     try {
-      await lifecycle.reattach();
+      await dispatcher.reattach();
     } catch (error) {
       logger.warn({ error }, 'startup dashboard reattach failed; dispatch loop will retry');
     }

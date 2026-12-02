@@ -184,11 +184,205 @@ Phase 2 work; no production deployment.
 - `tsc --noEmit`, `eslint src test`, `prettier --check .`,
   `npm run build`: all clean.
 - Migration 001 untouched; frozen schema unchanged.
-- No Discord API call in unit/integration tests (fake gateway only).
-  The real gateway (`DiscordDashboardGateway`) is exercised only by
-  the production path — its REST calls are covered by code review,
-  not by an automated test, and are flagged here honestly: a live
-  test-guild run (Slice 6) is the first real Discord exercise.
+- No Discord API call in unit/integration tests (fake gateway
+  only). The real gateway (`DiscordDashboardGateway`) is covered by
+  mocked-REST unit tests (`test/unit/discord-gateway.test.ts`,
+  added in the Issue #9 corrective) — no live Discord call. The
+  first live Discord exercise is still the Slice 6 test-guild run.
+
+## Corrective review — Issue #9 (P1-R10–P1-R14)
+
+Rune's Slice 3 source review (commit `73692d1`, CI run #23 green)
+found five blocking findings. The corrective commit addresses all
+five; no schema change, no Slice 4 work.
+
+The 1,000-message recovery search cap (10 pages × 100) is accepted
+by the Product Owner (Dec 2, 2026), provided incomplete searches
+remain fail-closed — they do: a capped search parks needs_review
+and creates nothing.
+
+### P1-R10 — one shared serialized lifecycle execution boundary
+
+- New `src/modules/dashboard/executor.ts`: `LifecycleExecutor`, a
+  promise-mutex with a waiter queue. `run()` serializes (guaranteed
+  serialization, not FIFO fairness — documented); `beginStop()` is
+  synchronous so it is safe to call from inside a running operation;
+  `drain()` waits for the in-flight operation; `stop()` is
+  beginStop + drain.
+- The dispatcher owns the executor. Startup reattach, poll, tick,
+  and admin operations (channel change, rebuild) all run through
+  `executor.run` — the lifecycle itself stays executor-unaware.
+- Readiness gate: the dispatcher is not ready until `markReady()`
+  runs after Discord login. Poll/tick are no-ops before that; admin
+  operations return needs-review `'not-ready'`. `dispatcher.start()`
+  (stale-job reconciliation) also moved to after login. Scheduler
+  registration order in `index.ts` is unchanged — the timers are
+  harmless because the dispatcher gates; the reason is documented
+  in the code.
+- `stop()` drains the in-flight operation before the publisher lock
+  is released. The ownership-loss path uses only the synchronous
+  `requestStop()` (awaiting the drain from inside a running
+  operation would deadlock); the shutdown path's `stop()` drains
+  afterwards.
+
+### P1-R11 — stale-job coalescing and bounded poll loop
+
+- `requeueDispatching` is removed. New `reconcileStaleDispatching`
+  runs one transaction: if a pending dashboard-edit job exists, all
+  dispatching jobs become `'superseded'` (rows preserved); otherwise
+  the newest dispatching job returns to pending (claim cleared) and
+  older ones are superseded. This cannot violate the unique pending
+  index.
+- The poll loop bounds no-progress claims: the same job failing to
+  claim 3 times in a row (`MAX_NO_PROGRESS_CLAIMS`) ends the cycle
+  with a warning. A claim failure first verifies ownership — a loss
+  takes the terminal path; a superseded job just re-reads the queue.
+- `wake()` now catches its own promise rejection and logs it
+  (poll itself never throws; this is defence in depth).
+
+### P1-R12 — recovery, channel change, and the review gate
+
+- Channel change with no stored ID searches the OLD configured
+  channel before moving the setting (`clearOldChannel`): zero
+  candidates → proceed; one → delete it, then proceed; more than
+  one, or an incomplete/failed search → needs_review, setting
+  unchanged, no create.
+- Rebuild no longer deletes a stored ID blind: it fetches and
+  identity-validates the stored message first (null → skip; fetch
+  error → `'fetch-failed'`).
+- Every fetched message is identity-validated before edit/delete
+  (bot author + V2 container + marker last).
+- Destination check before any destructive move: `checkChannelAccess`
+  requires ViewChannel + ReadMessageHistory + SendMessages, else
+  `'destination-unavailable'` with the old dashboard untouched.
+- Durable review gate, outbox-backed (no schema change): parked
+  jobs carry their reason in the payload JSON. While a blocking
+  parked job exists (any reason except `'not-configured'` and
+  `'invalid-channel-id'`; unknown reasons block, fail-closed),
+  automatic cycles never CREATE. Only an explicit admin operation
+  (rebuild / channel change, `adminRetry: true`) bypasses it, and a
+  delivered admin operation supersedes the stale parks.
+
+### P1-R13 — ambiguity handling
+
+- Fetched-hash compare: reattach and adopt compare the LIVE
+  message's payload hash (`hashFetchedDashboard`) against the
+  intended hash — not the stored hash. An applied-but-timed-out
+  edit is recognised as a no-op on the next cycle; a genuinely
+  failed edit retries. The stored hash is still written as the
+  durable record.
+- Create nonce: `createDashboardNonce(channelId, hash)` — a
+  deterministic per-(channel, payload) value, 25 characters
+  (Discord's limit), sent with `enforce_nonce: true`, so a retried
+  send returns the original message instead of posting twice.
+  Dedup is per-author, hence the channel in the nonce. The nonce
+  covers only a few minutes; the recovery search is the backstop.
+- Unsafe retries disabled: `createDiscordClient` sets
+  `rest: { retries: 0 }` — dashboard operations are single-attempt
+  by design; transient failures surface as needs-review and
+  reconcile via search/tick. Login fails fast; Docker's restart
+  policy covers it. The status-command registration REST keeps its
+  defaults (idempotent one-time PUT).
+- Epoch per page: `searchChannel` checks `isAlive` before EVERY
+  page; a false check throws `LockLostError`. Lifecycle catch
+  blocks rethrow lock loss first, so it is never swallowed into
+  needs-review.
+- Read-history precondition: `assertSearchable` requires
+  ReadMessageHistory before any recovery search — a channel that
+  returns empty history without it proves nothing
+  (`'cannot-read-history'`, zero search calls).
+
+### P1-R14 — fenced writes, diagnostics, safe errors
+
+- State writes are epoch-fenced: `persistState` verifies the epoch
+  before upserting; `clearStoredMessage` verifies before clearing;
+  channel-change `settings.set` runs with no await between the
+  verify and the set. `parkNeedsReview` now requires the claiming
+  epoch and claimer and only lands while they are still current.
+- Terminal loss checks after the last call: `complete()` verifies
+  the epoch for every outcome at the public boundaries
+  (`ensureDashboard`, `rebuild`); the dispatcher checks `lock.isLost`
+  after `ensureDashboard` in `dispatchJob` and `tick`, and after
+  every admin facade call.
+- Diagnostics surfaced: `EnsureResult` / `ChangeChannelResult`
+  carry optional `diagnostics` (present only when non-empty — this
+  keeps the existing exact-shape test assertions passing). The
+  dispatcher keeps the latest set (`dispatcher.diagnostics`),
+  audits + logs when they CHANGE (not every cycle, to avoid tick
+  spam), and `/status` renders them (`BotStatus.dashboardDiagnostics`,
+  `Dashboard diagnostics: twitchUrl=invalid-url` or `none`).
+  Persisting diagnostics in `dashboard_state` was rejected — it
+  would need a schema change.
+- Self-healing is audited: `dashboard.self_healed` (actor
+  `'system'`) on stored-message-gone and on adopt, with the
+  message ID and candidate count.
+- `describeDiscordError` never returns a raw `error.message`:
+  Discord errors → `Discord API error <code> (HTTP <status>)`;
+  Node-style codes → `network error (<CODE>)`; anything else →
+  `unknown error`.
+
+### Tests added for Issue #9
+
+- `test/unit/lifecycle-executor.test.ts` (new, 7 tests):
+  serialization, queued waits, run-after-stop, stop-drains,
+  stop-rejects-queued, beginStop-from-inside-a-run, stop-idle.
+- `test/unit/outbox-repository.test.ts` (rewritten park/reconcile
+  section): epoch-fenced park with reason, park after takeover,
+  stale+pending coalescing, newest-requeue, idempotent reconcile,
+  resolve-needs-review.
+- `test/unit/dashboard-lifecycle.test.ts` (+11 tests):
+  applied-but-timeout → no-op; delayed acceptance → re-edit;
+  identity-mismatch (0 edits, 0 deletes); channel change with no
+  stored ID (old-channel search + delete; search-incomplete and
+  multiple-candidates fail closed); destination without canSend;
+  cannot-read-history (0 searches); review gate blocks automatic
+  creation until an admin rebuild resolves it; diagnostics on the
+  result; self-healing audit row.
+- `test/integration/dashboard-dispatcher.test.ts` (+8 tests):
+  stale+pending restart; failed claim ends the poll cycle
+  (resolves, terminal loss path, dispatcher stopped); overlapping
+  poll + channel change serialized (max concurrent gateway calls
+  1); stop() drains the in-flight edit; wake after stop is a
+  no-op; diagnostics surface on the dispatcher; review gate parks
+  the new job via the dispatcher; not-ready poll/admin fail closed.
+- `test/unit/discord-gateway.test.ts` (new, 16 tests): the real
+  `DiscordDashboardGateway` against a mocked discord.js client —
+  send body shape (allowed_mentions, nonce, enforce_nonce),
+  fetch 10008 → null vs other errors throw, delete 10008 throws,
+  pagination with `before`, the 10-page / 1000-message cap,
+  isAlive mid-pagination → LockLostError after 2 pages,
+  checkChannelAccess (full, no-send, 10003/50001, non-text,
+  no permissionsFor), botUserId when logged out,
+  describeDiscordError (code+status, no raw message, safe code).
+- `test/unit/discord-client.test.ts` (+2 tests): REST retries is 0;
+  diagnostics line renders only when present, never a raw URL.
+- `test/unit/dashboard-payload.test.ts` (+5 tests):
+  hashFetchedDashboard round-trip, marker-not-last → null, no
+  container → null, accent change → different hash, nonce
+  (≤25 chars, deterministic, channel- and hash-scoped).
+- One existing test changed: the epoch-fencing test now expects
+  `'dispatch-lock-lost'` instead of `'complete-epoch-mismatch'`
+  — P1-R14's final epoch check in `complete()` fires before the
+  conditional completion. The outcome is unchanged (terminal path,
+  job stays dispatching, edit went through); the zero-row
+  completion signal remains as the backstop and is unit-tested in
+  `outbox-repository.test.ts`.
+- One fix found while writing the tests: `rebuild`'s
+  destination-unavailable early return was built before `built`
+  existed and bypassed `complete()` — the payload is now built
+  before the destination check and the return is wrapped, so a
+  loss there throws terminally like every other early return.
+
+## Gates after the corrective commit
+
+- `npm test`: **22 files, 313 tests, all passing** (was 20 files /
+  261 tests; +52 new).
+- `tsc --noEmit`, `eslint src test`, `prettier --check .`,
+  `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged.
+- The real gateway is now covered by mocked-REST unit tests
+  (`test/unit/discord-gateway.test.ts`); the first live Discord
+  exercise is still the Slice 6 test-guild run.
 
 ## Open items / not in this slice
 
