@@ -6,10 +6,15 @@
  */
 export {
   buildDashboardPayload,
+  codePointLength,
   formatUpcomingWeek,
   parseAccentColor,
   parseLinkUrl,
+  parseOptionalLinkUrl,
+  truncateText,
+  upcomingWindowUtcMs,
   type BuiltDashboardPayload,
   type DashboardLiveState,
   type DashboardRenderInput,
+  type LinkDiagnostic,
 } from './payload.js';

@@ -8,9 +8,11 @@ import {
 } from '../../src/discord/components/index.js';
 import {
   buildDashboardPayload,
+  codePointLength,
   formatUpcomingWeek,
   parseAccentColor,
   parseLinkUrl,
+  upcomingWindowUtcMs,
   type DashboardRenderInput,
 } from '../../src/modules/dashboard/payload.js';
 import type { ScheduleInstanceRow } from '../../src/db/repositories/schedule-instances-repository.js';
@@ -334,18 +336,64 @@ describe('dashboard payload (Slice 2)', () => {
         label: 'Watch the latest VOD',
         url: 'https://www.twitch.tv/videos/1234567890',
       });
+      expect(built.diagnostics).toEqual([]);
     });
 
-    it('rejects non-https and non-Twitch URLs instead of rendering them', () => {
+    it('the strict validator still rejects bad URLs at write time (Slice 4)', () => {
       expect(() =>
-        buildDashboardPayload(baseInput({ twitchUrl: 'http://twitch.tv/CodexSaber' })),
+        parseLinkUrl('http://twitch.tv/CodexSaber', ['twitch.tv', 'www.twitch.tv']),
       ).toThrow(ValidationError);
-      expect(() =>
-        buildDashboardPayload(baseInput({ twitchUrl: 'https://evil.example/x' })),
-      ).toThrow(ValidationError);
-      expect(() => buildDashboardPayload(baseInput({ vodUrl: 'javascript:alert(1)' }))).toThrow(
+      expect(() => parseLinkUrl('https://evil.example/x', ['twitch.tv', 'www.twitch.tv'])).toThrow(
         ValidationError,
       );
+      expect(() => parseLinkUrl('javascript:alert(1)', null)).toThrow(ValidationError);
+    });
+
+    it('an invalid optional Twitch URL drops its button and yields a diagnostic, without blocking the dashboard (P1-R09)', () => {
+      const built = buildDashboardPayload(
+        baseInput({
+          twitchUrl: 'http://evil.example/x?token=SECRET123',
+          vodUrl: 'https://www.twitch.tv/videos/1234567890',
+        }),
+      );
+      // The dashboard still renders with the valid schedule and VOD button.
+      const row = containerChildren(built).find((child) => child.type === 1) as {
+        components: { label: string; url: string }[];
+      };
+      expect(row.components).toHaveLength(1);
+      expect(row.components[0]?.label).toBe('Watch the latest VOD');
+      expect(textContents(built).join('\n')).toContain('Monday Stream');
+      // The diagnostic names the field and reason only — never the raw URL.
+      expect(built.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'non-https' }]);
+      expect(JSON.stringify(built)).not.toContain('SECRET123');
+      expect(JSON.stringify(built)).not.toContain('evil.example');
+    });
+
+    it('an unparseable optional VOD URL drops its button and yields a diagnostic (P1-R09)', () => {
+      const built = buildDashboardPayload(
+        baseInput({
+          twitchUrl: 'https://twitch.tv/CodexSaber',
+          vodUrl: 'not-a-url?token=SECRET456',
+        }),
+      );
+      const row = containerChildren(built).find((child) => child.type === 1) as {
+        components: { label: string }[];
+      };
+      expect(row.components).toHaveLength(1);
+      expect(row.components[0]?.label).toBe('Watch on Twitch');
+      expect(built.diagnostics).toEqual([{ field: 'vodUrl', reason: 'invalid-url' }]);
+      expect(JSON.stringify(built)).not.toContain('SECRET456');
+    });
+
+    it('two invalid optional links mean no buttons row and two diagnostics (P1-R09)', () => {
+      const built = buildDashboardPayload(
+        baseInput({ twitchUrl: 'https://evil.example/x', vodUrl: 'http://example.com/vod' }),
+      );
+      expect(containerChildren(built).some((child) => child.type === 1)).toBe(false);
+      expect(built.diagnostics).toEqual([
+        { field: 'twitchUrl', reason: 'wrong-host' },
+        { field: 'vodUrl', reason: 'non-https' },
+      ]);
     });
   });
 
@@ -370,6 +418,177 @@ describe('dashboard payload (Slice 2)', () => {
         ValidationError,
       );
       expect(() => parseLinkUrl('https://twitch.tv/CodexSaber', ['twitch.tv'])).not.toThrow();
+    });
+  });
+
+  describe('bounded rendering (P1-R08)', () => {
+    /** Realistic worst case: 10 broadcasts per day for 7 days, each with
+     * a max-length title (100) and category (100) — ~15,000 chars of
+     * week content for one 4000-char display. */
+    function worstCaseWeek(title: string, category: string): ScheduleInstanceRow[] {
+      const rows: ScheduleInstanceRow[] = [];
+      let id = 1;
+      for (let day = 0; day < 7; day += 1) {
+        const base = Date.UTC(2026, 11, 8 + day, 0, 0); // 19:00 EST each day
+        for (let i = 0; i < 10; i += 1) {
+          rows.push(
+            instance({
+              id: id++,
+              scheduled_start_utc: base + i * 1800000, // 30 min apart, same local day
+              title,
+              category,
+            }),
+          );
+        }
+      }
+      return rows;
+    }
+
+    const DAY_LABELS = [
+      'Mon, Dec 7',
+      'Tue, Dec 8',
+      'Wed, Dec 9',
+      'Thu, Dec 10',
+      'Fri, Dec 11',
+      'Sat, Dec 12',
+      'Sun, Dec 13',
+    ];
+
+    it('preserves all seven days and indicates overflow explicitly, within 4000 chars', () => {
+      const text = formatUpcomingWeek(
+        worstCaseWeek('T'.repeat(100), 'C'.repeat(100)),
+        NY,
+        MON_DEC_7_NOON_EST,
+      );
+      expect(codePointLength(text)).toBeLessThanOrEqual(4000);
+      for (const label of DAY_LABELS) {
+        expect(text).toContain(`**${label}**`);
+      }
+      const indicators = text.match(/… \d+ more broadcasts? not shown/g) ?? [];
+      expect(indicators).toHaveLength(7);
+      // Every day still shows at least one broadcast — nothing is lost silently.
+      expect(text.match(/19:00 — T{100}/g)?.length).toBe(7);
+    });
+
+    it('handles Unicode worst cases without splitting characters', () => {
+      const text = formatUpcomingWeek(
+        worstCaseWeek('🎉'.repeat(100), '🎊'.repeat(100)),
+        NY,
+        MON_DEC_7_NOON_EST,
+      );
+      expect(codePointLength(text)).toBeLessThanOrEqual(4000);
+      for (const label of DAY_LABELS) {
+        expect(text).toContain(`**${label}**`);
+      }
+      // No lone surrogates anywhere in the output.
+      expect(text).not.toMatch(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+      );
+      // Emoji survive whole: the kept lines carry complete party poppers.
+      expect(text).toContain('🎉'.repeat(100));
+    });
+
+    it('bounds configurable text fields with an explicit truncation mark', () => {
+      const built = buildDashboardPayload(
+        baseInput({
+          brandingName: 'N'.repeat(150),
+          weeklyFocusText: 'F'.repeat(600),
+          brandingFooterText: 'B'.repeat(600),
+          live: {
+            title: 'L'.repeat(150),
+            category: 'K'.repeat(150),
+            startedAtUtcMs: MON_DEC_7_NOON_EST,
+          },
+        }),
+      );
+      const contents = textContents(built);
+      const header = contents[0] ?? '';
+      expect(header).toBe(`# ${'N'.repeat(99)}…`);
+      expect(Array.from(header).length).toBe(102);
+      expect(contents[1]).toBe(`**Weekly focus:** ${'F'.repeat(499)}…`);
+      expect(contents[2]).toMatch(/^\*\*LIVE NOW — L{99}…\*\* · K{99}…\nStarted <t:\d+:R>$/);
+      const footerText = contents.find((content) => content?.startsWith('B'));
+      expect(footerText).toBe(`${'B'.repeat(499)}…`);
+      // The whole payload stays bounded and hashable.
+      expect(built.hash).toMatch(/^[0-9a-f]{64}$/);
+    });
+  });
+
+  describe('deterministic hash (P1-R08)', () => {
+    it('identical input produces identical hash and identical message JSON', () => {
+      const first = buildDashboardPayload(baseInput());
+      const second = buildDashboardPayload(baseInput());
+      expect(second.hash).toBe(first.hash);
+      expect(JSON.stringify(second.message)).toBe(JSON.stringify(first.message));
+      expect(second.diagnostics).toEqual(first.diagnostics);
+    });
+
+    it('an overflowing week hashes deterministically too', () => {
+      const overflowing = baseInput({
+        instances: Array.from({ length: 70 }, (_, i) =>
+          instance({
+            id: i + 1,
+            scheduled_start_utc: Date.UTC(2026, 11, 8, 0, 0) + i * 1800000,
+            title: 'T'.repeat(100),
+            category: 'C'.repeat(100),
+          }),
+        ),
+      });
+      const first = buildDashboardPayload(overflowing);
+      const second = buildDashboardPayload(overflowing);
+      expect(second.hash).toBe(first.hash);
+      expect(JSON.stringify(second.message)).toBe(JSON.stringify(first.message));
+    });
+  });
+
+  describe('outgoing serialization (Slice 3 handoff)', () => {
+    it('serializes as raw REST JSON with allowed_mentions, never the discord.js camelCase key', () => {
+      const built = buildDashboardPayload(baseInput({ twitchUrl: 'https://twitch.tv/CodexSaber' }));
+      const serialized = JSON.parse(JSON.stringify(built.message)) as {
+        flags: number;
+        components: { type: number; components: { type: number; content?: string }[] }[];
+        allowed_mentions: unknown;
+      };
+      expect(serialized.flags).toBe(MessageFlags.IsComponentsV2);
+      expect(serialized.allowed_mentions).toEqual({ parse: [] });
+      expect('allowedMentions' in serialized).toBe(false);
+      expect(serialized.components).toHaveLength(1);
+      expect(serialized.components[0]?.type).toBe(17);
+    });
+
+    it('the fixed marker is the last child of the serialized container', () => {
+      const built = buildDashboardPayload(baseInput({ brandingFooterText: 'Dashboard' }));
+      const serialized = JSON.parse(JSON.stringify(built.message)) as {
+        components: { components: { type: number; content?: string }[] }[];
+      };
+      const children = serialized.components[0]?.components ?? [];
+      const last = children[children.length - 1];
+      // This is the exact check Slice 3's recovery performs (P1-31):
+      // last child, text display, exact constant content.
+      expect(last).toEqual({ type: 10, content: 'Dashboard' });
+    });
+  });
+
+  describe('local-calendar query window (Slice 3 handoff)', () => {
+    it('spans local today 00:00 to today+7 00:00 — 6d23h across spring-forward', () => {
+      const window = upcomingWindowUtcMs(NY, Date.UTC(2026, 2, 8, 16, 0)); // Sun Mar 8, 12:00 EDT
+      expect(window.fromUtcMs).toBe(Date.UTC(2026, 2, 8, 5, 0)); // Mar 8 00:00 EST
+      expect(window.toUtcMs).toBe(Date.UTC(2026, 2, 15, 4, 0)); // Mar 15 00:00 EDT
+      expect(window.toUtcMs - window.fromUtcMs).toBe(6 * 86400000 + 23 * 3600000);
+    });
+
+    it('spans 7d1h across fall-back', () => {
+      const window = upcomingWindowUtcMs(NY, Date.UTC(2026, 10, 1, 17, 0)); // Sun Nov 1, 12:00 EST
+      expect(window.fromUtcMs).toBe(Date.UTC(2026, 10, 1, 4, 0)); // Nov 1 00:00 EDT
+      expect(window.toUtcMs).toBe(Date.UTC(2026, 10, 8, 5, 0)); // Nov 8 00:00 EST
+      expect(window.toUtcMs - window.fromUtcMs).toBe(7 * 86400000 + 3600000);
+    });
+
+    it('spans exactly 7 days outside DST transitions', () => {
+      const window = upcomingWindowUtcMs(NY, MON_DEC_7_NOON_EST);
+      expect(window.fromUtcMs).toBe(Date.UTC(2026, 11, 7, 5, 0));
+      expect(window.toUtcMs).toBe(Date.UTC(2026, 11, 14, 5, 0));
+      expect(window.toUtcMs - window.fromUtcMs).toBe(7 * 86400000);
     });
   });
 });

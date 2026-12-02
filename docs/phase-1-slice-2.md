@@ -98,6 +98,84 @@ day`; a day with no broadcasts renders as `— No streams scheduled`.
   `src/discord/components/` (verified by grep — builders only, no
   client, no send/fetch).
 
+## Corrective review — Issue #8 (P1-R08, P1-R09)
+
+Rune's independent review of `4fd043b` (CI 46965817294 passed) accepted
+the core layout/hash/marker in principle and found two findings, both
+addressed in the corrective commit. No schema change, no Slice 3
+implementation.
+
+### P1-R08 — bounded rendering
+
+The old `formatUpcomingWeek` truncated the whole concatenated week at
+4000 characters, silently losing later day headings and broadcasts.
+Replaced with per-day bounding: the week is built as seven day blocks;
+when it does not fit, each day is truncated WITHIN ITS FAIR SHARE of
+the remaining budget (unused budget flows to later days), keeping whole
+broadcast lines only, and every truncated day reports explicitly
+(`… N more broadcasts not shown`). All seven days are always present.
+Budgeting is in Unicode code points (Discord counts characters, not
+UTF-16 units), and truncation never splits a character — the
+code-point-safe `truncateText` helper slices `Array.from(value)`.
+Other configurable text is bounded too, following the existing
+validation conventions: branding name 100 (title limit), weekly focus
+500 and branding footer text 500 (note limit), live title/category
+100/100 — each truncated with an explicit '…'. With these bounds the
+worst-case aggregate text across all displays stays near ~5,200
+characters. New tests: realistic worst case (10 max-length broadcasts
+per day × 7 days), Unicode worst case (100-emoji titles/categories,
+no lone surrogates), field bounds, deterministic hash (identical input
+→ identical hash and message JSON, including for overflowing input).
+
+### P1-R09 — invalid optional links
+
+`parseLinkUrl` threw for a malformed optional link, blocking the whole
+dashboard. The strict validator stays (it is the write-time validator
+for Slice 4), but the render path now uses the lenient
+`parseOptionalLinkUrl`: an invalid stored URL drops its button and
+yields a structured diagnostic (`{ field, reason }` — `invalid-url` /
+`non-https` / `wrong-host`), returned on the built payload for Slice 3
+(`/status`). The diagnostic never carries the raw URL value, and the
+strict validator's errors no longer echo it either — a stored URL
+could contain a token. New tests: invalid Twitch URL with a valid
+schedule and a valid VOD button (renders, Twitch button absent, VOD
+present, diagnostic recorded, no trace of the raw URL or its token in
+the serialized payload), the mirror case, and both-invalid (no buttons
+row, two diagnostics).
+
+### Slice 3 handoff (from the Issue #8 review)
+
+Recorded here so Slice 3 implements them; not implemented in this
+commit:
+
+- **Allowed-mentions mapping.** The builder emits the message as raw
+  REST JSON (`allowed_mentions: { parse: [] }`). Slice 3 must either
+  send via the raw REST API or map `allowed_mentions` → discord.js
+  `allowedMentions` when sending through the client — passing the raw
+  key to `channel.send()` would silently drop the policy. Pinned by a
+  serialization test: the round-tripped message has
+  `allowed_mentions` and NOT `allowedMentions`.
+- **Marker last-child identity.** Recovery must identify the marker as
+  the LAST child of the serialized container (type 10, exact content
+  `Dashboard`) — content alone is not enough, since a moderator-set
+  footer text can also read `Dashboard`. Pinned by a serialization
+  test performing exactly that check on the round-tripped message.
+- **Local-calendar query boundaries.** The upcoming-week query must use
+  the local calendar (today 00:00 → today+7 00:00 in the guild
+  timezone), not a naive UTC `now → now+7d`: the spring-forward week
+  is 6d23h in UTC and the fall-back week 7d1h. The pure helper
+  `upcomingWindowUtcMs(timezone, nowUtcMs)` is provided for Slice 3,
+  tested across both DST transitions and a normal week.
+
+## Gates after the corrective commit
+
+- `npm test`: **16 files, 200 tests, all passing** (was 187; +13 new
+  in `test/unit/dashboard-payload.test.ts`).
+- `tsc --noEmit`, `eslint src test`, `prettier --check .`,
+  `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged; still no Discord
+  API call in this slice.
+
 ## Open items / not in this slice
 
 - Slice 3 — lifecycle (post/edit/recreate, reattach/recovery per

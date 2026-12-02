@@ -17,7 +17,7 @@ import {
 } from '../../discord/components/index.js';
 import { payloadHash } from '../../core/payload-hash.js';
 import type { ScheduleInstanceRow } from '../../db/repositories/schedule-instances-repository.js';
-import { partsInZone, validateTimeZone } from '../schedule/local-time.js';
+import { partsInZone, resolveLocalTime, validateTimeZone } from '../schedule/local-time.js';
 import { ValidationError } from '../../core/errors.js';
 
 /**
@@ -55,6 +55,18 @@ export interface DashboardRenderInput {
   live: DashboardLiveState | null;
 }
 
+/**
+ * Structured diagnostic for an invalid OPTIONAL link (P1-R09). The
+ * dashboard renders without the button and reports the problem for
+ * Slice 3 (/status) instead of failing the whole render. The raw URL
+ * value is NEVER carried — a stored URL could contain a token or other
+ * secret, so only the field and a reason code are recorded.
+ */
+export interface LinkDiagnostic {
+  field: 'twitchUrl' | 'vodUrl';
+  reason: 'invalid-url' | 'non-https' | 'wrong-host';
+}
+
 export interface BuiltDashboardPayload {
   /** Full Discord message JSON, ready to send. */
   message: {
@@ -66,6 +78,39 @@ export interface BuiltDashboardPayload {
   hash: string;
   /** The last-updated instant rendered in the footer (volatile). */
   lastUpdatedMs: number;
+  /** Invalid optional links dropped from this render (empty when all fine). */
+  diagnostics: LinkDiagnostic[];
+}
+
+/**
+ * Bounds for configurable text (P1-R08). The settings layer does not
+ * validate lengths until Slice 4, so the renderer bounds defensively:
+ * the name follows the schedule-title limit (100), focus/footer follow
+ * the instance-note limit (500), live title/category follow the
+ * title/category limits. Truncation is explicit — a '…' marks it.
+ * With these bounds the worst-case aggregate text across all displays
+ * stays near ~5,200 characters, inside the per-display 4000 limit and
+ * far below any aggregate concern.
+ */
+export const MAX_BRANDING_NAME_LENGTH = 100;
+export const MAX_WEEKLY_FOCUS_LENGTH = 500;
+export const MAX_BRANDING_FOOTER_LENGTH = 500;
+export const MAX_LIVE_TITLE_LENGTH = 100;
+export const MAX_LIVE_CATEGORY_LENGTH = 100;
+
+/** Length in Unicode code points (Discord counts characters, not
+ * UTF-16 units — an emoji is one character, two units). */
+export function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
+/** Truncate to at most `maxLength` code points, marking the cut with
+ * '…'. Code-point safe: never splits a surrogate pair or combining
+ * sequence boundary at the UTF-16 level. */
+export function truncateText(value: string, maxLength: number): string {
+  const chars = Array.from(value);
+  if (chars.length <= maxLength) return value;
+  return `${chars.slice(0, maxLength - 1).join('')}…`;
 }
 
 /** Accent colour from a `#rrggbb` / `rrggbb` setting, or the shipped
@@ -80,22 +125,50 @@ export function parseAccentColor(value: string | null): number {
 
 /** A link URL is valid only as https. A Twitch URL must also be on
  * twitch.tv. Null stays null (no button). Malformed URLs fail closed —
- * the dashboard never renders a link it cannot trust. */
+ * the dashboard never renders a link it cannot trust. This strict form
+ * is for write-time validation (Slice 4) and direct callers. */
 export function parseLinkUrl(value: string | null, allowedHosts: string[] | null): string | null {
   if (value === null) return null;
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    throw new ValidationError(`Link URL "${value}" is not a valid URL.`);
+    throw new ValidationError('Link URL is not a valid URL.');
   }
   if (url.protocol !== 'https:') {
-    throw new ValidationError(`Link URL "${value}" must use https.`);
+    throw new ValidationError('Link URL must use https.');
   }
   if (allowedHosts !== null && !allowedHosts.includes(url.hostname)) {
-    throw new ValidationError(`Link URL "${value}" must be on ${allowedHosts.join(' or ')}.`);
+    throw new ValidationError(`Link URL must be on ${allowedHosts.join(' or ')}.`);
   }
   return url.toString();
+}
+
+/**
+ * Lenient form for the render path (P1-R09): an invalid OPTIONAL link
+ * drops its button and yields a structured diagnostic instead of
+ * throwing and blocking the entire dashboard. The diagnostic carries
+ * only the field and a reason code — never the raw URL value.
+ */
+export function parseOptionalLinkUrl(
+  value: string | null,
+  allowedHosts: string[] | null,
+  field: LinkDiagnostic['field'],
+): { url: string | null; diagnostic: LinkDiagnostic | null } {
+  if (value === null) return { url: null, diagnostic: null };
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return { url: null, diagnostic: { field, reason: 'invalid-url' } };
+  }
+  if (url.protocol !== 'https:') {
+    return { url: null, diagnostic: { field, reason: 'non-https' } };
+  }
+  if (allowedHosts !== null && !allowedHosts.includes(url.hostname)) {
+    return { url: null, diagnostic: { field, reason: 'wrong-host' } };
+  }
+  return { url: url.toString(), diagnostic: null };
 }
 
 const DAY_MS = 86400000;
@@ -123,11 +196,53 @@ function instanceLine(instance: ScheduleInstanceRow, timezone: string): string {
 }
 
 /**
+ * Truncate one day's block to at most `budget` code points, keeping whole
+ * broadcast lines only. The day heading is never cut; omitted broadcasts
+ * are counted and reported explicitly (`… N more broadcasts not shown`),
+ * so overflow is visible instead of silent. Returns the block, within
+ * budget whenever the heading itself fits (it always does at the
+ * budgets this function is called with).
+ */
+function truncateDayBlock(block: string, budget: number): string {
+  const lines = block.split('\n');
+  const heading = lines[0] ?? '';
+  if (codePointLength(heading) >= budget) {
+    return truncateText(heading, budget);
+  }
+  const body = lines.slice(1);
+  // Reserve room for the overflow indicator so the result stays in budget.
+  const indicatorReserve = 40;
+  const lineBudget = budget - indicatorReserve;
+  const kept: string[] = [heading];
+  let used = codePointLength(heading);
+  let omitted = 0;
+  for (const line of body) {
+    if (used + 1 + codePointLength(line) <= lineBudget) {
+      kept.push(line);
+      used += 1 + codePointLength(line);
+    } else {
+      omitted += 1;
+    }
+  }
+  if (omitted > 0) {
+    kept.push(`… ${omitted} more broadcast${omitted === 1 ? '' : 's'} not shown`);
+  }
+  return kept.join('\n');
+}
+
+/**
  * The upcoming-7-days section: today + 6 days in the guild timezone,
  * one block per day. A rest day renders as `— Rest day`; a day with no
  * broadcasts renders as `— No streams scheduled`. Cancelled/completed
  * instances are never rendered (defensive — listUpcoming already
  * excludes them).
+ *
+ * Bounded (P1-R08): the section is a single text display (4000 chars).
+ * When the week does not fit, each day is truncated WITHIN ITS FAIR
+ * SHARE of the remaining budget — unused budget flows to later days —
+ * and every day keeps its heading, so all seven days are always
+ * present and overflow is explicit per day. The old behaviour
+ * (truncate the whole concatenated week) silently lost later days.
  */
 export function formatUpcomingWeek(
   instances: ScheduleInstanceRow[],
@@ -148,7 +263,7 @@ export function formatUpcomingWeek(
   }
   const today = partsInZone(nowUtcMs, timezone);
   const todayUtc = Date.UTC(today.year, today.month - 1, today.day);
-  const blocks: string[] = ['**Upcoming**'];
+  const dayBlocks: string[] = [];
   for (let offset = 0; offset < 7; offset += 1) {
     const date = new Date(todayUtc + offset * DAY_MS);
     const year = date.getUTCFullYear();
@@ -158,18 +273,54 @@ export function formatUpcomingWeek(
     const dayInstances = byDay.get(localDateKey(year, month, day)) ?? [];
     const live = dayInstances.filter((instance) => instance.status !== 'rest');
     if (live.length > 0) {
-      blocks.push(`**${label}**\n${live.map((i) => instanceLine(i, timezone)).join('\n')}`);
+      dayBlocks.push(`**${label}**\n${live.map((i) => instanceLine(i, timezone)).join('\n')}`);
     } else if (dayInstances.length > 0) {
-      blocks.push(`**${label}**\n— Rest day`);
+      dayBlocks.push(`**${label}**\n— Rest day`);
     } else {
-      blocks.push(`**${label}**\n— No streams scheduled`);
+      dayBlocks.push(`**${label}**\n— No streams scheduled`);
     }
   }
-  const text = blocks.join('\n');
-  // Defensive Discord limit: a text display holds at most 4000 chars.
-  return text.length <= TEXT_DISPLAY_MAX_LENGTH
-    ? text
-    : `${text.slice(0, TEXT_DISPLAY_MAX_LENGTH - 1)}…`;
+  const heading = '**Upcoming**';
+  const full = [heading, ...dayBlocks].join('\n');
+  if (codePointLength(full) <= TEXT_DISPLAY_MAX_LENGTH) return full;
+  let remaining = TEXT_DISPLAY_MAX_LENGTH - codePointLength(heading) - 1;
+  const kept: string[] = [heading];
+  for (let i = 0; i < dayBlocks.length; i += 1) {
+    const block = dayBlocks[i];
+    if (block === undefined) continue;
+    const daysLeft = dayBlocks.length - i;
+    const budget = Math.floor(remaining / daysLeft);
+    const truncated = truncateDayBlock(block, budget);
+    kept.push(truncated);
+    remaining -= codePointLength(truncated) + (i < dayBlocks.length - 1 ? 1 : 0);
+  }
+  return kept.join('\n');
+}
+
+/**
+ * Local-calendar query window for the upcoming week (Slice 3 handoff):
+ * local today 00:00 through local today+7 00:00 in the guild timezone.
+ * A naive UTC `now → now+7d` window is wrong across DST — the spring-
+ * forward week is 6d23h in UTC and the fall-back week 7d1h — so the
+ * window is computed on the local calendar, not the UTC clock.
+ */
+export function upcomingWindowUtcMs(
+  timezone: string,
+  nowUtcMs: number,
+): { fromUtcMs: number; toUtcMs: number } {
+  validateTimeZone(timezone);
+  const today = partsInZone(nowUtcMs, timezone);
+  const fromUtcMs = resolveLocalTime(today.year, today.month, today.day, 0, 0, timezone).utcMs;
+  const endDate = new Date(Date.UTC(today.year, today.month - 1, today.day) + 7 * DAY_MS);
+  const toUtcMs = resolveLocalTime(
+    endDate.getUTCFullYear(),
+    endDate.getUTCMonth() + 1,
+    endDate.getUTCDate(),
+    0,
+    0,
+    timezone,
+  ).utcMs;
+  return { fromUtcMs, toUtcMs };
 }
 
 /**
@@ -183,30 +334,57 @@ export function formatUpcomingWeek(
 export function buildDashboardPayload(input: DashboardRenderInput): BuiltDashboardPayload {
   validateTimeZone(input.timezone);
   const accentColor = parseAccentColor(input.brandingColor);
+  // Bounded configurable text (P1-R08): trim, then truncate explicitly.
   const name =
     input.brandingName === null || input.brandingName.trim() === ''
       ? DEFAULT_BRANDING_NAME
-      : input.brandingName.trim();
-  const twitchUrl = parseLinkUrl(input.twitchUrl, ['twitch.tv', 'www.twitch.tv']);
-  const vodUrl = parseLinkUrl(input.vodUrl, null);
+      : truncateText(input.brandingName.trim(), MAX_BRANDING_NAME_LENGTH);
+  const focusText =
+    input.weeklyFocusText === null || input.weeklyFocusText.trim() === ''
+      ? null
+      : truncateText(input.weeklyFocusText.trim(), MAX_WEEKLY_FOCUS_LENGTH);
+  const footerText =
+    input.brandingFooterText === null || input.brandingFooterText.trim() === ''
+      ? null
+      : truncateText(input.brandingFooterText.trim(), MAX_BRANDING_FOOTER_LENGTH);
+  const live =
+    input.live === null
+      ? null
+      : {
+          title: truncateText(input.live.title, MAX_LIVE_TITLE_LENGTH),
+          category:
+            input.live.category === null
+              ? null
+              : truncateText(input.live.category, MAX_LIVE_CATEGORY_LENGTH),
+          startedAtUtcMs: input.live.startedAtUtcMs,
+        };
+  // Optional links are lenient at render time (P1-R09): an invalid
+  // stored URL drops its button and yields a diagnostic — it never
+  // blocks the dashboard. Strict validation stays at write time
+  // (Slice 4) via parseLinkUrl.
+  const diagnostics: LinkDiagnostic[] = [];
+  const twitch = parseOptionalLinkUrl(input.twitchUrl, ['twitch.tv', 'www.twitch.tv'], 'twitchUrl');
+  if (twitch.diagnostic !== null) diagnostics.push(twitch.diagnostic);
+  const vod = parseOptionalLinkUrl(input.vodUrl, null, 'vodUrl');
+  if (vod.diagnostic !== null) diagnostics.push(vod.diagnostic);
 
   type Child = TextDisplayBuilder | ActionRowBuilder<ButtonBuilder>;
   const stable: Child[] = [];
   stable.push(brandingHeader(name));
-  if (input.weeklyFocusText !== null && input.weeklyFocusText.trim() !== '') {
-    stable.push(weeklyFocus(input.weeklyFocusText.trim()));
+  if (focusText !== null) {
+    stable.push(weeklyFocus(focusText));
   }
-  if (input.live !== null) {
-    stable.push(liveNowBlock(input.live.title, input.live.category, input.live.startedAtUtcMs));
+  if (live !== null) {
+    stable.push(liveNowBlock(live.title, live.category, live.startedAtUtcMs));
   }
   stable.push(textDisplay(formatUpcomingWeek(input.instances, input.timezone, input.nowUtcMs)));
   if (input.showSupportSlot) stable.push(supportSlot());
-  const buttons = linkButtonsRow(twitchUrl, vodUrl);
+  const buttons = linkButtonsRow(twitch.url, vod.url);
   if (buttons !== null) stable.push(buttons);
   // The branding footer text is stable content (its own display), so a
   // change to it changes the hash; only the timestamp is volatile.
-  if (input.brandingFooterText !== null && input.brandingFooterText.trim() !== '') {
-    stable.push(brandingFooterText(input.brandingFooterText.trim()));
+  if (footerText !== null) {
+    stable.push(brandingFooterText(footerText));
   }
   stable.push(dashboardMarker());
 
@@ -237,5 +415,6 @@ export function buildDashboardPayload(input: DashboardRenderInput): BuiltDashboa
     },
     hash,
     lastUpdatedMs: input.nowUtcMs,
+    diagnostics,
   };
 }
