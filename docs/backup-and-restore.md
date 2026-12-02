@@ -21,18 +21,27 @@ job is `src/scripts/backup.ts` (`npm run backup`), implemented in
    backup.
 4. **Rotation.** Only after a successful check, the file is moved into
    the rotation: the last **7** nightly backups are kept (Spec §7).
-5. **Outcome reporting.** Every run writes `backup-status.json` into
-   the backup directory (filename and reason codes only, no absolute
-   paths), logs at fatal level on failure, and exits 1. The bot reads
-   that file on each `/status` call and reports the last backup
-   (`none yet` / `ok (<file>)` / `FAILED at <time> (<reason>)`).
+5. **Outcome reporting.** Every run writes `backup-status.json`
+   **beside the database on the data volume** (P0-R23) — not in the
+   backup directory, so a failed destination (unwritable/full) cannot
+   prevent the failure from being recorded, or `/status` would keep
+   showing the previous success. The file holds filenames and reason
+   codes only, no absolute paths. The bot reads it on each `/status`
+   call and reports the last backup (`none yet` / `ok (<file>)` /
+   `FAILED at <time> (<reason>)` / `status unreadable (corrupt)` /
+   `status unavailable`). A missing source database is a recorded
+   failure — the job never opens a missing path, because SQLite would
+   silently create an empty database and the job would then "back up"
+   nothing. A source that cannot be opened, and any staging/cleanup
+   error, is likewise a recorded failure: every failure path funnels
+   through a single status write that no open or cleanup error can
+   bypass.
 
-**Limitation, stated plainly:** if the backup volume itself is
-unmounted or unwritable, the status file cannot be updated — `/status`
-then shows the _last known_ outcome with its timestamp, and the log
-(fatal) plus the script's exit code are the failure signals. A stale
-"ok" line in `/status` does not mean the latest run succeeded; check
-the timestamp.
+**Migration note (P0-R23):** deployments from the P0-R21 build have a
+`backup-status.json` in `/backups`. That file is inert after upgrade —
+`/status` reads the new location beside the database, and the first
+backup run after upgrade repopulates it. The old file can be deleted;
+until the first run, `/status` honestly reports "none yet".
 
 ## Volume persistence test (operator / Product Owner)
 

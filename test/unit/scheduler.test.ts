@@ -19,6 +19,28 @@ function recordingLogger(): { logger: Logger; errors: unknown[] } {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Wait for a condition instead of sleeping a fixed time and hoping a
+ * timer tick happened (P0-R23 flake fix). The old tests did
+ * `await sleep(30)` with a 5 ms interval and asserted a tick had fired;
+ * under CPU contention (13 vitest workers on a small machine) the worker
+ * thread can be starved long enough that no interval callback runs
+ * before the sleep resolves and `stop()` clears the timers — a
+ * nondeterministic failure that reproduced in full-suite runs. Polling
+ * for the condition with a generous deadline makes the test wait for the
+ * work instead of for wall-clock luck.
+ */
+async function waitFor(condition: () => boolean, what: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (condition()) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for: ${what}`);
+    }
+    await sleep(10);
+  }
+}
+
 describe('scheduler — job failures (P0-R13)', () => {
   it('catches a synchronous throw: no uncaught exception, error logged', async () => {
     const { logger, errors } = recordingLogger();
@@ -31,7 +53,7 @@ describe('scheduler — job failures (P0-R13)', () => {
       },
     });
     scheduler.start();
-    await sleep(30);
+    await waitFor(() => errors.length >= 1, 'sync throw to be logged');
     scheduler.stop();
     expect(errors.length).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(errors)).toContain('sync-throw');
@@ -49,7 +71,7 @@ describe('scheduler — job failures (P0-R13)', () => {
       },
     });
     scheduler.start();
-    await sleep(30);
+    await waitFor(() => errors.length >= 1, 'async rejection to be logged');
     scheduler.stop();
     expect(errors.length).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(errors)).toContain('async-reject');
@@ -77,7 +99,10 @@ describe('scheduler — job failures (P0-R13)', () => {
       },
     });
     scheduler.start();
-    await sleep(40);
+    await waitFor(() => criticalFailures.length >= 1, 'critical failure to be reported');
+    // Let the ordinary job run a few more ticks: it must never be
+    // reported as critical.
+    await sleep(30);
     scheduler.stop();
     expect(criticalFailures).toEqual(['critical-job']);
   });
@@ -101,7 +126,7 @@ describe('scheduler — job failures (P0-R13)', () => {
       },
     });
     scheduler.start();
-    await sleep(30);
+    await waitFor(() => successes >= 1, 'successful job to run');
     scheduler.stop();
     expect(successes).toBeGreaterThanOrEqual(1);
   });

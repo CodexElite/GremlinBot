@@ -10,14 +10,15 @@ import {
   type ChatInputCommandInteraction,
 } from 'discord.js';
 import type { Logger } from '../core/logger.js';
-import type { BackupOutcome } from '../core/backup.js';
+import type { BackupStatusRead } from '../core/backup.js';
 import { EVENTSUB_STATE } from '../twitch/eventsub.js';
 
 /** Runtime state reported by /status. Last dashboard update / last event are
  * honestly `null` in Phase 0 — no dashboard or EventSub exists yet. The
- * last backup is read from the durable `backup-status.json` the backup
- * job writes (P0-R21, R2-008.3); `null` means no backup run has reported
- * an outcome yet — never a guess. */
+ * last backup is read from the durable `backup-status.json` beside the
+ * database on the data volume (P0-R23, R2-008.3); the read distinguishes
+ * never-run, corrupt and unavailable from a recorded outcome, so /status
+ * never presents a stale success as current. */
 export interface BotStatus {
   instanceId: string;
   startedAt: number;
@@ -26,7 +27,7 @@ export interface BotStatus {
   lockEpoch: number | null;
   lastDashboardUpdate: number | null;
   lastEventReceived: number | null;
-  lastBackup: BackupOutcome | null;
+  lastBackup: BackupStatusRead;
 }
 
 export const STATUS_COMMAND = new SlashCommandBuilder()
@@ -36,12 +37,19 @@ export const STATUS_COMMAND = new SlashCommandBuilder()
 
 export function formatStatus(status: BotStatus, now = Date.now()): string {
   const uptimeSeconds = Math.floor((now - status.startedAt) / 1000);
+  // P0-R23: never-run, corrupt and unavailable are shown as what they
+  // are — never as a success, and never as "none yet" when a file exists
+  // but cannot be trusted.
   const lastBackup =
-    status.lastBackup === null
+    status.lastBackup.state === 'never-run'
       ? 'none yet'
-      : status.lastBackup.outcome === 'success'
-        ? `${new Date(status.lastBackup.at).toISOString()} ok (${status.lastBackup.backupFile ?? 'unknown file'})`
-        : `FAILED at ${new Date(status.lastBackup.at).toISOString()} (${status.lastBackup.reason ?? 'unknown reason'})`;
+      : status.lastBackup.state === 'corrupt'
+        ? 'status unreadable (corrupt)'
+        : status.lastBackup.state === 'unavailable'
+          ? 'status unavailable'
+          : status.lastBackup.outcome.outcome === 'success'
+            ? `${new Date(status.lastBackup.outcome.at).toISOString()} ok (${status.lastBackup.outcome.backupFile ?? 'unknown file'})`
+            : `FAILED at ${new Date(status.lastBackup.outcome.at).toISOString()} (${status.lastBackup.outcome.reason ?? 'unknown reason'})`;
   const lines = [
     'Saber Lounge Bot — status (Phase 0 skeleton)',
     `Uptime: ${uptimeSeconds}s`,

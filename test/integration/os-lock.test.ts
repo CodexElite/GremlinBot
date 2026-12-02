@@ -254,23 +254,42 @@ describe("OS publisher lock — flock bound to the bot's own fd (P0-R19)", () =>
   it('concurrent acquisition: exactly one process acquires, losers do not unlink the winner (P0-R19)', async () => {
     const path = lockPath();
     const script = childScript();
-    const results = await Promise.all(
-      Array.from({ length: 8 }, (_, i) => {
-        return new Promise<number>((resolve) => {
-          const child = spawnChild(script, path, `instance-child-${i}`);
-          // Give every child time to race (tsx startup under load is
-          // slow), then kill any still alive; the winner is the one
-          // still alive at the kill, losers exited 2 on their own.
-          setTimeout(() => {
-            if (child.exitCode === null) child.kill('SIGKILL');
-          }, 5000);
-          child.on('close', (code) => resolve(code ?? -1));
-          child.on('error', () => resolve(-1));
-        });
-      }),
+    // P0-R23 flake fix: the old version killed every still-alive child
+    // after a fixed 5 s and counted exit code 2. Under load, tsx startup
+    // of 8 children can exceed 5 s, so a slow loser was SIGKILLed before
+    // it ever attempted acquisition (exit null, counted as -1, not 2)
+    // and the `refused >= 7` assertion failed nondeterministically.
+    // Instead, wait until 7 children have exited with code 2 (refused),
+    // however long their startup takes, and only then kill the one
+    // survivor — the winner. The assertion is about outcomes, not about
+    // a wall-clock race with process startup.
+    const children = Array.from({ length: 8 }, (_, i) =>
+      spawnChild(script, path, `instance-child-${i}`),
     );
-    const refused = results.filter((code) => code === 2).length;
-    expect(refused).toBeGreaterThanOrEqual(7);
+    const exitCodes = new Map<number, number>();
+    for (const [index, child] of children.entries()) {
+      child.on('close', (code) => exitCodes.set(index, code ?? -1));
+      child.on('error', () => exitCodes.set(index, -1));
+    }
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const refused = [...exitCodes.values()].filter((code) => code === 2).length;
+      if (refused >= 7) break;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `timed out waiting for 7 refusals (got ${refused}, exits: ${JSON.stringify([...exitCodes.entries()])})`,
+        );
+      }
+      await sleep(100);
+    }
+    const survivors = children.filter((child, index) => !exitCodes.has(index));
+    expect(survivors).toHaveLength(1);
+    for (const survivor of survivors) survivor.kill('SIGKILL');
+    await Promise.all(
+      survivors.map((child) => new Promise<void>((resolve) => child.on('close', () => resolve()))),
+    );
+    const refused = [...exitCodes.values()].filter((code) => code === 2).length;
+    expect(refused).toBe(7);
     // No helper/handshake/claim strays, and the lock file itself remains.
     expect(existsSync(path)).toBe(true);
     expect(strayFilesFor(path)).toEqual([]);

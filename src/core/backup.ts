@@ -10,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { backupDatabaseSync, checkIntegrity, openDatabase } from '../db/connection.js';
 import type { Logger } from './logger.js';
 
@@ -21,11 +21,18 @@ import type { Logger } from './logger.js';
  * loudly in the log and /status if either check fails, follow the WAL-safe
  * method (VACUUM INTO to a staging file, integrity check, then move into
  * the rotation of the last 7), and preserve the previous verified backup
- * on any failure. The outcome of the most recent run is persisted as a
- * small nonsecret JSON file (`backup-status.json`) in the backup
- * directory, which the bot reads for /status (P0-R21). The status file
- * holds filenames and reason codes only — no absolute paths, no
- * credentials, no database content.
+ * on any failure.
+ *
+ * The outcome of the most recent run is persisted as a small nonsecret
+ * JSON file (`backup-status.json`) — P0-R23: it lives BESIDE THE
+ * DATABASE on the application's data volume, NOT in the backup
+ * directory. A failed backup destination (unwritable/full) must not be
+ * able to prevent the failure from being recorded, or /status would keep
+ * showing the previous success. The status file holds filenames and
+ * reason codes only — no absolute paths, no credentials, no database
+ * content. Reading it distinguishes never-run (no file), corrupt (file
+ * present but unusable) and unavailable (read error) from a recorded
+ * outcome, so /status never presents a stale success as current.
  *
  * Scheduling is an operator/host concern, not a bot feature: the script
  * is invoked externally (cron / systemd timer / one-off container). There
@@ -33,7 +40,7 @@ import type { Logger } from './logger.js';
  * (see docs/backup-and-restore.md for the phase boundaries).
  */
 
-/** File in the backup directory holding the last run's outcome. */
+/** File holding the last run's outcome, stored beside the database. */
 export const BACKUP_STATUS_FILENAME = 'backup-status.json';
 
 /** Minimum free space required regardless of database size (10 MiB). */
@@ -48,6 +55,8 @@ export type BackupFailureReason =
   | 'free-space-check-failed'
   | 'insufficient-free-space'
   | 'integrity-check-failed'
+  | 'source-db-missing'
+  | 'source-db-open-failed'
   | 'backup-failed';
 
 /** Durable, nonsecret record of one backup run. */
@@ -67,6 +76,18 @@ export interface BackupOutcome {
   requiredBytes: number | null;
 }
 
+/**
+ * What reading the status file found. `never-run` (no file), `corrupt`
+ * (file present but unparseable or not a valid outcome) and `unavailable`
+ * (the file could not be read at all) are distinct from a recorded
+ * outcome — the caller must not treat any of them as a success.
+ */
+export type BackupStatusRead =
+  | { state: 'ok'; outcome: BackupOutcome }
+  | { state: 'never-run' }
+  | { state: 'corrupt' }
+  | { state: 'unavailable' };
+
 export type StatfsFn = (path: string) => { bavail: number; bsize: number };
 
 export interface BackupOptions {
@@ -77,11 +98,25 @@ export interface BackupOptions {
   now?: () => number;
 }
 
+/** Directory holding the status file: beside the database, on the data volume. */
+export function backupStatusDir(dbPath: string): string {
+  return dirname(dbPath);
+}
+
 function fileSizeIfExists(path: string): number {
   try {
     return statSync(path).size;
   } catch {
     return 0;
+  }
+}
+
+/** Best-effort removal: a cleanup error must never bypass failure reporting. */
+function removeQuietly(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Staging cleanup is best effort; the outcome is reported regardless.
   }
 }
 
@@ -165,13 +200,14 @@ export function checkPreflight(
 
 /** Atomically write the last-run outcome; best effort, never throws. */
 export function writeBackupStatus(
-  backupDir: string,
+  statusDir: string,
   outcome: BackupOutcome,
   logger?: Logger,
 ): boolean {
   try {
-    const tmp = join(backupDir, `${BACKUP_STATUS_FILENAME}.tmp`);
-    const finalPath = join(backupDir, BACKUP_STATUS_FILENAME);
+    mkdirSync(statusDir, { recursive: true });
+    const tmp = join(statusDir, `${BACKUP_STATUS_FILENAME}.tmp`);
+    const finalPath = join(statusDir, BACKUP_STATUS_FILENAME);
     writeFileSync(tmp, JSON.stringify(outcome));
     renameSync(tmp, finalPath);
     return true;
@@ -182,31 +218,44 @@ export function writeBackupStatus(
 }
 
 /**
- * Read the last-run outcome. Returns null when there is no status file,
- * it is corrupt, or it is not a shape we recognise — the bot must never
- * crash /status on a bad status file, it reports "none yet" instead.
+ * Read the last-run outcome from the status directory (beside the
+ * database). Never throws and never returns a bare null: the caller can
+ * tell never-run, corrupt and unavailable apart, and must not present
+ * any of them as a success.
  */
-export function readBackupStatus(backupDir: string): BackupOutcome | null {
+export function readBackupStatus(statusDir: string): BackupStatusRead {
+  const statusPath = join(statusDir, BACKUP_STATUS_FILENAME);
+  let raw: string;
   try {
-    const parsed: unknown = JSON.parse(
-      readFileSync(join(backupDir, BACKUP_STATUS_FILENAME), 'utf8'),
-    );
-    if (typeof parsed !== 'object' || parsed === null) return null;
+    raw = readFileSync(statusPath, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { state: 'never-run' };
+    return { state: 'unavailable' };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return { state: 'corrupt' };
     const record = parsed as Record<string, unknown>;
-    if (record['outcome'] !== 'success' && record['outcome'] !== 'failure') return null;
-    if (typeof record['at'] !== 'number') return null;
+    if (record['outcome'] !== 'success' && record['outcome'] !== 'failure') {
+      return { state: 'corrupt' };
+    }
+    if (typeof record['at'] !== 'number') return { state: 'corrupt' };
     return {
-      outcome: record['outcome'],
-      at: record['at'],
-      backupFile: typeof record['backupFile'] === 'string' ? record['backupFile'] : null,
-      reason:
-        typeof record['reason'] === 'string' ? (record['reason'] as BackupFailureReason) : null,
-      dbBytes: typeof record['dbBytes'] === 'number' ? record['dbBytes'] : null,
-      freeBytes: typeof record['freeBytes'] === 'number' ? record['freeBytes'] : null,
-      requiredBytes: typeof record['requiredBytes'] === 'number' ? record['requiredBytes'] : null,
+      state: 'ok',
+      outcome: {
+        outcome: record['outcome'],
+        at: record['at'],
+        backupFile: typeof record['backupFile'] === 'string' ? record['backupFile'] : null,
+        reason:
+          typeof record['reason'] === 'string' ? (record['reason'] as BackupFailureReason) : null,
+        dbBytes: typeof record['dbBytes'] === 'number' ? record['dbBytes'] : null,
+        freeBytes: typeof record['freeBytes'] === 'number' ? record['freeBytes'] : null,
+        requiredBytes: typeof record['requiredBytes'] === 'number' ? record['requiredBytes'] : null,
+      },
     };
   } catch {
-    return null;
+    return { state: 'corrupt' };
   }
 }
 
@@ -233,11 +282,24 @@ function listBackups(backupDir: string): Array<{ name: string; mtime: number }> 
 }
 
 /**
- * Run one backup. Returns the outcome and persists it (best effort).
- * On any failure the staging file is removed and the previous verified
- * backups are left untouched — rotation runs only after a successful
- * integrity check. Never throws for a backup failure; the caller decides
- * the process exit code from the returned outcome.
+ * Run one backup. Returns the outcome and persists it to the status file
+ * beside the database (best effort — the data volume is writable whenever
+ * the bot itself can run).
+ *
+ * Reporting cannot be bypassed: every failure path assigns `outcome` and
+ * falls through to the single status write at the end. A missing source
+ * database is a failure (`source-db-missing`) — the job never opens a
+ * missing path, because better-sqlite3 would silently create an empty
+ * database and the job would then "back up" nothing. A source that cannot
+ * be opened is a failure (`source-db-open-failed`). Staging cleanup is
+ * best effort (`removeQuietly`) and can never throw past the reporting.
+ * On any failure the previous verified backups are left untouched;
+ * rotation runs only after a successful integrity check, and a rotation
+ * cleanup failure is logged as a warning without failing an otherwise
+ * good backup.
+ *
+ * Never throws for a backup failure; the caller decides the process exit
+ * code from the returned outcome.
  */
 export function runBackup(
   dbPath: string,
@@ -247,18 +309,42 @@ export function runBackup(
 ): BackupOutcome {
   const now = options.now ?? Date.now;
   const verify = options.verify ?? ((db: Database.Database) => checkIntegrity(db));
+  const statusDir = backupStatusDir(dbPath);
+
+  const failure = (
+    reason: BackupFailureReason,
+    dbBytes: number | null,
+    freeBytes: number | null,
+    requiredBytes: number | null,
+  ): BackupOutcome => ({
+    outcome: 'failure',
+    at: now(),
+    backupFile: null,
+    reason,
+    dbBytes,
+    freeBytes,
+    requiredBytes,
+  });
+
+  // Never silently create an empty source DB if it is missing.
+  if (!existsSync(dbPath)) {
+    const outcome = failure('source-db-missing', null, null, null);
+    logger.fatal(
+      { dbFile: basename(dbPath) },
+      'source database is missing; backup aborted without creating an empty database',
+    );
+    writeBackupStatus(statusDir, outcome, logger);
+    return outcome;
+  }
 
   const preflight = checkPreflight(backupDir, dbPath, options.statfs);
   if (!preflight.ok) {
-    const outcome: BackupOutcome = {
-      outcome: 'failure',
-      at: now(),
-      backupFile: null,
-      reason: preflight.reason ?? 'backup-failed',
-      dbBytes: preflight.dbBytes,
-      freeBytes: preflight.freeBytes,
-      requiredBytes: preflight.requiredBytes,
-    };
+    const outcome = failure(
+      preflight.reason ?? 'backup-failed',
+      preflight.dbBytes,
+      preflight.freeBytes,
+      preflight.requiredBytes,
+    );
     logger.fatal(
       {
         backupDir,
@@ -268,16 +354,20 @@ export function runBackup(
       },
       'backup preflight failed; backup aborted, previous backup preserved',
     );
-    writeBackupStatus(backupDir, outcome, logger);
+    writeBackupStatus(statusDir, outcome, logger);
     return outcome;
   }
 
-  const db = openDatabase(dbPath, logger);
+  // Single exit: every path below assigns `outcome`; the status write at
+  // the end cannot be bypassed by an open, staging, or cleanup error.
+  let outcome: BackupOutcome;
+  let staging = '';
   try {
-    const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-');
-    const staging = join(backupDir, `saber-lounge-${stamp}.db.tmp`);
-    const finalPath = join(backupDir, `saber-lounge-${stamp}.db`);
+    const db = openDatabase(dbPath, logger);
     try {
+      const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-');
+      staging = join(backupDir, `saber-lounge-${stamp}.db.tmp`);
+      const finalPath = join(backupDir, `saber-lounge-${stamp}.db`);
       backupDatabaseSync(db, staging);
       const staged = openDatabase(staging, logger);
       let intact: boolean;
@@ -287,61 +377,70 @@ export function runBackup(
         staged.close();
       }
       if (!intact) {
-        rmSync(staging, { force: true });
-        const outcome: BackupOutcome = {
-          outcome: 'failure',
+        outcome = failure(
+          'integrity-check-failed',
+          preflight.dbBytes,
+          preflight.freeBytes,
+          preflight.requiredBytes,
+        );
+        logger.fatal({ staging }, 'backup integrity check failed; keeping previous backup');
+      } else {
+        renameSync(staging, finalPath);
+        staging = ''; // Renamed: nothing left to clean up.
+        logger.info({ backupFile: basename(finalPath) }, 'backup complete');
+
+        // Rotation: keep the last 7 (Spec §7). Runs only on success, and
+        // a cleanup failure here must not fail an otherwise good backup.
+        for (const old of listBackups(backupDir).slice(BACKUP_RETENTION_COUNT)) {
+          try {
+            rmSync(join(backupDir, old.name), { force: true });
+            logger.info({ file: old.name }, 'rotated old backup');
+          } catch (error) {
+            logger.warn({ file: old.name, error }, 'could not rotate old backup');
+          }
+        }
+
+        outcome = {
+          outcome: 'success',
           at: now(),
-          backupFile: null,
-          reason: 'integrity-check-failed',
+          backupFile: basename(finalPath),
+          reason: null,
           dbBytes: preflight.dbBytes,
           freeBytes: preflight.freeBytes,
           requiredBytes: preflight.requiredBytes,
         };
-        logger.fatal({ staging }, 'backup integrity check failed; keeping previous backup');
-        writeBackupStatus(backupDir, outcome, logger);
-        return outcome;
       }
-      renameSync(staging, finalPath);
-      logger.info({ backupFile: basename(finalPath) }, 'backup complete');
-
-      // Rotation: keep the last 7 (Spec §7). Runs only on success.
-      for (const old of listBackups(backupDir).slice(BACKUP_RETENTION_COUNT)) {
-        rmSync(join(backupDir, old.name), { force: true });
-        logger.info({ file: old.name }, 'rotated old backup');
-      }
-
-      const outcome: BackupOutcome = {
-        outcome: 'success',
-        at: now(),
-        backupFile: basename(finalPath),
-        reason: null,
-        dbBytes: preflight.dbBytes,
-        freeBytes: preflight.freeBytes,
-        requiredBytes: preflight.requiredBytes,
-      };
-      writeBackupStatus(backupDir, outcome, logger);
-      return outcome;
     } catch (error) {
-      rmSync(staging, { force: true });
-      const outcome: BackupOutcome = {
-        outcome: 'failure',
-        at: now(),
-        backupFile: null,
-        reason: 'backup-failed',
-        dbBytes: preflight.dbBytes,
-        freeBytes: preflight.freeBytes,
-        requiredBytes: preflight.requiredBytes,
-      };
+      outcome = failure(
+        'backup-failed',
+        preflight.dbBytes,
+        preflight.freeBytes,
+        preflight.requiredBytes,
+      );
       logger.fatal({ error }, 'backup failed; keeping previous backup');
-      writeBackupStatus(backupDir, outcome, logger);
-      return outcome;
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // A close error must not bypass failure reporting.
+      }
     }
-  } finally {
-    db.close();
+  } catch (error) {
+    // openDatabase itself failed (corrupt header, permissions, ...).
+    outcome = failure(
+      'source-db-open-failed',
+      preflight.dbBytes,
+      preflight.freeBytes,
+      preflight.requiredBytes,
+    );
+    logger.fatal({ error }, 'source database could not be opened; backup aborted');
   }
+  if (staging !== '') removeQuietly(staging);
+  writeBackupStatus(statusDir, outcome, logger);
+  return outcome;
 }
 
-/** True when the status file exists in the backup directory. */
-export function backupStatusExists(backupDir: string): boolean {
-  return existsSync(join(backupDir, BACKUP_STATUS_FILENAME));
+/** True when the status file exists beside the database. */
+export function backupStatusExists(dbPath: string): boolean {
+  return existsSync(join(backupStatusDir(dbPath), BACKUP_STATUS_FILENAME));
 }

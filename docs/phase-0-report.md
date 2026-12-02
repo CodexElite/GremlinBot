@@ -193,8 +193,7 @@ said "two" while listing three):
   shared stable inode assumption, and a proposed revised acceptance
   test. The lock is not weakened to satisfy the old test literally.
   This is a deviation from the addendum's letter, not from its intent
-  (at most one publisher). **Approved by the Product Owner, Dec 2,
-  2026.**
+  (at most one publisher). **Approved by the Product Owner, Dec 2, 2026.**
 
 ## Corrective actions — Independent Technical Review, Nov 30, 2026
 
@@ -639,8 +638,7 @@ workflow files changed in this round.
   acceptance test (paused owner denies contender; death permits
   acquisition; resumed owner cannot publish after epoch loss), each
   leg already covered by existing tests. DB epoch fencing is retained
-  unchanged. **Owner approval: APPROVED by the Product Owner, Dec 2,
-  2026.** The lock is not weakened to satisfy the old test literally.
+  unchanged. **Owner approval: APPROVED by the Product Owner, Dec 2, 2026.** The lock is not weakened to satisfy the old test literally.
 
 **Corrective-action verification (developer-reported, run locally
 Dec 2, 2026):** `npm test` — 13 test files, 106 tests, 106 passed
@@ -664,6 +662,103 @@ after push.
 - Corrected runtime re-check of the P0-R19 build on the Product Owner's
   PC (criterion 7), now including a `/status` run showing the new
   "Last backup" line.
+
+## Corrective actions — Issue 5 (P0-R23), Dec 2, 2026
+
+Independent Technical Review Issue 5 (GitHub issue #5, reviewer Rune,
+baseline `d36a539`; static review only, no independent execution of new
+tests). Issues 1–4 remain open. Scope was Phase 0 corrective work only
+— no schema changes, no new commands, no Twitch functionality, no
+Phase 1 work. Migration 001 was not edited. No workflow files changed
+in this round.
+
+- **P0-R23 (medium) — Backup failure reporting must survive
+  destination failure.** The P0-R21 status file lived in the backup
+  directory, so an unwritable/full destination could prevent the
+  failure from being recorded and `/status` would keep showing the old
+  success — contrary to R2-008.3. The status file now lives beside the
+  database on the application's data volume (`backupStatusDir()`:
+  `dirname(DATABASE_PATH)`), which is writable whenever the bot itself
+  can run. Reading it returns a discriminated result — `ok`,
+  `never-run`, `corrupt`, `unavailable` — and `/status` reports each
+  as what it is, never as a success. `runBackup` was restructured to a
+  single exit: every failure path assigns the outcome and falls through
+  to one status write that no open or cleanup error can bypass. A
+  missing source database is a recorded failure
+  (`source-db-missing`) — the job never opens a missing path, because
+  better-sqlite3 would silently create an empty database and the job
+  would then "back up" nothing. A source that cannot be opened is
+  `source-db-open-failed`. Staging cleanup is best effort
+  (`removeQuietly`) and can never throw past the reporting; rotation
+  cleanup failure is logged as a warning without failing an otherwise
+  good backup. Tests in `test/integration/backup.test.ts` (7 new):
+  destination failure with an independently writable status path,
+  previous success replaced by failure, source open failure, missing
+  source DB with no empty file created, rename failure still reporting,
+  and the never-run / corrupt / unavailable reads with their `/status`
+  lines. `docs/backup-and-restore.md` records the migration note: the
+  P0-R21 `backup-status.json` in `/backups` is inert after upgrade and
+  can be deleted; the first run repopulates the new location.
+- **Lock-deviation wording corrections (P0-R23).**
+  `docs/lock-deviation.md` implied a dispatcher already exists ("the
+  dispatcher still verifies ownership…", "pre-dispatch check") and
+  that a dead process resumes ("the owner was dead, not merely
+  suspended"). Corrected: Phase 0 has no dispatcher — R2-001.4 is a
+  requirement on the future Phase 2 dispatcher, and the fencing is
+  proven by simulated tests that drive `InstanceLock` directly with a
+  fake claimed job (no Discord call happens; proving the future
+  dispatcher's integration is Phase 2 work). A dead process never
+  resumes; the resumed owner is always a process that was suspended.
+  A new section states the two mechanisms separately: kernel flock
+  release (fd closes on death/exit — immediate, kernel-enforced) vs DB
+  stale timeout (60s heartbeat staleness permits a DB-row takeover —
+  a database rule, not a lock release). A suspended holder sits in a
+  split state (flock held, heartbeat stale), which is exactly the
+  two-publisher window the deviation refuses to create.
+- **Flake investigation (P0-R23).** The Issue 4 summary misattributed
+  the disclosed flake to the os-lock concurrent-acquisition test — the
+  failing test in that run was never identified, and that attribution
+  was a guess. This round reproduced a failure in
+  `test/unit/scheduler.test.ts` ("catches an asynchronous rejection"):
+  the tests slept a fixed 30–40 ms with a 5 ms interval and asserted a
+  tick had fired, but under CPU contention (13 vitest workers on a
+  small machine) the worker thread can be starved long enough that no
+  interval callback runs before the sleep resolves and `stop()` clears
+  the timers. The mechanism is fixed, not the symptom: the scheduler
+  tests now wait for the asserted condition with a 2 s deadline
+  (`waitFor`), the os-lock concurrent test now waits for 7 children to
+  exit refused (however long their tsx startup takes) instead of
+  killing survivors after a fixed 5 s, and the logger trace-flush test
+  waits for its output instead of sleeping a fixed 50 ms. The os-lock
+  concurrent test was NOT proven to be the flaky one — it was fixed
+  anyway as the same timing class, and that is stated here rather than
+  claimed as a reproduction.
+
+**Corrective-action verification (developer-reported, run locally
+Dec 2, 2026):** `npm test` — 13 test files, 113 tests, 113 passed
+(106 after P0-R22, +7 for P0-R23; the scheduler/logger/os-lock changes
+are test-only and add no new tests). `npm run build`, `npm run
+typecheck`, `npm run lint`, `npm run format` — all pass. `npm audit`
+could not be run in this environment (sandbox registry returns 403
+`policy_denied`); the audit gate is observed in CI instead. Flake
+reproduction before the fix: 2 failures across 6 full-suite runs (one
+scheduler async-rejection failure identified; one earlier failure
+unidentified). After the fix: 4 consecutive full-suite runs, 113/113
+each, no failures.
+
+**Corrective commit:** (to be recorded after push). No workflow files
+were changed in this round; the CI run on that commit is to be
+confirmed after push.
+
+**Outstanding verification (reviewer / Product Owner):**
+
+- Independent source-level review of the corrective package —
+  sanitized source archive to be submitted with this report (see the
+  corrective-action summary).
+- Corrected runtime re-check of the P0-R19 build on the Product Owner's
+  PC (criterion 7), now including a `/status` run showing the new
+  "Last backup" line and a backup run populating the status beside the
+  database.
 
 ## Non-administrator /status test — instructions for the Product Owner
 

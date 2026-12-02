@@ -70,7 +70,7 @@ const BASE_STATUS: BotStatus = {
   lockEpoch: 1,
   lastDashboardUpdate: null,
   lastEventReceived: null,
-  lastBackup: null,
+  lastBackup: { state: 'never-run' },
 };
 
 describe('backup preflight (P0-R21, R2-008.3)', () => {
@@ -151,10 +151,13 @@ describe('backup run, integrity, rotation and preservation (P0-R21)', () => {
     restored.close();
     // No staging file left behind.
     expect(readdirSync(backupDir).some((name) => name.endsWith('.tmp'))).toBe(false);
-    // Durable status: success, filename only, no absolute path anywhere.
-    const status = readBackupStatus(backupDir);
-    expect(status?.outcome).toBe('success');
-    expect(status?.backupFile).toBe(files[0]);
+    // Durable status lives beside the database (P0-R23), not in the
+    // backup directory: success, filename only, no absolute path anywhere.
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.outcome).toBe('success');
+    expect(status.outcome.backupFile).toBe(files[0]);
     expect(JSON.stringify(status)).not.toContain(dir);
     rmSync(dir, { recursive: true, force: true });
   });
@@ -195,9 +198,11 @@ describe('backup run, integrity, rotation and preservation (P0-R21)', () => {
     expect(existsSync(previous)).toBe(true);
     expect(listBackupFiles(backupDir)).toEqual(['saber-lounge-2026-01-01.db']);
     expect(readdirSync(backupDir).some((name) => name.endsWith('.tmp'))).toBe(false);
-    const status = readBackupStatus(backupDir);
-    expect(status?.outcome).toBe('failure');
-    expect(status?.reason).toBe('integrity-check-failed');
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.outcome).toBe('failure');
+    expect(status.outcome.reason).toBe('integrity-check-failed');
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -214,9 +219,11 @@ describe('backup run, integrity, rotation and preservation (P0-R21)', () => {
     expect(outcome.reason).toBe('insufficient-free-space');
     expect(existsSync(previous)).toBe(true);
     expect(listBackupFiles(backupDir)).toEqual(['saber-lounge-2026-01-01.db']);
-    const status = readBackupStatus(backupDir);
-    expect(status?.outcome).toBe('failure');
-    expect(status?.reason).toBe('insufficient-free-space');
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.outcome).toBe('failure');
+    expect(status.outcome.reason).toBe('insufficient-free-space');
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -252,11 +259,11 @@ describe('backup run, integrity, rotation and preservation (P0-R21)', () => {
   });
 });
 
-describe('backup status file (P0-R21)', () => {
+describe('backup status file (P0-R21, P0-R23)', () => {
   it('round-trips through write/read and is nonsecret', () => {
     const dir = tempDir();
-    const backupDir = join(dir, 'backups');
-    mkdirSync(backupDir, { recursive: true });
+    const statusDir = join(dir, 'data');
+    mkdirSync(statusDir, { recursive: true });
     const outcome: BackupOutcome = {
       outcome: 'success',
       at: 1_790_000_000_000,
@@ -266,43 +273,161 @@ describe('backup status file (P0-R21)', () => {
       freeBytes: 999_999_999,
       requiredBytes: 10 * 1024 * 1024,
     };
-    expect(writeBackupStatus(backupDir, outcome, testLogger)).toBe(true);
-    expect(readBackupStatus(backupDir)).toEqual(outcome);
-    expect(existsSync(join(backupDir, BACKUP_STATUS_FILENAME))).toBe(true);
+    expect(writeBackupStatus(statusDir, outcome, testLogger)).toBe(true);
+    expect(readBackupStatus(statusDir)).toEqual({ state: 'ok', outcome });
+    expect(existsSync(join(statusDir, BACKUP_STATUS_FILENAME))).toBe(true);
     // No absolute path, no secret material in the persisted file.
-    expect(readFileSync(join(backupDir, BACKUP_STATUS_FILENAME), 'utf8')).not.toContain(dir);
+    expect(readFileSync(join(statusDir, BACKUP_STATUS_FILENAME), 'utf8')).not.toContain(dir);
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('returns null for a missing or corrupt status file', () => {
+  it('distinguishes never-run, corrupt and unavailable from a recorded outcome', () => {
     const dir = tempDir();
-    const backupDir = join(dir, 'backups');
-    mkdirSync(backupDir, { recursive: true });
-    expect(readBackupStatus(backupDir)).toBeNull();
-    writeFileSync(join(backupDir, BACKUP_STATUS_FILENAME), '{not json');
-    expect(readBackupStatus(backupDir)).toBeNull();
-    writeFileSync(join(backupDir, BACKUP_STATUS_FILENAME), '{"outcome":"maybe","at":1}');
-    expect(readBackupStatus(backupDir)).toBeNull();
+    const statusDir = join(dir, 'data');
+    mkdirSync(statusDir, { recursive: true });
+    // No file at all: never run.
+    expect(readBackupStatus(statusDir)).toEqual({ state: 'never-run' });
+    // File present but unparseable: corrupt.
+    writeFileSync(join(statusDir, BACKUP_STATUS_FILENAME), '{not json');
+    expect(readBackupStatus(statusDir)).toEqual({ state: 'corrupt' });
+    // File parses but is not a valid outcome: corrupt.
+    writeFileSync(join(statusDir, BACKUP_STATUS_FILENAME), '{"outcome":"maybe","at":1}');
+    expect(readBackupStatus(statusDir)).toEqual({ state: 'corrupt' });
+    // File cannot be read at all (here: a directory in place of the
+    // file, so the read fails with EISDIR, not ENOENT): unavailable.
+    rmSync(join(statusDir, BACKUP_STATUS_FILENAME), { force: true });
+    mkdirSync(join(statusDir, BACKUP_STATUS_FILENAME), { recursive: true });
+    expect(readBackupStatus(statusDir)).toEqual({ state: 'unavailable' });
     rmSync(dir, { recursive: true, force: true });
   });
 });
 
-describe('backup line in /status (P0-R21, R2-008.3)', () => {
+describe('backup failure reporting survives destination failure (P0-R23)', () => {
+  it('a failed destination still records the failure on the data volume', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    // The backup "directory" is an existing file: preflight fails, and
+    // no status file could possibly be written there. The status lives
+    // beside the database, which is independently writable.
+    const filePath = join(dir, 'not-a-directory');
+    writeFileSync(filePath, 'x');
+    const outcome = runBackup(dbPath, filePath, testLogger);
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('backup-dir-not-writable');
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.outcome).toBe('failure');
+    expect(status.outcome.reason).toBe('backup-dir-not-writable');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a previous success is replaced by the failure, never left stale', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    const first = runBackup(dbPath, backupDir, testLogger);
+    expect(first.outcome).toBe('success');
+    const before = readBackupStatus(dir);
+    expect(before.state).toBe('ok');
+    if (before.state !== 'ok') throw new Error('unreachable');
+    expect(before.outcome.outcome).toBe('success');
+    // The next run fails (integrity check): the status must now say
+    // failure, not keep showing the earlier success.
+    const second = runBackup(dbPath, backupDir, testLogger, { verify: () => false });
+    expect(second.outcome).toBe('failure');
+    const after = readBackupStatus(dir);
+    expect(after.state).toBe('ok');
+    if (after.state !== 'ok') throw new Error('unreachable');
+    expect(after.outcome.outcome).toBe('failure');
+    expect(after.outcome.reason).toBe('integrity-check-failed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a source database that cannot be opened is a recorded failure', () => {
+    const dir = tempDir();
+    const dbPath = join(dir, 'source.db');
+    writeFileSync(dbPath, 'this is not a sqlite database');
+    const backupDir = join(dir, 'backups');
+    const outcome = runBackup(dbPath, backupDir, testLogger);
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('source-db-open-failed');
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.reason).toBe('source-db-open-failed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a missing source database is a failure and no empty database is created', () => {
+    const dir = tempDir();
+    const dbPath = join(dir, 'missing.db');
+    const backupDir = join(dir, 'backups');
+    const outcome = runBackup(dbPath, backupDir, testLogger);
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('source-db-missing');
+    // The job must not have created an empty database at the missing path.
+    expect(existsSync(dbPath)).toBe(false);
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.reason).toBe('source-db-missing');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a rename failure still records the failure and removes staging', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    // Control the clock so the final filename is predictable, then put
+    // a directory in its place: rename of the staging file must fail.
+    const fixedNow = 1_790_000_000_000;
+    const stamp = new Date(fixedNow).toISOString().replace(/[:.]/g, '-');
+    mkdirSync(join(backupDir, `saber-lounge-${stamp}.db`), { recursive: true });
+    const outcome = runBackup(dbPath, backupDir, testLogger, { now: () => fixedNow });
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('backup-failed');
+    expect(readdirSync(backupDir).some((name) => name.endsWith('.tmp'))).toBe(false);
+    const status = readBackupStatus(dir);
+    expect(status.state).toBe('ok');
+    if (status.state !== 'ok') throw new Error('unreachable');
+    expect(status.outcome.reason).toBe('backup-failed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('backup line in /status (P0-R21, R2-008.3, P0-R23)', () => {
   it('reports none yet when no backup run has reported', () => {
     expect(formatStatus(BASE_STATUS)).toContain('Last backup: none yet');
+  });
+
+  it('reports a corrupt status file as unreadable, not as a success', () => {
+    const status: BotStatus = { ...BASE_STATUS, lastBackup: { state: 'corrupt' } };
+    expect(formatStatus(status)).toContain('Last backup: status unreadable (corrupt)');
+    expect(formatStatus(status)).not.toContain('ok (');
+  });
+
+  it('reports an unavailable status file as unavailable, not as a success', () => {
+    const status: BotStatus = { ...BASE_STATUS, lastBackup: { state: 'unavailable' } };
+    expect(formatStatus(status)).toContain('Last backup: status unavailable');
+    expect(formatStatus(status)).not.toContain('ok (');
   });
 
   it('reports a successful backup with its timestamp and filename', () => {
     const status: BotStatus = {
       ...BASE_STATUS,
       lastBackup: {
-        outcome: 'success',
-        at: 1_790_000_000_000,
-        backupFile: 'saber-lounge-2026-12-02.db',
-        reason: null,
-        dbBytes: 12345,
-        freeBytes: 999_999_999,
-        requiredBytes: 10 * 1024 * 1024,
+        state: 'ok',
+        outcome: {
+          outcome: 'success',
+          at: 1_790_000_000_000,
+          backupFile: 'saber-lounge-2026-12-02.db',
+          reason: null,
+          dbBytes: 12345,
+          freeBytes: 999_999_999,
+          requiredBytes: 10 * 1024 * 1024,
+        },
       },
     };
     const text = formatStatus(status);
@@ -315,13 +440,16 @@ describe('backup line in /status (P0-R21, R2-008.3)', () => {
     const status: BotStatus = {
       ...BASE_STATUS,
       lastBackup: {
-        outcome: 'failure',
-        at: 1_790_000_000_000,
-        backupFile: null,
-        reason: 'insufficient-free-space',
-        dbBytes: 12345,
-        freeBytes: 4096,
-        requiredBytes: 10 * 1024 * 1024,
+        state: 'ok',
+        outcome: {
+          outcome: 'failure',
+          at: 1_790_000_000_000,
+          backupFile: null,
+          reason: 'insufficient-free-space',
+          dbBytes: 12345,
+          freeBytes: 4096,
+          requiredBytes: 10 * 1024 * 1024,
+        },
       },
     };
     expect(formatStatus(status)).toContain('Last backup: FAILED at');

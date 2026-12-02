@@ -34,12 +34,19 @@ suspended or otherwise.
 The DB epoch fencing (R2-001.1–1.6) is retained unchanged and remains
 authoritative for dispatch when processes share a database:
 `instance_lock` still carries `owner_instance_id` / `ownership_epoch`,
-acquisition and takeover are still a single conditional update in one
-transaction, the dispatcher still verifies ownership immediately before
-each Discord call against the claiming epoch, and loss of ownership is
-still terminal for that process run (stop publishing, log both epochs,
-never re-acquire in the same run). The race-window tests
-(`test/recovery/race-window.test.ts`) still pass unmodified.
+and acquisition and takeover are still a single conditional update in
+one transaction. What does NOT exist yet in Phase 0 is the dispatcher:
+there is no outbox dispatcher and no Discord call to verify before, so
+R2-001.4 ("verify ownership immediately before each Discord call, at
+the claiming epoch") is a requirement on the future Phase 2 dispatcher,
+not a behaviour the current code performs. The fencing behaviour itself
+is proven in Phase 0 by simulated tests — `test/recovery/race-window.test.ts`
+drives `InstanceLock` directly and plants a fake `outbox_jobs` row to
+stand in for a claimed job; no Discord call happens in those tests, and
+they do not prove the future dispatcher's integration with the lock
+(that integration is Phase 2 work). Loss of ownership is still terminal
+for that process run (stop publishing, log both epochs, never
+re-acquire in the same run), as the simulated tests show.
 
 ## Why the two cannot both hold
 
@@ -49,8 +56,10 @@ A stale takeover of a live holder would create two publishers:
    publishing.
 2. The resumed holder still holds the kernel flock on the lock file —
    the flock is bound to its open file description, not to the DB row —
-   and believes itself to be the publisher until its next heartbeat or
-   pre-dispatch check notices the epoch move.
+   and believes itself to be the publisher until its next heartbeat
+   notices the epoch move. (In Phase 2, the dispatcher's pre-dispatch
+   verification would also notice it — but there is no dispatcher yet,
+   so the heartbeat is the only detection in Phase 0.)
 
 Between the takeover and that detection there is a window in which both
 processes hold a claim to publish. The P0-R17 detached-helper design
@@ -102,6 +111,33 @@ same kernel**:
   recreated** (P0-R19), so its inode is stable for the life of the
   deployment.
 
+## Two different mechanisms — do not conflate them
+
+The deviation exists because two mechanisms that sound alike are not
+the same thing:
+
+- **Kernel flock release** is about the lock file: the kernel releases
+  the flock when the holder's file descriptor closes — on clean exit,
+  crash, or SIGKILL. It is immediate, enforced by the kernel, and has
+  nothing to do with time. A suspended process keeps its fd open, so
+  its flock is NOT released, however long it stays suspended.
+- **DB stale timeout** is about the `instance_lock` row: if the stored
+  `heartbeat_at` is older than the stale threshold (default 60s), the
+  row may be taken over by a conditional update. It is a database rule
+  driven by wall-clock staleness, not a lock release — nothing is
+  "released" in the kernel when the timeout passes.
+
+A suspended holder therefore sits in a split state: its flock is still
+held, but its DB heartbeat is stale, so the DB row CAN be taken over
+while the flock is still held. That split — DB row taken over, kernel
+lock still held by the resumed owner — is exactly the two-publisher
+window the deviation refuses to create by stale takeover, and the
+reason the kernel lock, not the heartbeat, is the exclusivity
+mechanism. A dead process never resumes: if the owner was dead, there
+is no resumed process to detect anything; the "resumed owner" in the
+tests and in the revised acceptance test below is always a process that
+was SUSPENDED (alive, not scheduling) and later runs again.
+
 ## Proposed revised acceptance test
 
 Replaces the literal R2-001 resumed-owner test (suspend → takeover →
@@ -119,15 +155,21 @@ while suspended, detection on resume".
    (Covered: `test/integration/os-lock.test.ts`, "SIGKILL releases the
    lock immediately".)
 3. **A resumed owner that lost the DB epoch cannot publish.** Where
-   ownership _did_ move in the shared-DB layer (takeover after the row
-   went stale because the owner was dead, not merely suspended), the
-   resumed process's next heartbeat / pre-dispatch verification fails on
-   the epoch mismatch, it marks ownership lost, logs both epochs, and
-   dispatches nothing. (Covered:
-   `test/recovery/race-window.test.ts`, both tests — "dispatch aborted
-   when ownership moved between verify and send" and "resumed process
-   that slept past the stale threshold must not dispatch on a
-   pre-suspension heartbeat".)
+   ownership _did_ move in the shared-DB layer — takeover after the row
+   went stale because the owner stopped heartbeating (dead OR
+   suspended) — then, if the owner was merely suspended and later
+   resumes, its next heartbeat fails on the epoch mismatch, it marks
+   ownership lost, logs both epochs, and dispatches nothing. (A dead
+   owner never resumes, so this leg only ever applies to a suspended
+   owner that comes back.) The fencing itself is proven by simulated
+   tests, not by a real dispatcher: `test/recovery/race-window.test.ts`
+   drives `InstanceLock` directly with a fake claimed job and asserts
+   the abort / epoch-mismatch behaviour — "dispatch aborted when
+   ownership moved between verify and send" and "resumed process that
+   slept past the stale threshold must not dispatch on a pre-suspension
+   heartbeat". No Discord call happens in those tests; proving that the
+   future Phase 2 dispatcher performs the same pre-dispatch
+   verification is Phase 2 work, not claimed here.
 
 ## Owner decision required
 

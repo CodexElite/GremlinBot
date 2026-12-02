@@ -22,7 +22,7 @@ const STATUS: BotStatus = {
   lockEpoch: 1,
   lastDashboardUpdate: null,
   lastEventReceived: null,
-  lastBackup: null,
+  lastBackup: { state: 'never-run' },
 };
 
 function recordingLogger(): { logger: Logger; warns: unknown[][] } {

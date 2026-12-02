@@ -76,8 +76,17 @@ describe('log redaction (Spec §7)', () => {
     const logger = createLogger('trace', destination);
     logger.trace({ token_encryption_key: 'supersecretkey' }, 'trace with secret');
     logger.trace('TOKEN_ENCRYPTION_KEY=supersecretkey in text');
-    // Pino writes asynchronously; give the stream a tick to flush.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Pino writes asynchronously; wait for the flush instead of sleeping
+    // a fixed time and hoping it landed (same timing-flake class as the
+    // scheduler tests, P0-R23).
+    const deadline = Date.now() + 2000;
+    for (;;) {
+      if (chunks.join('').includes('[REDACTED]')) break;
+      if (Date.now() >= deadline) {
+        throw new Error('timed out waiting for trace output to flush');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     const output = chunks.join('');
     expect(output).not.toContain('supersecretkey');
     expect(output).toContain('[REDACTED]');

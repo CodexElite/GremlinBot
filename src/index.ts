@@ -12,7 +12,7 @@ import { migrate } from './db/migrations/index.js';
 import { AuditRepository } from './db/repositories/audit-repository.js';
 import { SettingsRepository } from './db/repositories/settings-repository.js';
 import { createDiscordClient, registerStatusCommand, type BotStatus } from './discord/client.js';
-import { readBackupStatus } from './core/backup.js';
+import { backupStatusDir, readBackupStatus } from './core/backup.js';
 
 /**
  * Phase 0 entry point — skeleton only (Spec §11).
@@ -141,10 +141,13 @@ async function main(): Promise<void> {
       lockEpoch: instanceLock?.ownershipEpoch ?? null,
       lastDashboardUpdate: null,
       lastEventReceived: null,
-      // P0-R21: the backup job's durable outcome, read fresh on each
-      // /status call. readBackupStatus never throws and returns null when
-      // no run has reported yet — /status reports "none yet", never a guess.
-      lastBackup: readBackupStatus(env.BACKUP_DIR),
+      // P0-R23: the backup job's durable outcome, read fresh on each
+      // /status call from the status file beside the database on the
+      // data volume — not from the backup directory, so a failed
+      // destination cannot leave /status showing a stale success.
+      // readBackupStatus never throws; never-run / corrupt / unavailable
+      // are reported as such, never as a success.
+      lastBackup: readBackupStatus(backupStatusDir(env.DATABASE_PATH)),
     });
 
     scheduler.register({
