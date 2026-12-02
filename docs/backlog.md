@@ -36,9 +36,13 @@ rewrite was requested. Spec v0.2 + Addendum R2 remain the technical baseline.
 Dashboard, schedule services/commands, Components V2 persistent dashboard,
 settings commands, privacy statement (docs/privacy.md), deletion procedures
 (F-2, F-3), dashboard edit serialization (F-5). Implementation plan:
-`docs/phase-1-plan.md` (traceability P1-01–P1-18, six-slice sequence,
-acceptance gate, testing strategy). Phase 1 report goes to independent
-review before Phase 2 starts.
+`docs/phase-1-plan.md` (traceability P1-01–P1-34, six-slice sequence,
+acceptance gate, testing strategy). Owner decisions 1–4 approved
+Dec 2, 2026 (anonymization, GitHub Pages privacy host, `/owner`
+purge-only, versioned fail-closed tombstone key); dashboard-uniqueness
+(P1-31, P1-32) and interrupted-purge recovery (P1-33, P1-34)
+clarifications added for final plan acceptance. Phase 1 report goes to
+independent review before Phase 2 starts.
 
 ## Phase 2 — NOT authorized
 
