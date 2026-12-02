@@ -108,8 +108,21 @@ function sameWallTime(
 }
 
 /**
- * Resolve a wall time on a local date to UTC epoch ms. Gap: the requested
- * time does not exist, so it shifts forward by the gap (shifted: true).
+ * Resolve a wall time on a local date to UTC epoch ms.
+ *
+ * A wall time can map to zero, one, or two UTC instants. The resolver
+ * enumerates the distinct UTC offsets in effect around the requested
+ * time (sampled ±48h, so both sides of any single DST transition are
+ * seen), builds one candidate per offset, keeps the candidates whose
+ * formatted wall time matches the request, and returns the EARLIEST
+ * (P1-R05). A fixed-point iteration cannot do this: for a fold whose
+ * transition falls before the guess instant, it converges on the
+ * second occurrence (Europe/London 2026-10-25 01:30 converged to
+ * 01:30 UTC instead of the first occurrence, 00:30 UTC).
+ *
+ * Gap: no candidate matches — the requested time does not exist — so
+ * it shifts forward by the gap (the spread between the sampled
+ * offsets) and the caller is told it shifted (shifted: true).
  * Fold: the first occurrence is returned.
  */
 export function resolveLocalTime(
@@ -122,27 +135,27 @@ export function resolveLocalTime(
 ): ResolvedLocalTime {
   const requested = { year, month, day, hour, minute };
   const guess = Date.UTC(year, month - 1, day, hour, minute);
-  // Fixed-point iteration: the offset at the guess instant (read as UTC)
-  // can be the pre-transition offset when the target instant is past a
-  // transition, so re-derive the candidate from its own offset until it
-  // stops moving. A normal or fold time converges; a gap time oscillates
-  // between the two offsets and never converges.
-  const seen = new Set<number>();
-  let candidate = guess - offsetMs(timeZone, guess);
-  seen.add(candidate);
-  for (let i = 0; i < 4; i++) {
-    const next = guess - offsetMs(timeZone, candidate);
-    if (next === candidate) break;
-    candidate = next;
-    seen.add(candidate);
+  // Distinct offsets near the requested time. The sameWallTime filter
+  // below discards any offset that does not actually produce this wall
+  // time, so sampling generously is safe; it only needs to include the
+  // offsets in effect on both sides of a nearby transition.
+  const offsets = new Set<number>();
+  for (const deltaHours of [-48, -24, -12, 0, 12, 24, 48]) {
+    offsets.add(offsetMs(timeZone, guess + deltaHours * 3600000));
   }
-  if (sameWallTime(partsInZone(candidate, timeZone), requested)) {
-    return { utcMs: candidate, shifted: false, shiftMinutes: 0 };
+  const matches = [...offsets]
+    .map((offset) => guess - offset)
+    .filter((candidate) => sameWallTime(partsInZone(candidate, timeZone), requested))
+    .sort((a, b) => a - b);
+  if (matches.length > 0) {
+    const earliest = matches[0];
+    if (earliest === undefined) {
+      throw new ValidationError(
+        `Cannot resolve ${year}-${month}-${day} ${hour}:${minute} in timezone "${timeZone}".`,
+      );
+    }
+    return { utcMs: earliest, shifted: false, shiftMinutes: 0 };
   }
-  // Gap: the requested wall time does not exist. The gap is the spread
-  // between the offsets of the oscillating candidates; shift the request
-  // forward by exactly that and resolve the shifted time.
-  const offsets = [...seen].map((instant) => offsetMs(timeZone, instant));
   const gapMinutes = Math.round((Math.max(...offsets) - Math.min(...offsets)) / 60000);
   if (gapMinutes <= 0) {
     throw new ValidationError(
@@ -249,29 +262,4 @@ export function weekKeyForLocalDate(
 export function weekKeyForInstant(utcMs: number, timeZone: string): string {
   const parts = partsInZone(utcMs, timeZone);
   return weekKeyForLocalDate(parts.year, parts.month, parts.day, parts.weekday);
-}
-
-/**
- * UTC bounds of the local week (Monday 00:00 to next Monday 00:00)
- * containing the given instant. Used by the one-instance-per-week rule.
- */
-export function weekBoundsUtcMs(
-  utcMs: number,
-  timeZone: string,
-): { startUtcMs: number; endUtcMs: number } {
-  const [wy, wm, wd] = weekKeyForInstant(utcMs, timeZone).split('-').map(Number);
-  if (wy === undefined || wm === undefined || wd === undefined) {
-    throw new ValidationError(`Cannot determine the local week of ${utcMs}.`);
-  }
-  const startUtcMs = resolveLocalTime(wy, wm, wd, 0, 0, timeZone).utcMs;
-  const endDate = new Date(Date.UTC(wy, wm - 1, wd) + 7 * 86400000);
-  const endUtcMs = resolveLocalTime(
-    endDate.getUTCFullYear(),
-    endDate.getUTCMonth() + 1,
-    endDate.getUTCDate(),
-    0,
-    0,
-    timeZone,
-  ).utcMs;
-  return { startUtcMs, endUtcMs };
 }

@@ -70,6 +70,57 @@ describe('resolveLocalTime', () => {
       shiftMinutes: 0,
     });
   });
+
+  it('resolves a positive-offset fold to the FIRST occurrence (P1-R05)', () => {
+    // Europe/London 2026-10-25 01:30 occurs twice: 01:30 BST (00:30 UTC)
+    // is first, 01:30 GMT (01:30 UTC) second. The old fixed-point
+    // resolver converged on the second occurrence; enumeration must
+    // return the earliest.
+    expect(resolveLocalTime(2026, 10, 25, 1, 30, 'Europe/London')).toEqual({
+      utcMs: Date.UTC(2026, 9, 25, 0, 30),
+      shifted: false,
+      shiftMinutes: 0,
+    });
+  });
+
+  it('shifts a positive-offset gap time forward by the gap (P1-R05)', () => {
+    // Europe/London 2026-03-29 01:30 does not exist (01:00 GMT → 02:00 BST).
+    expect(resolveLocalTime(2026, 3, 29, 1, 30, 'Europe/London')).toEqual({
+      utcMs: Date.UTC(2026, 2, 29, 1, 30), // 02:30 BST
+      shifted: true,
+      shiftMinutes: 60,
+    });
+  });
+
+  it('resolves a non-hour fold to the FIRST occurrence (P1-R05)', () => {
+    // Australia/Lord_Howe 2026-04-05 01:45 occurs twice: 01:45 LHDT
+    // (+11:00, 14:45 UTC Apr 4) first, 01:45 LHST (+10:30, 15:15 UTC)
+    // second. DST shifts by 30 minutes there.
+    expect(resolveLocalTime(2026, 4, 5, 1, 45, 'Australia/Lord_Howe')).toEqual({
+      utcMs: Date.UTC(2026, 3, 4, 14, 45),
+      shifted: false,
+      shiftMinutes: 0,
+    });
+  });
+
+  it('shifts a non-hour gap time forward by the 30-minute gap (P1-R05)', () => {
+    // Australia/Lord_Howe 2026-10-04 02:15 does not exist (02:00 LHST
+    // +10:30 → 02:30 LHDT +11:00).
+    expect(resolveLocalTime(2026, 10, 4, 2, 15, 'Australia/Lord_Howe')).toEqual({
+      utcMs: Date.UTC(2026, 9, 3, 15, 45), // 02:45 LHDT
+      shifted: true,
+      shiftMinutes: 30,
+    });
+  });
+
+  it('resolves a fixed non-hour offset (P1-R05)', () => {
+    // Asia/Kathmandu is UTC+05:45 year-round (no DST).
+    expect(resolveLocalTime(2026, 1, 15, 19, 0, 'Asia/Kathmandu')).toEqual({
+      utcMs: Date.UTC(2026, 0, 15, 13, 15),
+      shifted: false,
+      shiftMinutes: 0,
+    });
+  });
 });
 
 describe('nextOccurrence', () => {

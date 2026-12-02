@@ -123,6 +123,79 @@ describe('ScheduleService (Slice 1)', () => {
     });
   });
 
+  describe('authorization order + malformed actors (P1-R07)', () => {
+    it('an invalid request from an unauthorized actor is denied, not validated', () => {
+      // Authorization runs BEFORE input validation: the denial must be
+      // audited even though the input is also invalid.
+      expect(() =>
+        service.createSlot({ weekday: 7, localTime: '25:00', title: '' }, MEMBER),
+      ).toThrow(NotAuthorizedError);
+      expect(countAudit(db, 'schedule.denied')).toBe(1);
+      expect(service.listSlots()).toHaveLength(0);
+      expect(() => service.addInstance({ startUtcMs: -1, title: '' }, MEMBER)).toThrow(
+        NotAuthorizedError,
+      );
+      expect(() => service.moveInstance(1, { newStartUtcMs: -1 }, MEMBER)).toThrow(
+        NotAuthorizedError,
+      );
+      expect(() => service.createRestDay(1, { localDate: 'not-a-date' }, MEMBER)).toThrow(
+        NotAuthorizedError,
+      );
+      expect(countAudit(db, 'schedule.denied')).toBe(4);
+    });
+
+    it('a valid actor with invalid input still gets a validation error', () => {
+      expect(() =>
+        service.createSlot({ weekday: 7, localTime: '19:00', title: 'X' }, OWNER),
+      ).toThrow(ValidationError);
+      expect(countAudit(db, 'schedule.denied')).toBe(0);
+    });
+
+    it('absent and malformed actors are denied safely and audited privacy-safely', () => {
+      const badActors: unknown[] = [
+        undefined,
+        null,
+        {},
+        { id: FIXTURES.memberId },
+        { id: FIXTURES.memberId, tier: 'superuser' },
+        { tier: 'moderator' },
+        'moderator',
+        42,
+      ];
+      for (const badActor of badActors) {
+        expect(() =>
+          service.createSlot({ weekday: 1, localTime: '19:00', title: 'X' }, badActor),
+        ).toThrow(NotAuthorizedError);
+      }
+      expect(countAudit(db, 'schedule.denied')).toBe(badActors.length);
+      expect(service.listSlots()).toHaveLength(0);
+      const deniedActorIds = db
+        .prepare("SELECT actor_id FROM audit_log WHERE action = 'schedule.denied' ORDER BY id")
+        .all() as { actor_id: string }[];
+      expect(deniedActorIds.map((row) => row.actor_id)).toEqual([
+        'unknown',
+        'unknown',
+        'unknown',
+        FIXTURES.memberId,
+        FIXTURES.memberId,
+        'unknown',
+        'unknown',
+        'unknown',
+      ]);
+      // No denial detail ever contains the malformed value itself.
+      const details = db
+        .prepare("SELECT detail FROM audit_log WHERE action = 'schedule.denied'")
+        .all() as { detail: string }[];
+      expect(details.every((row) => !row.detail.includes('superuser'))).toBe(true);
+    });
+
+    it('materialization stays a system job with no actor', () => {
+      service.createSlot({ weekday: 1, localTime: '19:00', title: 'Monday Stream' }, OWNER);
+      expect(service.materialize().created).toBe(4);
+      expect(countAudit(db, 'schedule.denied')).toBe(0);
+    });
+  });
+
   describe('materialization (P1-05)', () => {
     it('materializes Mon/Wed/Fri 19:00 EST four weeks ahead (12 instances)', () => {
       createMonWedFriSlots();
@@ -154,9 +227,57 @@ describe('ScheduleService (Slice 1)', () => {
       service.materialize();
       nowMs += 28 * 86400000; // Mon 2027-01-04 12:00 EST
       const result = service.materialize();
-      // The Jan 4 week was already covered; the next 4 weeks are new.
+      // The first run covered Dec 7–Jan 1; the next 4 weeks are new.
       expect(result.created).toBe(12);
       expect(service.listUpcoming(MON_DEC_7_NOON_EST, nowMs + 28 * 86400000)).toHaveLength(24);
+    });
+
+    it('horizon is a fixed UTC instant: a DST-boundary occurrence waits for the next run (Issue #7)', () => {
+      // Now is Sun Mar 8, 2026 01:00 EST — one hour before the gap.
+      // Horizon is Apr 5 06:00 UTC; the Apr 5 02:30 EDT occurrence
+      // (06:30 UTC) falls 30 minutes outside it, so it is not created
+      // yet — and the next day’s rolling run picks it up.
+      nowMs = Date.UTC(2026, 2, 8, 6, 0);
+      service.createSlot({ weekday: 0, localTime: '02:30', title: 'Sunday Early' }, OWNER);
+      expect(service.materialize().created).toBe(4); // Mar 8 (shifted), 15, 22, 29
+      nowMs += 86400000;
+      expect(service.materialize().created).toBe(1); // Apr 5
+      const apr5 = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .find((i) => i.scheduled_start_utc === Date.UTC(2026, 3, 5, 6, 30));
+      expect(apr5).toBeDefined();
+      expect(apr5?.note).toBeNull(); // not a gap day; no DST shift recorded
+    });
+
+    it('collision policy: live instances collide, cancelled ones do not, rest days do (Issue #7)', () => {
+      createMonWedFriSlots();
+      service.materialize();
+      const monday = service.listUpcoming(nowMs, nowMs + 28 * 86400000)[0];
+      // A live instance at the same instant collides.
+      expect(() =>
+        service.addInstance({ startUtcMs: monday.scheduled_start_utc, title: 'Clash' }, OWNER),
+      ).toThrow(ValidationError);
+      // Cancelling it frees the instant.
+      service.cancelInstance(monday.id, OWNER);
+      const added = service.addInstance(
+        { startUtcMs: monday.scheduled_start_utc, title: 'Replacement' },
+        OWNER,
+      );
+      expect(added.origin).toBe('additional');
+      // A rest day is a deliberate no-stream marker: it collides rather
+      // than being silently overridden.
+      const wednesdaySlot = service.listSlots().find((s) => s.weekday === 3);
+      const rest = service.createRestDay(
+        wednesdaySlot?.id ?? 0,
+        { localDate: '2026-12-09' },
+        OWNER,
+      );
+      expect(() =>
+        service.addInstance(
+          { startUtcMs: rest.scheduled_start_utc, title: 'Onto rest day' },
+          OWNER,
+        ),
+      ).toThrow(ValidationError);
     });
   });
 
@@ -361,6 +482,119 @@ describe('ScheduleService (Slice 1)', () => {
       new SettingsRepository(db).upsert('timezone', 'Not/AZone', FIXTURES.ownerId);
       expect(() => service.getTimezone()).toThrow(ValidationError);
       expect(() => service.materialize()).toThrow(ValidationError);
+    });
+  });
+
+  describe('occurrence identity (P1-R06)', () => {
+    it('a cross-week move does not suppress the destination week’s regular occurrence', () => {
+      service.createSlot({ weekday: 0, localTime: '19:00', title: 'Sunday Stream' }, OWNER);
+      service.materialize();
+      const jan3 = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .find((i) => i.scheduled_start_utc === Date.UTC(2027, 0, 4, 0, 0));
+      expect(jan3).toBeDefined();
+      // Move the Jan 3 broadcast to Monday Jan 11 — into the week whose
+      // regular occurrence is Sunday Jan 17.
+      service.moveInstance(jan3?.id ?? 0, { newStartUtcMs: Date.UTC(2027, 0, 12, 0, 0) }, OWNER);
+      nowMs = Date.UTC(2027, 0, 4, 17, 0); // Mon Jan 4 12:00 EST
+      const result = service.materialize();
+      expect(result.created).toBe(4); // Jan 10, 17, 24, 31
+      const upcoming = service.listUpcoming(nowMs, nowMs + 28 * 86400000);
+      const jan17 = upcoming.find((i) => i.scheduled_start_utc === Date.UTC(2027, 0, 18, 0, 0));
+      expect(jan17?.origin).toBe('recurring');
+      expect(jan17?.status).toBe('scheduled');
+      expect(
+        upcoming.find((i) => i.scheduled_start_utc === Date.UTC(2027, 0, 12, 0, 0))?.origin,
+      ).toBe('moved');
+    });
+
+    it('chained moves keep lineage and never suppress later regular occurrences', () => {
+      service.createSlot({ weekday: 0, localTime: '19:00', title: 'Sunday Stream' }, OWNER);
+      service.materialize();
+      const jan3 = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .find((i) => i.scheduled_start_utc === Date.UTC(2027, 0, 4, 0, 0));
+      const first = service.moveInstance(
+        jan3?.id ?? 0,
+        { newStartUtcMs: Date.UTC(2027, 0, 12, 0, 0) },
+        OWNER,
+      ).moved;
+      const second = service.moveInstance(
+        first.id,
+        { newStartUtcMs: Date.UTC(2027, 0, 19, 0, 0) },
+        OWNER,
+      ).moved;
+      const third = service.moveInstance(
+        second.id,
+        { newStartUtcMs: Date.UTC(2027, 0, 26, 0, 0) },
+        OWNER,
+      ).moved;
+      expect(third.moved_from_instance_id).toBe(second.id);
+      expect(second.moved_from_instance_id).toBe(first.id);
+      expect(third.original_start_utc).toBe(Date.UTC(2027, 0, 4, 0, 0));
+      expect(service.getInstance(first.id)?.status).toBe('cancelled');
+      expect(service.getInstance(second.id)?.status).toBe('cancelled');
+      nowMs = Date.UTC(2027, 0, 4, 17, 0);
+      const result = service.materialize();
+      expect(result.created).toBe(4); // Jan 10, 17, 24, 31 — incl. Jan 31, whose week holds the live moved instance
+      const jan31 = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .find((i) => i.scheduled_start_utc === Date.UTC(2027, 1, 1, 0, 0));
+      expect(jan31?.origin).toBe('recurring');
+    });
+
+    it('a cancelled occurrence is not resurrected by a timezone change', () => {
+      service.createSlot({ weekday: 1, localTime: '19:00', title: 'Monday Stream' }, OWNER);
+      service.materialize();
+      const dec14 = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .find((i) => i.scheduled_start_utc === Date.UTC(2026, 11, 15, 0, 0));
+      service.cancelInstance(dec14?.id ?? 0, OWNER);
+      settings.set('timezone', 'America/Chicago', OWNER);
+      const result = service.materialize();
+      expect(result).toEqual({ created: 0, skipped: 4 });
+      const all = service.listUpcoming(nowMs, nowMs + 28 * 86400000);
+      expect(all).toHaveLength(3); // the cancelled Dec 14 stays cancelled
+      expect(
+        service
+          .listUpcoming(nowMs, nowMs + 28 * 86400000)
+          .find((i) => i.scheduled_start_utc === Date.UTC(2026, 11, 15, 1, 0)),
+      ).toBeUndefined(); // no resurrected Chicago-time copy
+    });
+
+    it('a rest day is not duplicated by a timezone change', () => {
+      service.createSlot({ weekday: 1, localTime: '19:00', title: 'Monday Stream' }, OWNER);
+      service.materialize();
+      const mondaySlot = service.listSlots().find((s) => s.weekday === 1);
+      const rest = service.createRestDay(mondaySlot?.id ?? 0, { localDate: '2026-12-14' }, OWNER);
+      settings.set('timezone', 'America/Chicago', OWNER);
+      const again = service.createRestDay(mondaySlot?.id ?? 0, { localDate: '2026-12-14' }, OWNER);
+      expect(again.id).toBe(rest.id);
+      const restInstances = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .filter((i) => i.status === 'rest');
+      expect(restInstances).toHaveLength(1);
+      expect(service.materialize()).toEqual({ created: 0, skipped: 4 });
+    });
+
+    it('a week-boundary shift does not resurrect a cancelled occurrence', () => {
+      service.createSlot({ weekday: 0, localTime: '19:00', title: 'Sunday Stream' }, OWNER);
+      service.materialize();
+      const dec13 = service
+        .listUpcoming(nowMs, nowMs + 28 * 86400000)
+        .find((i) => i.scheduled_start_utc === Date.UTC(2026, 11, 14, 0, 0));
+      service.cancelInstance(dec13?.id ?? 0, OWNER);
+      // In Pacific/Auckland the cancelled instance (Dec 14 00:00 UTC) is
+      // Monday Dec 14 13:00 NZDT — a different local week than the
+      // New York Sunday Dec 13 it was created for.
+      settings.set('timezone', 'Pacific/Auckland', OWNER);
+      const result = service.materialize();
+      expect(result).toEqual({ created: 0, skipped: 4 });
+      const all = service.listUpcoming(nowMs, nowMs + 28 * 86400000);
+      expect(all).toHaveLength(3);
+      expect(
+        all.find((i) => i.scheduled_start_utc === Date.UTC(2026, 11, 13, 6, 0)),
+      ).toBeUndefined(); // no Auckland-time copy of the cancelled Dec 13
     });
   });
 

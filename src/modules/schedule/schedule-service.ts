@@ -19,7 +19,6 @@ import {
   nextOccurrence,
   parseLocalTime,
   resolveLocalTime,
-  weekBoundsUtcMs,
   weekKeyForInstant,
 } from './local-time.js';
 import {
@@ -64,6 +63,13 @@ export interface MaterializationResult {
 const MATERIALIZATION_WEEKS = 4;
 const DAY_MS = 86400000;
 const WEEK_MS = 7 * DAY_MS;
+/**
+ * Occurrence-identity match window (P1-R06): the same recurring
+ * occurrence under a timezone change can sit up to the spread between
+ * IANA offsets (26h) from its recalculated start, while adjacent
+ * occurrences are ~7 days apart. 72h sits safely between the two.
+ */
+const OCCURRENCE_MATCH_WINDOW_MS = 72 * 60 * 60 * 1000;
 
 /** Note recorded on an instance whose wall time was shifted for DST (P1-29). */
 function dstShiftNote(localTime: string, shiftMinutes: number, date: string): string {
@@ -105,17 +111,32 @@ export class ScheduleService {
     return parseTimeZone(stored);
   }
 
-  private requireModerator(actor: ScheduleActor, operation: string): void {
-    if (actor.tier === 'owner' || actor.tier === 'moderator') return;
+  /**
+   * Service-layer authorization (P1-28, P1-R07). The actor is validated
+   * at runtime, not trusted from the type: a missing, null, or malformed
+   * actor (no string id, no recognised tier) is denied, never
+   * dereferenced. The denial audit is privacy-safe — it records the
+   * actor ID only when it is a string, otherwise 'unknown', plus the
+   * operation and timestamp; the malformed value itself is never
+   * logged. On success this narrows the actor for the caller.
+   */
+  private requireModerator(actor: unknown, operation: string): asserts actor is ScheduleActor {
+    // An actor is usable only with BOTH a string id (every mutation is
+    // audited under it) and a recognised tier. A valid tier with no id
+    // is still malformed — it would pass the tier check and then fail
+    // the audit insert — so it is denied here.
+    const hasId =
+      typeof actor === 'object' && actor !== null && 'id' in actor && typeof actor.id === 'string';
+    const actorId = hasId ? (actor as { id: string }).id : 'unknown';
+    const tier =
+      typeof actor === 'object' && actor !== null && 'tier' in actor ? actor.tier : undefined;
+    if (hasId && (tier === 'owner' || tier === 'moderator')) return;
     this.deps.audit.record({
-      actorId: actor.id,
+      actorId,
       action: 'schedule.denied',
       detail: { operation, at: new Date(this.deps.clock.now()).toISOString() },
     });
-    this.deps.logger.warn(
-      { actorId: actor.id, operation },
-      'schedule operation denied: insufficient tier',
-    );
+    this.deps.logger.warn({ actorId, operation }, 'schedule operation denied: insufficient tier');
     throw new NotAuthorizedError('Schedule commands require a moderator or the owner.');
   }
 
@@ -125,9 +146,9 @@ export class ScheduleService {
 
   // ---- Templates ----
 
-  createSlot(input: unknown, actor: ScheduleActor): ScheduleSlotRow {
-    const parsed = parseCreateSlot(input);
+  createSlot(input: unknown, actor: unknown): ScheduleSlotRow {
     this.requireModerator(actor, 'schedule.slot.create');
+    const parsed = parseCreateSlot(input);
     const now = this.deps.clock.now();
     const id = this.inTransaction(() => {
       const slotId = this.deps.slots.create(
@@ -171,7 +192,7 @@ export class ScheduleService {
    * them would be a surprise; a moderator cancels them individually.
    * Materialization skips disabled slots, so no new instances appear.
    */
-  disableSlot(slotId: number, actor: ScheduleActor): ScheduleSlotRow {
+  disableSlot(slotId: number, actor: unknown): ScheduleSlotRow {
     this.requireModerator(actor, 'schedule.slot.disable');
     const slot = this.deps.slots.getById(slotId);
     if (slot === undefined) throw new ValidationError(`No schedule slot with id ${slotId}.`);
@@ -201,6 +222,14 @@ export class ScheduleService {
   materialize(): MaterializationResult {
     const now = this.deps.clock.now();
     const timeZone = this.getTimezone();
+    // Horizon policy (reviewed against the plan, Issue #7): the horizon
+    // is a fixed UTC instant, now + 28×24h. Across a DST transition the
+    // window in local terms is 28 days ± 1 hour, so an occurrence within
+    // an hour of the boundary can fall outside until the next rolling
+    // run picks it up (the daily job self-heals within a day). The
+    // horizon is a bound, not a promise that every occurrence within 28
+    // local days exists at all times. This is the plan's "4 weeks
+    // ahead" read as a UTC bound; it is not silently changed.
     const horizon = now + MATERIALIZATION_WEEKS * WEEK_MS;
     let created = 0;
     let skipped = 0;
@@ -211,7 +240,7 @@ export class ScheduleService {
           const occ = nextOccurrence(slot.weekday, slot.local_time, timeZone, cursor);
           if (occ.utcMs >= horizon) break;
           cursor = occ.utcMs;
-          if (this.weekAlreadyCovered(slot.id, occ.utcMs, timeZone)) {
+          if (this.weekAlreadyCovered(slot.id, occ.utcMs)) {
             skipped += 1;
             continue;
           }
@@ -253,23 +282,33 @@ export class ScheduleService {
   }
 
   /**
-   * One instance per slot per calendar week in the guild timezone
-   * (P1-29): true when a non-cancelled instance already exists for this
-   * slot in the local week containing the occurrence. This is what makes
-   * a timezone change safe — a week already covered never gains a
-   * second instance at a different UTC instant.
+   * One instance per slot per occurrence (P1-29, P1-R06): true when the
+   * recurring instance for this occurrence already exists — matched by
+   * occurrence identity, not by the local week of its start. The match
+   * is origin 'recurring' within the identity window around the
+   * recalculated start, in ANY status: a cancelled occurrence stays
+   * cancelled (a timezone change must not resurrect it) and a rest
+   * occurrence stays rest. A moved instance never counts — its
+   * destination week keeps its own regular occurrence; the moved
+   * broadcast belongs to its originating week, represented here by its
+   * cancelled original, which the window match finds. Matching by the
+   * local week of the start was wrong both ways: a moved instance
+   * suppressed its destination week, and a cancelled instance lost
+   * coverage when a timezone change moved its start across a week
+   * boundary.
    */
-  private weekAlreadyCovered(slotId: number, occUtcMs: number, timeZone: string): boolean {
-    const { startUtcMs, endUtcMs } = weekBoundsUtcMs(occUtcMs, timeZone);
-    const existing = this.deps.instances.listBySlotInRange(slotId, startUtcMs, endUtcMs);
-    return existing.some((row) => row.status !== 'cancelled');
+  private weekAlreadyCovered(slotId: number, occUtcMs: number): boolean {
+    return (
+      this.deps.instances.findRecurringNear(slotId, occUtcMs, OCCURRENCE_MATCH_WINDOW_MS) !==
+      undefined
+    );
   }
 
   // ---- Instances ----
 
-  addInstance(input: unknown, actor: ScheduleActor): ScheduleInstanceRow {
-    const parsed = parseAddInstance(input);
+  addInstance(input: unknown, actor: unknown): ScheduleInstanceRow {
     this.requireModerator(actor, 'schedule.instance.add');
+    const parsed = parseAddInstance(input);
     const now = this.deps.clock.now();
     if (parsed.startUtcMs <= now) {
       throw new ValidationError('A new broadcast must start in the future.');
@@ -309,10 +348,10 @@ export class ScheduleService {
   moveInstance(
     instanceId: number,
     input: unknown,
-    actor: ScheduleActor,
+    actor: unknown,
   ): { original: ScheduleInstanceRow; moved: ScheduleInstanceRow } {
-    const parsed = parseMoveInstance(input);
     this.requireModerator(actor, 'schedule.instance.move');
+    const parsed = parseMoveInstance(input);
     const original = this.requireMovableInstance(instanceId);
     const now = this.deps.clock.now();
     if (parsed.newStartUtcMs <= now) {
@@ -328,7 +367,10 @@ export class ScheduleService {
           slotId: original.slot_id,
           origin: 'moved',
           startUtcMs: parsed.newStartUtcMs,
-          originalStartUtcMs: original.scheduled_start_utc,
+          // Chained moves keep the ROOT original's start: an instance
+          // that was itself moved already carries it; a first move uses
+          // the instance's own start (P1-R06 lineage).
+          originalStartUtcMs: original.original_start_utc ?? original.scheduled_start_utc,
           movedFromInstanceId: original.id,
           title: original.title,
           category: original.category,
@@ -356,22 +398,22 @@ export class ScheduleService {
     };
   }
 
-  setTentative(instanceId: number, actor: ScheduleActor): ScheduleInstanceRow {
+  setTentative(instanceId: number, actor: unknown): ScheduleInstanceRow {
     return this.setInstanceStatus(instanceId, 'tentative', actor, 'schedule.instance.tentative');
   }
 
-  setRest(instanceId: number, actor: ScheduleActor): ScheduleInstanceRow {
+  setRest(instanceId: number, actor: unknown): ScheduleInstanceRow {
     return this.setInstanceStatus(instanceId, 'rest', actor, 'schedule.instance.rest');
   }
 
-  cancelInstance(instanceId: number, actor: ScheduleActor): ScheduleInstanceRow {
+  cancelInstance(instanceId: number, actor: unknown): ScheduleInstanceRow {
     return this.setInstanceStatus(instanceId, 'cancelled', actor, 'schedule.instance.cancelled');
   }
 
   private setInstanceStatus(
     instanceId: number,
     status: 'tentative' | 'rest' | 'cancelled',
-    actor: ScheduleActor,
+    actor: unknown,
     action: string,
   ): ScheduleInstanceRow {
     this.requireModerator(actor, action);
@@ -412,9 +454,9 @@ export class ScheduleService {
    * instance is marked rest instead. The date must fall on the slot's
    * weekday.
    */
-  createRestDay(slotId: number, input: unknown, actor: ScheduleActor): ScheduleInstanceRow {
-    const parsed = parseRestDay(input);
+  createRestDay(slotId: number, input: unknown, actor: unknown): ScheduleInstanceRow {
     this.requireModerator(actor, 'schedule.rest_day.create');
+    const parsed = parseRestDay(input);
     const slot = this.deps.slots.getById(slotId);
     if (slot === undefined) throw new ValidationError(`No schedule slot with id ${slotId}.`);
     if (slot.active === 0) {
@@ -450,7 +492,15 @@ export class ScheduleService {
     if (resolved.utcMs <= now) {
       throw new ValidationError('A rest day must be in the future.');
     }
-    const existing = this.deps.instances.findBySlotAndStart(slotId, resolved.utcMs);
+    // Occurrence identity (P1-R06): an existing rest/scheduled instance
+    // for this occurrence is found by the window match even after a
+    // timezone change moved its UTC start, so a rest day is never
+    // created twice for one occurrence.
+    const existing = this.deps.instances.findRecurringNear(
+      slotId,
+      resolved.utcMs,
+      OCCURRENCE_MATCH_WINDOW_MS,
+    );
     // A DST shift is always recorded, even when the moderator also wrote
     // a note (P1-29): the shift is appended, never silently dropped.
     const dstNote = resolved.shifted

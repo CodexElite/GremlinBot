@@ -99,20 +99,33 @@ export class ScheduleInstancesRepository {
       | undefined;
   }
 
-  findBySlotAndStart(slotId: number, startUtcMs: number): ScheduleInstanceRow | undefined {
-    return this.db
-      .prepare('SELECT * FROM schedule_instances WHERE slot_id = ? AND scheduled_start_utc = ?')
-      .get(slotId, startUtcMs) as ScheduleInstanceRow | undefined;
-  }
-
-  listBySlotInRange(slotId: number, fromUtcMs: number, toUtcMs: number): ScheduleInstanceRow[] {
+  /**
+   * Occurrence identity (P1-R06): the recurring instance for a slot near
+   * a given instant, closest first. Origin 'recurring' only, start
+   * within ±windowMs. A timezone change can move the same occurrence's
+   * UTC start by up to the spread between IANA offsets (26h); adjacent
+   * occurrences are ~7 days apart, so a 72h window identifies the same
+   * occurrence without ever matching a neighbouring week. Any status
+   * counts — a cancelled occurrence stays cancelled, a rest occurrence
+   * stays rest. Moved and additional instances never match: a moved
+   * broadcast belongs to its originating week (via its cancelled
+   * original, which this finds), not its destination week.
+   */
+  findRecurringNear(
+    slotId: number,
+    startUtcMs: number,
+    windowMs: number,
+  ): ScheduleInstanceRow | undefined {
     return this.db
       .prepare(
         `SELECT * FROM schedule_instances
-         WHERE slot_id = ? AND scheduled_start_utc >= ? AND scheduled_start_utc < ?
-         ORDER BY scheduled_start_utc`,
+         WHERE slot_id = ? AND origin = 'recurring'
+           AND scheduled_start_utc >= ? AND scheduled_start_utc <= ?
+         ORDER BY ABS(scheduled_start_utc - ?) ASC LIMIT 1`,
       )
-      .all(slotId, fromUtcMs, toUtcMs) as ScheduleInstanceRow[];
+      .get(slotId, startUtcMs - windowMs, startUtcMs + windowMs, startUtcMs) as
+      | ScheduleInstanceRow
+      | undefined;
   }
 
   listBySlot(slotId: number): ScheduleInstanceRow[] {
