@@ -1,11 +1,12 @@
 # Kernel Publisher Lock — Deviation from R2-001 (P0-R22)
 
-**Status: documented deviation, awaiting Product Owner decision.**
-This document records the deliberate difference between what Addendum R2
-§A1 (R2-001) literally requires and what the Phase 0 implementation
-(P0-R19) does, why the difference exists, what it costs, and the revised
-acceptance test proposed in its place. The kernel lock is NOT weakened to
-satisfy the old test literally.
+**Status: APPROVED by the Product Owner, Dec 2, 2026.** The kernel-flock
+behaviour below stands, and the revised acceptance test replaces the
+literal R2-001 resumed-owner test. This document records the deliberate
+difference between what Addendum R2 §A1 (R2-001) literally requires and
+what the Phase 0 implementation (P0-R19) does, why the difference
+exists, what it costs, and the revised acceptance test proposed in its
+place. The kernel lock is NOT weakened to satisfy the old test literally.
 
 ## What R2-001 literally requires
 
@@ -130,10 +131,10 @@ while suspended, detection on resume".
 
 ## Owner decision required
 
-- **Approve the deviation:** the kernel-flock behaviour above stands,
-  the revised acceptance test replaces the literal R2-001 resumed-owner
-  test, and the acceptance matrix is updated to record the deviation as
-  accepted.
+- **Approve the deviation (APPROVED, Dec 2, 2026):** the kernel-flock
+  behaviour above stands, the revised acceptance test replaces the
+  literal R2-001 resumed-owner test, and the acceptance matrix is
+  updated to record the deviation as accepted.
 - **Reject the deviation:** Phase 0 must be reworked to implement
   literal stale takeover, accepting the two-publisher window and
   re-opening the Issue 3 ownership-window problem. This is not

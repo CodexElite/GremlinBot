@@ -193,8 +193,8 @@ said "two" while listing three):
   shared stable inode assumption, and a proposed revised acceptance
   test. The lock is not weakened to satisfy the old test literally.
   This is a deviation from the addendum's letter, not from its intent
-  (at most one publisher), and it needs the Product Owner's explicit
-  approval.
+  (at most one publisher). **Approved by the Product Owner, Dec 2,
+  2026.**
 
 ## Corrective actions — Independent Technical Review, Nov 30, 2026
 
@@ -639,8 +639,8 @@ workflow files changed in this round.
   acceptance test (paused owner denies contender; death permits
   acquisition; resumed owner cannot publish after epoch loss), each
   leg already covered by existing tests. DB epoch fencing is retained
-  unchanged. **Owner approval is required for the deviation; the lock
-  is not weakened to satisfy the old test literally.**
+  unchanged. **Owner approval: APPROVED by the Product Owner, Dec 2,
+  2026.** The lock is not weakened to satisfy the old test literally.
 
 **Corrective-action verification (developer-reported, run locally
 Dec 2, 2026):** `npm test` — 13 test files, 106 tests, 106 passed
@@ -656,8 +656,8 @@ after push.
 
 **Outstanding verification (reviewer / Product Owner):**
 
-- Owner decision on the P0-R22 kernel-lock deviation (approve the
-  deviation and the revised acceptance test, or direct a rework).
+- ~~Owner decision on the P0-R22 kernel-lock deviation~~ — **Approved
+  Dec 2, 2026** (deviation and revised acceptance test accepted).
 - Independent source-level review of the corrective package —
   sanitized source archive to be submitted with this report (see the
   corrective-action summary).
