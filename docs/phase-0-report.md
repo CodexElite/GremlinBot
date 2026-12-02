@@ -649,9 +649,10 @@ Dec 2, 2026):** `npm test` — 13 test files, 106 tests, 106 passed
 `npm audit` could not be run in this environment (sandbox registry
 returns 403 `policy_denied`); the audit gate is observed in CI instead.
 
-**Corrective commit:** (to be recorded after push). No workflow files
-were changed in this round; the CI run on that commit is to be
-confirmed after push.
+**Corrective commit:** `d36a539` (GitHub main, full SHA
+`d36a539a908449c57bcfb334aa112323bad9dd37`). No workflow files were
+changed in this round; the CI run on that commit is to be confirmed
+after push.
 
 **Outstanding verification (reviewer / Product Owner):**
 
