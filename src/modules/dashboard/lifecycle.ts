@@ -81,6 +81,9 @@ import {
  *   so a stale process cannot persist a message ID it no longer owns.
  */
 
+/** An actor for a mutating lifecycle operation (changeChannel,
+ * rebuild). Validated at runtime by `requireModerator` — never
+ * trusted from the type alone. */
 export interface DashboardActor {
   id: string;
   tier: ActorTier;
@@ -93,8 +96,16 @@ export interface DashboardScheduleRead {
   listUpcoming(fromUtcMs: number, toUtcMs: number): ScheduleInstanceRow[];
 }
 
+/** What one lifecycle cycle did to the live dashboard message. */
 export type DashboardAction = 'created' | 'edited' | 'adopted' | 'no-op';
 
+/** Outcome of one lifecycle cycle. `delivered` means the live
+ * message now matches the intended payload (including `no-op`, where
+ * it already did). `needs-review` means the cycle could not finish
+ * safely — `reason` is a stable code, and the dashboard state is
+ * unchanged or explicitly retained. `not-configured` means no
+ * dashboard channel is set. `diagnostics` is present only when the
+ * render dropped an invalid optional link. */
 export interface EnsureResult {
   outcome: 'delivered' | 'needs-review' | 'not-configured';
   action?: DashboardAction;
@@ -105,6 +116,12 @@ export interface EnsureResult {
   diagnostics?: LinkDiagnostic[];
 }
 
+/** Outcome of a channel change. `changed` means the old message was
+ * confirmed deleted (or authoritatively absent), the setting moved,
+ * and the dashboard was delivered in the new channel. `no-op` means
+ * the dashboard was already in the requested channel. `needs-review`
+ * means the move stopped safely — the setting is unchanged and the
+ * old dashboard stays active. */
 export interface ChangeChannelResult {
   outcome: 'changed' | 'no-op' | 'needs-review';
   messageId?: string;
@@ -112,6 +129,10 @@ export interface ChangeChannelResult {
   diagnostics?: LinkDiagnostic[];
 }
 
+/** Dependencies for the dashboard lifecycle. The lifecycle owns no
+ * timers and no executor — the dispatcher serializes calls into it
+ * and gates them on readiness; the lifecycle owns the Discord calls,
+ * the epoch fencing, and the durable dashboard state. */
 export interface DashboardLifecycleDeps {
   dashboardState: DashboardStateRepository;
   audit: AuditRepository;
@@ -158,6 +179,17 @@ const REBUILD_BARRIER_REASON = 'rebuild-delete-in-progress';
 const CHANGE_CHANNEL_BARRIER_REASON = 'change-channel-delete-in-progress';
 const CREATE_BARRIER_REASON = 'create-in-progress';
 
+/**
+ * The dashboard lifecycle (see the module header for the safety
+ * invariants: epoch fencing, identity validation, confirmed
+ * deletion before replacement, bounded recovery, fetched-hash
+ * ambiguity handling, create nonces, and the durable review gate).
+ * Public entry points are `ensureDashboard` (one render cycle),
+ * `reattach` (startup), `changeChannel`, and `rebuild`; every
+ * outbound Discord call is preceded immediately by an epoch
+ * verification, and ownership loss throws `LockLostError` for the
+ * dispatcher to turn into the terminal loss path.
+ */
 export class DashboardLifecycle {
   constructor(private readonly deps: DashboardLifecycleDeps) {}
 
@@ -205,6 +237,11 @@ export class DashboardLifecycle {
     throw new NotAuthorizedError('Dashboard commands require a moderator or the owner.');
   }
 
+  /**
+   * Build a needs-review outcome and audit + log it (actor 'system').
+   * `detail` is audit-safe by construction — callers pass reason
+   * codes and IDs, never raw error messages or secret values.
+   */
   private needsReview(reason: string, detail: Record<string, unknown> = {}): EnsureResult {
     const at = new Date(this.deps.clock.now()).toISOString();
     this.deps.audit.record({
@@ -247,6 +284,11 @@ export class DashboardLifecycle {
     return result;
   }
 
+  /**
+   * Read the configured dashboard channel. A missing or blank setting
+   * is `not-configured`; a value that is not a Discord snowflake is
+   * `invalid-channel-id` (fail closed — never guess a channel).
+   */
   private configuredChannelId():
     | { ok: true; channelId: string }
     | { ok: false; reason: 'not-configured' | 'invalid-channel-id' } {
@@ -438,6 +480,13 @@ export class DashboardLifecycle {
     return this.ensureDashboard();
   }
 
+  /**
+   * Reattach to the stored dashboard message: fetch it, validate its
+   * identity, and either no-op (live hash matches), edit it in place,
+   * or recover when it is gone (authoritative absence) or in the
+   * wrong channel. `adminRetry` is threaded through to recovery so
+   * an admin operation's own barrier does not block its own create.
+   */
   private async reattachToStored(
     configuredChannelId: string,
     storedMessageId: string,
@@ -505,6 +554,13 @@ export class DashboardLifecycle {
     });
   }
 
+  /**
+   * Edit a known dashboard message in place. On 10008 the message
+   * vanished between fetch and edit — recover in the configured
+   * channel instead of guessing. Any other failure is ambiguous:
+   * park needs-review, never blindly retry (the next cycle compares
+   * the live hash to decide whether the edit applied).
+   */
   private async editInPlace(args: {
     actualChannelId: string;
     recoveryChannelId: string;
@@ -657,6 +713,14 @@ export class DashboardLifecycle {
     return { outcome: 'delivered', action: 'adopted', messageId: newest.id };
   }
 
+  /**
+   * Post a fresh dashboard message. The create barrier is recorded
+   * BEFORE the send (see `recordBarrier`), and a deterministic nonce
+   * with `enforce_nonce` is attached — so a retried send returns the
+   * original message instead of posting twice. A failed send parks
+   * needs-review; the next cycle's recovery search adopts the message
+   * if it actually landed.
+   */
   private async createFresh(
     channelId: string,
     built: BuiltDashboardPayload,

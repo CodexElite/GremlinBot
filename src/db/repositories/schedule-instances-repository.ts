@@ -1,8 +1,11 @@
 import type Database from 'better-sqlite3';
 
+/** Where a concrete broadcast came from. `recurring` is materialized from a template; `additional` is a one-off; `moved` is the replacement created when an original is moved (its `original_start_utc` is the root start, never the intermediate one). */
 export type InstanceOrigin = 'recurring' | 'additional' | 'moved';
+/** Lifecycle of a broadcast. `rest` is a deliberate no-stream marker and still collides with new instances; `cancelled` does not. */
 export type InstanceStatus = 'scheduled' | 'tentative' | 'cancelled' | 'rest' | 'completed';
 
+/** One row of `schedule_instances`: a concrete broadcast at a UTC instant. Times are UTC epoch ms; display converts to the guild timezone. */
 export interface ScheduleInstanceRow {
   id: number;
   slot_id: number | null;
@@ -19,6 +22,12 @@ export interface ScheduleInstanceRow {
   updated_at: number;
 }
 
+/**
+ * Fields for creating an instance. Only `slotId`, `origin`,
+ * `startUtcMs` and `title` are required; everything else defaults
+ * (`status` to `scheduled`, the rest to null). `originalStartUtcMs`
+ * and `movedFromInstanceId` are set only for `moved` instances.
+ */
 export interface NewScheduleInstance {
   slotId: number | null;
   origin: InstanceOrigin;
@@ -38,6 +47,7 @@ export interface NewScheduleInstance {
 export class ScheduleInstancesRepository {
   constructor(private readonly db: Database.Database) {}
 
+  /** Insert a new instance. Returns the new row id. The caller owns collision policy — this does not check for one (see `findLiveAt`). */
   create(instance: NewScheduleInstance, now = Date.now()): number {
     const result = this.db
       .prepare(
@@ -93,6 +103,7 @@ export class ScheduleInstancesRepository {
     return result.changes > 0 ? Number(result.lastInsertRowid) : null;
   }
 
+  /** Read one instance by id. Returns undefined when no such instance exists. */
   getById(id: number): ScheduleInstanceRow | undefined {
     return this.db.prepare('SELECT * FROM schedule_instances WHERE id = ?').get(id) as
       | ScheduleInstanceRow
@@ -128,6 +139,7 @@ export class ScheduleInstancesRepository {
       | undefined;
   }
 
+  /** All instances of a slot, earliest first, any status. */
   listBySlot(slotId: number): ScheduleInstanceRow[] {
     return this.db
       .prepare('SELECT * FROM schedule_instances WHERE slot_id = ? ORDER BY scheduled_start_utc')

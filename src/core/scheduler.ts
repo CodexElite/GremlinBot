@@ -13,6 +13,11 @@ import type { Logger } from './logger.js';
  * keep publishing). Non-critical jobs log and continue on the next tick.
  * The critical callback is invoked at most once per job, so a failing
  * critical job does not spam shutdown attempts every interval. */
+/**
+ * One interval job. `critical` jobs report a failure once to
+ * `onCriticalFailure`; the caller decides the fail-closed response.
+ * The scheduler never knows what a job does.
+ */
 export interface ScheduledJob {
   name: string;
   intervalMs: number;
@@ -20,6 +25,13 @@ export interface ScheduledJob {
   critical?: boolean;
 }
 
+/**
+ * Minimal interval-job scheduler (see the module header). Timers are
+ * created on `register()` and start firing immediately — `start()`
+ * only flips the started flag — so register jobs only once their
+ * dependencies exist. Timers are `unref()`d: they never keep the
+ * process alive on their own.
+ */
 export class Scheduler {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly criticalReported = new Set<string>();
@@ -30,6 +42,13 @@ export class Scheduler {
     private readonly onCriticalFailure?: (jobName: string, error: unknown) => void,
   ) {}
 
+  /**
+   * Register a job and start its interval immediately. Throws on a
+   * duplicate name — job names are the identity used for critical
+   * reporting, so two jobs must never share one. A job failure is
+   * caught and logged, never an uncaught exception; a critical job's
+   * failure is also reported once via `onCriticalFailure`.
+   */
   register(job: ScheduledJob): void {
     if (this.timers.has(job.name)) {
       throw new Error(`Scheduler: duplicate job name "${job.name}".`);
@@ -55,16 +74,19 @@ export class Scheduler {
     this.timers.set(job.name, timer);
   }
 
+  /** Mark the scheduler started. Timers already fire from `register()`; this only records state for `isStarted`. */
   start(): void {
     this.started = true;
   }
 
+  /** Stop all timers. Jobs registered after a stop still create timers — callers must not register after stopping. */
   stop(): void {
     for (const timer of this.timers.values()) clearInterval(timer);
     this.timers.clear();
     this.started = false;
   }
 
+  /** True after `start()` until `stop()`. Does not mean any timer is currently firing. */
   get isStarted(): boolean {
     return this.started;
   }

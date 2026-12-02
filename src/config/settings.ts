@@ -8,9 +8,12 @@
  * Sensitive values are never echoed into Discord (R2-002.5).
  */
 
+/** Authorization policy a setting key declares. `owner-only` is Joshua; `moderator` is routine operations. */
 export type SettingPolicy = 'owner-only' | 'moderator';
+/** Who is acting. `member` can write nothing; enforcement is in the settings service, not the caller. */
 export type ActorTier = 'owner' | 'moderator' | 'member';
 
+/** One registered setting key: its authorization policy and whether its value must never be shown in Discord. */
 export interface SettingDefinition {
   key: string;
   policy: SettingPolicy;
@@ -19,6 +22,11 @@ export interface SettingDefinition {
   sensitive: boolean;
 }
 
+/**
+ * The full settings registry. A key is writable at runtime ONLY if it
+ * appears here with a declared policy — anything else fails closed.
+ * Section order is by policy (owner-only first), not by feature.
+ */
 export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
   // ---- Owner-only: security configuration (R2-002.3) ----
   {
@@ -238,6 +246,7 @@ export function validateSettingsRegistry(
   }
 }
 
+/** Look up a registered setting by key. Returns undefined for an unregistered key — callers must fail closed, never assume a policy. */
 export function findSetting(key: string): SettingDefinition | undefined {
   return SETTINGS_REGISTRY.find((entry) => entry.key === key);
 }

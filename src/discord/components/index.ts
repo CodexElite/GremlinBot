@@ -41,6 +41,7 @@ export const DEFAULT_ACCENT_COLOR = 0x7c5cff;
 /** Discord limit: a text display holds at most 4000 characters. */
 export const TEXT_DISPLAY_MAX_LENGTH = 4000;
 
+/** Plain text display with the given content. */
 export function textDisplay(content: string): TextDisplayBuilder {
   return new TextDisplayBuilder().setContent(content);
 }

@@ -42,6 +42,15 @@ function hasMarkerAsLastChild(container: Record<string, unknown>): boolean {
   return last['type'] === 10 && last['content'] === DASHBOARD_MARKER;
 }
 
+/**
+ * Apply the dashboard identity rule (see the module header): true
+ * iff the message is authored by the bot, is in `channelId` when one
+ * is given, and carries a Components V2 container whose LAST child
+ * is the fixed marker. The branding title is deliberately not
+ * consulted — it is moderator-settable and cannot identify a message.
+ * @param channelId - When omitted, the channel is not checked (the
+ * caller searched a single channel already).
+ */
 export function isDashboardMessage(
   message: DashboardMessageLike,
   botUserId: string,

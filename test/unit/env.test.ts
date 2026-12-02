@@ -40,7 +40,7 @@ describe('loadEnv', () => {
     expect(env.BACKUP_DIR).toBe('/backups');
   });
 
-  it('accepts a Discord-only Phase 0 config with optional variables absent', () => {
+  it('accepts a Discord-only config with optional variables absent', () => {
     const env = loadEnv(baseEnv);
     expect(env.TWITCH_CLIENT_ID).toBeUndefined();
     expect(env.TWITCH_CLIENT_SECRET).toBeUndefined();
@@ -50,7 +50,7 @@ describe('loadEnv', () => {
 
   it('treats empty optional variables as unset (P0-R01 regression)', () => {
     // This is the exact shape .env.example used to produce: every optional
-    // variable present as an empty assignment. A Discord-only Phase 0
+    // variable present as an empty assignment. A Discord-only
     // deployment must start in this configuration.
     const env = loadEnv({
       ...baseEnv,

@@ -88,8 +88,10 @@ export type BackupStatusRead =
   | { state: 'corrupt' }
   | { state: 'unavailable' };
 
+/** Filesystem free-space probe, injectable so tests can fake a full disk. Mirrors the subset of `statfsSync` this module needs. */
 export type StatfsFn = (path: string) => { bavail: number; bsize: number };
 
+/** Injection points for `runBackup` — all optional, all defaulted to the production behaviour. Tests use them; production passes nothing. */
 export interface BackupOptions {
   statfs?: StatfsFn;
   /** Injectable integrity check (production: PRAGMA integrity_check). */
@@ -130,6 +132,7 @@ export function requiredFreeSpace(dbBytes: number, walBytes: number): number {
   return Math.max(2 * (dbBytes + walBytes), MIN_FREE_SPACE_BYTES);
 }
 
+/** What the preflight found. `ok: false` always carries a reason; sizes are null only when they could not be measured. */
 export interface PreflightResult {
   ok: boolean;
   reason?: BackupFailureReason;

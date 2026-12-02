@@ -30,6 +30,11 @@ export interface FakeCall {
   messageId?: string;
 }
 
+/**
+ * Builds the error the real Discord API returns for an unknown message
+ * (code 10008), so tests exercise the 10008 vs other-error branches
+ * against the same shape production code sees.
+ */
 export function unknownMessageError(): DiscordAPIError {
   return new DiscordAPIError(
     { code: 10008, message: 'Unknown Message' },
@@ -124,6 +129,7 @@ export class FakeDashboardGateway implements DashboardGateway {
     return [...(this.channels.get(channelId) ?? [])];
   }
 
+  /** Recorded calls for one operation, in call order. */
   callsOf(op: FakeOp): FakeCall[] {
     return this.calls.filter((call) => call.op === op);
   }

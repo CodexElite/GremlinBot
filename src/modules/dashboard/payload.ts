@@ -33,12 +33,24 @@ import { ValidationError } from '../../core/errors.js';
  * of the hashed payload.
  */
 
+/**
+ * Live-now state for the dashboard's live block (Phase 2 shape).
+ * Null in Phase 1 — the block renders absent until EventSub supplies
+ * live state.
+ */
 export interface DashboardLiveState {
   title: string;
   category: string | null;
   startedAtUtcMs: number;
 }
 
+/**
+ * Everything the payload builder needs for one render: settings
+ * (branding, focus, links), the guild timezone, the injected clock
+ * instant, and the upcoming instances. All values are already
+ * resolved by the caller (the lifecycle reads settings and the
+ * schedule); this builder is pure and makes no DB or Discord call.
+ */
 export interface DashboardRenderInput {
   brandingName: string | null;
   brandingColor: string | null;

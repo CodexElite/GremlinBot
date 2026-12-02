@@ -4,9 +4,11 @@
  * code passes `systemClock`; tests pass `{ now: () => fixedMs }`.
  */
 export interface Clock {
+  /** Wall-clock time in UTC epoch milliseconds. */
   now(): number;
 }
 
+/** The production clock: the real wall clock. */
 export const systemClock: Clock = {
   now: () => Date.now(),
 };

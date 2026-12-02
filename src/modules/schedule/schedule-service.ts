@@ -50,11 +50,15 @@ import {
  * instance for a week that already has one (P1-29).
  */
 
+/** An actor for a mutating schedule operation. Validated at runtime
+ * by `requireModerator` — never trusted from the type alone. */
 export interface ScheduleActor {
   id: string;
   tier: ActorTier;
 }
 
+/** Result of one materialization run: instances created vs. already
+ * covered (skipped). */
 export interface MaterializationResult {
   created: number;
   skipped: number;
@@ -79,6 +83,14 @@ function dstShiftNote(localTime: string, shiftMinutes: number, date: string): st
   );
 }
 
+/**
+ * The schedule domain service (see the module header for the
+ * authorization and transaction rules). Every mutation takes an
+ * actor, requires moderator tier or above, runs in one transaction
+ * with its audit entry and its dashboard-edit outbox job, and wakes
+ * the dashboard dispatcher when the transaction commits. Reads take
+ * no actor. The timezone is read fresh on every call.
+ */
 export class ScheduleService {
   constructor(
     private readonly db: Database.Database,
@@ -160,6 +172,12 @@ export class ScheduleService {
     throw new NotAuthorizedError('Schedule commands require a moderator or the owner.');
   }
 
+  /**
+   * Enqueue one dashboard-edit job for this mutation (inside the
+   * caller's transaction) and wake the dispatcher so it can dispatch
+   * immediately after the transaction commits. The job is a trigger
+   * only — the dispatcher regenerates the payload from DB state.
+   */
   private enqueueDashboardEdit(reason: string, now: number): void {
     this.deps.outbox.enqueueDashboardEdit(this.deps.guildId, reason, now);
     this.deps.notifyDashboardEdit?.();
@@ -167,6 +185,13 @@ export class ScheduleService {
 
   // ---- Templates ----
 
+  /**
+   * Create a recurring template (weekday + wall time + title).
+   * Moderator-only; input is validated before any state change.
+   * The creation, audit entry, and dashboard-edit job are one
+   * transaction. Instances are materialized by `materialize()`,
+   * not here.
+   */
   createSlot(input: unknown, actor: unknown): ScheduleSlotRow {
     this.requireModerator(actor, 'schedule.slot.create');
     const parsed = parseCreateSlot(input);
@@ -199,10 +224,12 @@ export class ScheduleService {
     return slot;
   }
 
+  /** All templates, active and disabled, in slot order. */
   listSlots(): ScheduleSlotRow[] {
     return this.deps.slots.listAll();
   }
 
+  /** Active templates only (the set materialization iterates). */
   listActiveSlots(): ScheduleSlotRow[] {
     return this.deps.slots.listActive();
   }
@@ -327,6 +354,14 @@ export class ScheduleService {
 
   // ---- Instances ----
 
+  /**
+   * Add a one-off broadcast (no template). The start must be in the
+   * future and must not collide with a live instance at the same
+   * instant — rest days collide deliberately (a rest day is a
+   * concrete "no stream" marker, refused rather than overridden).
+   * Moderator-only; creation, audit, and dashboard job are one
+   * transaction.
+   */
   addInstance(input: unknown, actor: unknown): ScheduleInstanceRow {
     this.requireModerator(actor, 'schedule.instance.add');
     const parsed = parseAddInstance(input);
@@ -419,18 +454,37 @@ export class ScheduleService {
     };
   }
 
+  /**
+   * Mark an instance tentative. Only a `scheduled` instance can
+   * become tentative; the dashboard renders the marker.
+   */
   setTentative(instanceId: number, actor: unknown): ScheduleInstanceRow {
     return this.setInstanceStatus(instanceId, 'tentative', actor, 'schedule.instance.tentative');
   }
 
+  /**
+   * Mark an instance a rest day. Only a `scheduled` or `tentative`
+   * instance can become rest; the dashboard renders `— Rest day`
+   * and the occurrence is suppressed.
+   */
   setRest(instanceId: number, actor: unknown): ScheduleInstanceRow {
     return this.setInstanceStatus(instanceId, 'rest', actor, 'schedule.instance.rest');
   }
 
+  /**
+   * Cancel an instance. `scheduled`, `tentative`, and `rest`
+   * instances can be cancelled; a cancelled occurrence stays
+   * cancelled (a timezone change must not resurrect it).
+   */
   cancelInstance(instanceId: number, actor: unknown): ScheduleInstanceRow {
     return this.setInstanceStatus(instanceId, 'cancelled', actor, 'schedule.instance.cancelled');
   }
 
+  /**
+   * Shared status transition: validates the actor, the instance, and
+   * the allowed source status, then applies the change, audit entry,
+   * and dashboard job in one transaction.
+   */
   private setInstanceStatus(
     instanceId: number,
     status: 'tentative' | 'rest' | 'cancelled',
@@ -571,14 +625,21 @@ export class ScheduleService {
 
   // ---- Reads ----
 
+  /** One instance by ID, or undefined. */
   getInstance(id: number): ScheduleInstanceRow | undefined {
     return this.deps.instances.getById(id);
   }
 
+  /** One template by ID, or undefined. */
   getSlot(id: number): ScheduleSlotRow | undefined {
     return this.deps.slots.getById(id);
   }
 
+  /**
+   * Instances in the UTC window, for the dashboard's upcoming week:
+   * `scheduled`, `tentative`, and `rest` only (cancelled/completed
+   * never render). Ordered by start time.
+   */
   listUpcoming(fromUtcMs: number, toUtcMs: number): ScheduleInstanceRow[] {
     return this.deps.instances.listUpcoming(fromUtcMs, toUtcMs);
   }
@@ -588,6 +649,11 @@ export class ScheduleService {
     return weekKeyForInstant(utcMs, this.getTimezone());
   }
 
+  /**
+   * Load an instance that may be moved: it must exist and be
+   * `scheduled` or `tentative` (a rest, cancelled, or completed
+   * instance has no broadcast to move).
+   */
   private requireMovableInstance(instanceId: number): ScheduleInstanceRow {
     const instance = this.deps.instances.getById(instanceId);
     if (instance === undefined) {

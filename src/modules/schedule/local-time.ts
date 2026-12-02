@@ -14,6 +14,11 @@ import { ValidationError } from '../../core/errors.js';
  *   occurrence.
  */
 
+/**
+ * The parts of a UTC instant as a wall time in the given zone:
+ * calendar date, 24-hour time, and weekday (0 = Sunday, matching
+ * the schedule_slots weekday CHECK).
+ */
 export interface LocalDateParts {
   year: number;
   month: number; // 1–12
@@ -24,6 +29,11 @@ export interface LocalDateParts {
   weekday: number;
 }
 
+/**
+ * The result of resolving a wall time to UTC: the instant, and
+ * whether it was shifted forward (with the shift in minutes) because
+ * the requested wall time did not exist (spring-forward gap).
+ */
 export interface ResolvedLocalTime {
   utcMs: number;
   shifted: boolean;
@@ -43,6 +53,12 @@ const WEEKDAY_SHORT: Record<string, number> = {
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
 
+/**
+ * Cached `Intl` formatter for a zone. Throws ValidationError for an
+ * unknown IANA name — every public entry point validates the timezone
+ * through this, so an invalid stored setting fails closed at the call
+ * site instead of silently rendering in the wrong zone.
+ */
 function formatter(timeZone: string): Intl.DateTimeFormat {
   const cached = formatterCache.get(timeZone);
   if (cached !== undefined) return cached;
@@ -73,6 +89,8 @@ export function validateTimeZone(timeZone: string): void {
   formatter(timeZone);
 }
 
+/** Break a UTC instant into its wall-time parts in the given zone.
+ * Throws ValidationError for an unknown IANA timezone name. */
 export function partsInZone(utcMs: number, timeZone: string): LocalDateParts {
   const parts = formatter(timeZone).formatToParts(new Date(utcMs));
   const byType = new Map(parts.map((part) => [part.type, part.value]));
@@ -188,6 +206,11 @@ export function parseLocalTime(value: string): { hour: number; minute: number } 
   return { hour: Number(match[1]), minute: Number(match[2]) };
 }
 
+/**
+ * One weekly occurrence: its UTC instant, the local date it falls
+ * on, and whether the wall time was shifted for DST (see
+ * `resolveLocalTime`).
+ */
 export interface NextOccurrence {
   utcMs: number;
   shifted: boolean;

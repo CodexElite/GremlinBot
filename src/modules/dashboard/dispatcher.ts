@@ -48,6 +48,9 @@ import type { LinkDiagnostic } from './payload.js';
  * instead of spinning forever on one pending row.
  */
 
+/** Dependencies for the dashboard-edit dispatcher. The dispatcher
+ * owns the executor and the readiness flag; the lifecycle owns the
+ * Discord calls and the durable state. */
 export interface DashboardDispatcherDeps {
   lifecycle: DashboardLifecycle;
   outbox: OutboxRepository;
@@ -60,6 +63,8 @@ export interface DashboardDispatcherDeps {
   onOwnershipLost?: (detail: { jobId?: number; reason: string }) => void;
 }
 
+/** Stuck-job counts for /status (P1-17): pending work, jobs parked
+ * as needs-review, and jobs in the terminal dead state. */
 export interface DashboardJobCounts {
   pending: number;
   needsReview: number;
@@ -73,6 +78,16 @@ export interface DashboardJobCounts {
  * repeatedly means something is wrong, not racing. */
 export const MAX_NO_PROGRESS_CLAIMS = 3;
 
+/**
+ * The dashboard-edit dispatcher (see the module header for the
+ * dispatch-safety and serialization invariants). It owns one
+ * `LifecycleExecutor` and a readiness flag, claims jobs
+ * conditionally under the current ownership epoch, and maps
+ * lifecycle outcomes onto job states. `poll()` and `tick()` never
+ * throw; admin facades (`reattach`, `changeChannel`, `rebuild`)
+ * return a needs-review result on loss/stop but propagate
+ * authorization and validation errors to the caller.
+ */
 export class DashboardDispatcher {
   private readonly executor = new LifecycleExecutor();
   private ready = false;
@@ -360,6 +375,15 @@ export class DashboardDispatcher {
     this.deps.logger.warn({ diagnostics: next }, 'dashboard render diagnostics');
   }
 
+  /**
+   * Dispatch one pending job: claim it conditionally under the
+   * current epoch, run one lifecycle cycle, then complete it
+   * conditionally (delivered) or park it (needs-review). Returns
+   * `'done'` when the job reached a terminal state for this cycle,
+   * `'claim-failed'` when the claim lost a race (the poll loop
+   * re-reads the queue), and `'not-owner'` when ownership is gone
+   * (the terminal loss path already ran — the poll loop ends).
+   */
   private async dispatchJob(job: OutboxJobRow): Promise<'done' | 'claim-failed' | 'not-owner'> {
     const now = this.deps.clock.now();
     const epoch = this.deps.lock.ownershipEpoch;
@@ -473,6 +497,12 @@ export class DashboardDispatcher {
     this.deps.logger.warn({ jobId: job.id, reason }, 'dashboard job parked as needs_review');
   }
 
+  /**
+   * Terminal ownership-loss path (P1-19): log, request the stop
+   * synchronously (never await the drain from inside a running
+   * operation), and notify the owner via `onOwnershipLost`. After
+   * this, no publishing happens for the rest of the run.
+   */
   private handleOwnershipLost(jobId: number | undefined, reason: string): void {
     this.deps.logger.error(
       { jobId, reason, claimingEpoch: this.deps.lock.ownershipEpoch ?? null },

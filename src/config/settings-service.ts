@@ -26,6 +26,7 @@ export class SettingsService {
     validateSettingsRegistry();
   }
 
+  /** Read a setting's raw value. Returns undefined for an unregistered key or an unset key — both mean "no value", never a default. */
   get(key: string): string | undefined {
     const def = findSetting(key);
     if (def === undefined) return undefined;
@@ -40,6 +41,17 @@ export class SettingsService {
     return this.settings.get(key)?.value;
   }
 
+  /**
+   * The single write path for guild settings. The actor's tier is
+   * checked against the key's declared policy here — never by the
+   * caller — so every interface is checked the same way. An
+   * unregistered key, a malformed value, or a tier the policy does
+   * not allow all fail closed, and a rejected write is audited
+   * without the requested value.
+   *
+   * @throws {ValidationError} For an unregistered key or a value that is empty, over 4000 characters, or not a snowflake for a `*_channel_id` / `*_role_id` key.
+   * @throws {NotAuthorizedError} When the actor's tier may not write this key.
+   */
   set(key: string, value: string, actor: { id: string; tier: ActorTier }): void {
     const def = findSetting(key);
     if (def === undefined) {

@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 
+/** One row of `outbox_jobs`: a unit of work to deliver, its state, its claim (if any), and its result. The payload is a trigger only — the dispatcher regenerates the real payload from current DB state. */
 export interface OutboxJobRow {
   id: number;
   idempotency_key: string;
@@ -61,6 +62,7 @@ export class OutboxRepository {
     return Number(result.lastInsertRowid);
   }
 
+  /** The single pending dashboard-edit job, newest first — or undefined when the queue is empty. At most one can exist (partial unique index). */
   getPendingDashboardEdit(): OutboxJobRow | undefined {
     return this.db
       .prepare(
@@ -338,12 +340,14 @@ export class OutboxRepository {
     return row.n;
   }
 
+  /** Read one job by id. Returns undefined when no such job exists. */
   getById(jobId: number): OutboxJobRow | undefined {
     return this.db.prepare('SELECT * FROM outbox_jobs WHERE id = ?').get(jobId) as
       | OutboxJobRow
       | undefined;
   }
 
+  /** How many jobs are in a given state, across all kinds. */
   countByState(state: string): number {
     const row = this.db
       .prepare('SELECT COUNT(*) AS n FROM outbox_jobs WHERE state = ?')
@@ -351,6 +355,7 @@ export class OutboxRepository {
     return row.n;
   }
 
+  /** How many pending jobs of a kind exist. For `dashboard-edit` this is 0 or 1 by the partial unique index. */
   countPendingByKind(kind: string): number {
     const row = this.db
       .prepare("SELECT COUNT(*) AS n FROM outbox_jobs WHERE kind = ? AND state = 'pending'")

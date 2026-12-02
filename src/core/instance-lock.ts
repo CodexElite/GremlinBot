@@ -16,16 +16,30 @@ import type { Logger } from '../core/logger.js';
  *   re-acquire automatically (R2-001.5/6).
  * - Resumed-process detection (R2-001.7): monotonic vs wall-clock gap.
  */
+/**
+ * Clock for the instance lock. Two time sources are needed: wall time
+ * for staleness, monotonic time to detect that the process was
+ * suspended (wall time jumps while monotonic time does not).
+ */
 export interface Clock {
+  /** Wall-clock time in UTC epoch milliseconds. */
   nowMs(): number;
+  /** Monotonic milliseconds since an arbitrary origin; never jumps. */
   monotonicMs(): number;
 }
 
+/** The production clock: real wall time and `process.hrtime`. */
 export const realClock: Clock = {
   nowMs: () => Date.now(),
   monotonicMs: () => Number(process.hrtime.bigint() / 1_000_000n),
 };
 
+/**
+ * The database-backed single-instance lock (see the module header).
+ * One instance per process; the instance ID is fresh on every start.
+ * Ownership is proven by the epoch, not by the process being alive —
+ * every dispatch decision re-verifies it.
+ */
 export class InstanceLock {
   readonly instanceId: string = randomUUID();
   private epoch: number | undefined;
@@ -40,14 +54,17 @@ export class InstanceLock {
     private readonly clock: Clock = realClock,
   ) {}
 
+  /** The epoch this process acquired, or undefined when it holds no lock. */
   get ownershipEpoch(): number | undefined {
     return this.epoch;
   }
 
+  /** True once ownership was lost. Loss is terminal and never clears. */
   get isLost(): boolean {
     return this.lost;
   }
 
+  /** True when this process currently owns the lock (epoch held, not lost). */
   get isOwner(): boolean {
     return this.epoch !== undefined && !this.lost;
   }

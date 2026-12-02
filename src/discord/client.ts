@@ -39,11 +39,19 @@ export interface BotStatus {
   dashboardDiagnostics: LinkDiagnostic[];
 }
 
+/** The /status slash command. Guild-scoped at registration; the
+ * server-side `canUseStatus` check below is the actual control. */
 export const STATUS_COMMAND = new SlashCommandBuilder()
   .setName('status')
   .setDescription('Bot health: uptime, Discord and EventSub state, last dashboard update.')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild);
 
+/**
+ * Render the /status reply text from a `BotStatus` snapshot.
+ * Backup state is shown as what it is (never-run / corrupt /
+ * unavailable are never presented as a success), and diagnostics
+ * carry field + reason code only — a raw URL is never rendered.
+ */
 export function formatStatus(status: BotStatus, now = Date.now()): string {
   const uptimeSeconds = Math.floor((now - status.startedAt) / 1000);
   // P0-R23: never-run, corrupt and unavailable are shown as what they
@@ -79,10 +87,13 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
 }
 
 /**
- * Admin-only check for Phase 0. The settings-registry moderator role is not
- * seeded until Phase 1, so Phase 0 gates /status on guild owner or a member
- * with Administrator / ManageGuild — checked server-side on every invocation.
- * Hiding the command in the client is never the control (Spec §7).
+ * Admin-only check for /status. Gates on guild owner or a member
+ * with Administrator / ManageGuild, checked server-side on every
+ * invocation — hiding the command in the client is never the control
+ * (Spec §7). The settings-registry roles (`admin_role_id`,
+ * `moderator_role_id`) are deliberately not consulted here; they gate
+ * the Slice 4 admin commands, while /status keeps this broader
+ * operator check.
  */
 export function canUseStatus(interaction: ChatInputCommandInteraction): boolean {
   if (interaction.guild === null || interaction.member === null) return false;
@@ -94,6 +105,13 @@ export function canUseStatus(interaction: ChatInputCommandInteraction): boolean 
   );
 }
 
+/**
+ * Handle a /status interaction. Unauthorized attempts are denied
+ * with an ephemeral reply and logged (actor ID, command, timestamp
+ * only — no status content, no guild/member detail, no secret).
+ * A handler failure replies ephemerally instead of leaving the
+ * interaction hanging.
+ */
 export async function handleStatus(
   interaction: ChatInputCommandInteraction,
   getStatus: () => BotStatus,
@@ -120,6 +138,11 @@ export async function handleStatus(
   await interaction.reply({ content: formatStatus(getStatus()), flags: MessageFlags.Ephemeral });
 }
 
+/** Options for building the Discord client and registering /status.
+ * The caller owns the status snapshot (`getStatus`) and the
+ * connection-state reporting (`onDiscordConnected` /
+ * `onDiscordDisconnected`); `token` is used only for login and
+ * command registration and is never logged. */
 export interface DiscordBotOptions {
   token: string;
   clientId: string;
@@ -133,7 +156,8 @@ export interface DiscordBotOptions {
   onDiscordDisconnected?: (event: string) => void;
 }
 
-/** Minimal intents for the Phase 0 skeleton: Guilds only (Spec §6).
+/** Minimal intents: Guilds only (Spec §6) — the bot reads no message
+ * content.
  * REST retries are disabled (P1-R13): dashboard operations are
  * single-attempt by design — a transient failure surfaces as
  * needs-review and reconciles via the recovery search / tick, instead

@@ -1,7 +1,17 @@
+/**
+ * Migration runner. Migrations are numbered, forward-only, and applied
+ * in order at startup; each runs in its own transaction and is
+ * recorded in `schema_migrations` only when it completes, so a
+ * half-applied migration never looks applied. Never edit a shipped
+ * migration — later changes are new migrations. A WAL-safe backup
+ * must be taken before migrating in production (Spec §10); that is
+ * the deploy procedure's job, not this runner's.
+ */
 import type Database from 'better-sqlite3';
 import { MIGRATION_001_SQL } from './001_initial.js';
 import type { Logger } from '../../core/logger.js';
 
+/** One numbered, forward-only migration: its version, its name, and the SQL it applies. Versions are never reused and applied migrations are never edited. */
 export interface Migration {
   version: number;
   name: string;
@@ -20,6 +30,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at INTEGER NOT NULL
 );`;
 
+/** Versions already applied, in order. Creates the tracking table if it does not exist yet, so a fresh database reports an empty list. */
 export function appliedVersions(db: Database.Database): number[] {
   db.exec(MIGRATIONS_TABLE_SQL);
   const rows = db.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as Array<{

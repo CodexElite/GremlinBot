@@ -27,11 +27,13 @@ import type { Logger } from './logger.js';
  *   `getStatus` / `writeHealth`).
  * - The exit code is 1 when ownership was lost, 0 otherwise.
  */
+/** One cleanup step the shutdown manager runs, in order. Each step is individually guarded — one throwing step never skips the rest. */
 export interface ShutdownStep {
   name: string;
   run: () => void | Promise<void>;
 }
 
+/** Options for `ShutdownManager`. The manager itself owns no resources — every dependency is injected, so tests can substitute fakes. */
 export interface ShutdownManagerOptions {
   logger: Logger;
   /** Called first on a critical shutdown, to mark ownership lost. */
@@ -46,16 +48,25 @@ export interface ShutdownManagerOptions {
   exit?: (code: number) => void;
 }
 
+/** Idempotent, fail-closed shutdown sequencing (see the module header). Create it before any timer or awaited login so its state always exists when a failure fires. */
 export class ShutdownManager {
   private shuttingDown = false;
   private criticalShutdown = false;
 
   constructor(private readonly options: ShutdownManagerOptions) {}
 
+  /** True once a shutdown has started; later `shutdown()` calls are no-ops. */
   get isShuttingDown(): boolean {
     return this.shuttingDown;
   }
 
+  /**
+   * Run a graceful shutdown: mark ownership lost when critical, write
+   * fatal health, run every cleanup step (each individually guarded),
+   * then exit. The first call wins; later calls return immediately.
+   * Exit code is 1 when ownership was lost or the shutdown was
+   * critical, 0 otherwise.
+   */
   async shutdown(reason: string, critical = false): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;

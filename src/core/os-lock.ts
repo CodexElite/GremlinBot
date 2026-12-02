@@ -86,6 +86,13 @@ import { dirname } from 'node:path';
  *   for any decision. Pids appear in the file content only, for
  *   human debugging.
  */
+/**
+ * OS-level exclusive publisher lock (see the module header). One
+ * instance per process; the lock is held by the bot's own open file
+ * descriptor from `acquire()` until `release()` or process death.
+ * The file's content is informational only and is never used as
+ * proof of liveness.
+ */
 export class OsPublisherLock {
   private fd: number | undefined;
   private readonly pid = process.pid;
@@ -111,6 +118,13 @@ export class OsPublisherLock {
     }
   }
 
+  /**
+   * Acquire the exclusive publisher lock. Opens the lock file once
+   * and flocks the bot's own fd (see the module header for why the
+   * fd, not a helper process, must hold it). Returns false when
+   * another bot process already holds it. Throws — fail closed, the
+   * bot refuses to start — when `flock` is unavailable or cannot run.
+   */
   acquire(): boolean {
     if (this.isHeld) return false;
     mkdirSync(dirname(this.lockPath), { recursive: true });

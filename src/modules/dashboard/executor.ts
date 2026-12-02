@@ -30,12 +30,23 @@ import { AppError } from '../../core/errors.js';
  *   is only released after the last lifecycle write has landed.
  * - `run()` never starts work after `beginStop()`/`stop()`.
  */
+/** Thrown when `run()` is called — or a queued operation resumes —
+ * after the executor has been stopped. Callers treat it as "no work
+ * was started", not as a failure. */
 export class ExecutorStoppedError extends AppError {
   constructor(message = 'Dashboard lifecycle executor stopped.') {
     super('EXECUTOR_STOPPED', message);
   }
 }
 
+/**
+ * The single serialized execution boundary for dashboard lifecycle
+ * operations (see the module header for the guarantees: direct
+ * ownership transfer with no barging gap, shutdown drain, no work
+ * after stop). The dispatcher owns one instance and routes startup
+ * reattach, poll, tick, and admin operations through it; the
+ * lifecycle itself stays executor-unaware.
+ */
 export class LifecycleExecutor {
   private stopped = false;
   private locked = false;
@@ -48,6 +59,7 @@ export class LifecycleExecutor {
   private waiters: Array<(ownsLock: boolean) => void> = [];
   private drainResolvers: Array<() => void> = [];
 
+  /** True once `beginStop()` or `stop()` has been called. */
   get isStopped(): boolean {
     return this.stopped;
   }

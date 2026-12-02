@@ -28,9 +28,9 @@ import { ScheduleService } from './modules/schedule/schedule-service.js';
  * lifecycle/dispatch; Spec §11).
  * Boot order: env → logging → database + migration 001 → settings registry
  * validation → OS publisher lock → DB instance lock → health/scheduler →
- * Discord client → dashboard gateway/lifecycle/dispatcher → schedule
- * service → scheduler jobs → Discord login → startup reattach. Any
- * failure before Discord login exits non-zero with a plain-language
+ * Discord client → schedule service → dashboard lifecycle/dispatcher →
+ * scheduler jobs → Discord login → dispatcher ready + startup reattach.
+ * Any failure before Discord login exits non-zero with a plain-language
  * log line; the bot never starts half-configured.
  *
  * P0-R18: shutdown state is initialized BEFORE any timer is registered

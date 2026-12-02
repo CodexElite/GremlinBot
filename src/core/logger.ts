@@ -69,10 +69,18 @@ export function redactValue(value: unknown): unknown {
   return value;
 }
 
+/** The process-wide logger type (pino). Obtain instances via `createLogger` / `getLogger` — never construct pino directly, or secrets bypass the scrubber. */
 export type Logger = PinoLogger;
 
 let loggerInstance: Logger | undefined;
 
+/**
+ * Create a logger whose output is scrubbed before it can reach a log
+ * line: pino redacts known secret object paths, and every level method
+ * is wrapped so free-text token shapes in strings are scrubbed too.
+ * Callers must still never log a secret intentionally — redaction is
+ * a safety net, not permission.
+ */
 export function createLogger(level = 'info', destination?: NodeJS.WritableStream): Logger {
   const options = {
     level,
@@ -98,7 +106,7 @@ export function createLogger(level = 'info', destination?: NodeJS.WritableStream
     },
   };
   const base = destination === undefined ? pino(options) : pino(options, destination);
-  // Wrap child/info-style calls so free-text secrets are scrubbed too.
+  // Wrap the level methods so free-text secrets in strings are scrubbed too.
   const wrap = (original: (...args: unknown[]) => void) => {
     return (...args: unknown[]) => {
       const scrubbed = args.map((arg) =>
@@ -119,6 +127,11 @@ export function createLogger(level = 'info', destination?: NodeJS.WritableStream
   return base;
 }
 
+/**
+ * The shared process logger (singleton). Level comes from `LOG_LEVEL`
+ * (`info` when unset). Created once; every module uses this instance
+ * so redaction is uniform.
+ */
 export function getLogger(): Logger {
   if (loggerInstance === undefined) {
     loggerInstance = createLogger(process.env['LOG_LEVEL'] ?? 'info');

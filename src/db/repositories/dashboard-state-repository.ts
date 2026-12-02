@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 
+/** One row of `dashboard_state`: the persistent anchor for a guild's single dashboard message. Nullable fields mean "no dashboard yet" (channel/message) or "never rendered" (hash/timestamp). */
 export interface DashboardStateRow {
   guild_id: string;
   channel_id: string | null;
@@ -8,6 +9,13 @@ export interface DashboardStateRow {
   last_rendered_at: number | null;
 }
 
+/**
+ * Partial update for `upsert`. Only the fields present are written;
+ * absent fields keep their stored value — and so does an explicit
+ * `null`, because the upsert keeps the stored value when the new one
+ * is null (COALESCE). A field can only be cleared by `clearMessage`,
+ * which is the safe way to drop the message identity.
+ */
 export interface DashboardStateUpdate {
   channelId?: string | null;
   messageId?: string | null;
@@ -21,6 +29,7 @@ export interface DashboardStateUpdate {
 export class DashboardStateRepository {
   constructor(private readonly db: Database.Database) {}
 
+  /** Read a guild's dashboard anchor. Returns undefined when the guild has never had a dashboard. */
   get(guildId: string): DashboardStateRow | undefined {
     return this.db.prepare('SELECT * FROM dashboard_state WHERE guild_id = ?').get(guildId) as
       | DashboardStateRow

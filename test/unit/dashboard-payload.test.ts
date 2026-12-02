@@ -548,7 +548,7 @@ describe('dashboard payload (Slice 2)', () => {
       expect(text.match(/19:00 — T{100}/g)?.length).toBe(7);
     });
 
-    it('handles Unicode worst cases without splitting characters', () => {
+    it('handles Unicode worst cases without splitting surrogate pairs', () => {
       const text = formatUpcomingWeek(
         worstCaseWeek('🎉'.repeat(100), '🎊'.repeat(100)),
         NY,

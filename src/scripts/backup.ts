@@ -10,8 +10,10 @@ import { getLogger } from '../core/logger.js';
  * The backup directory is a dedicated volume mounted at /backups (R2-008),
  * separate from the data volume and the container layer. Exit 0 on
  * success, 1 on any failure; the failure is also logged at fatal level
- * and persisted to `backup-status.json` in the backup directory, which
- * /status reports. A failed run keeps the previous verified backup.
+ * and persisted to `backup-status.json` beside the database on the data
+ * volume (P0-R23) — not in the backup directory, so a failed backup
+ * destination cannot leave /status showing a stale success. A failed
+ * run keeps the previous verified backup.
  *
  * Scheduling is an operator/host concern (cron / systemd timer / one-off
  * container) — see docs/backup-and-restore.md.

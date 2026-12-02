@@ -63,8 +63,19 @@ const EnvSchema = z.object({
   BACKUP_DIR: z.string().min(1).default('/backups'),
 });
 
+/** Validated environment (inferred from the schema below). */
 export type Env = z.infer<typeof EnvSchema>;
 
+/**
+ * Load and validate the environment. Fails fast with a `ConfigError`
+ * listing every problem in plain language — the bot never starts
+ * half-configured. Twitch and token-encryption variables are optional
+ * until Phase 2; when present they are validated for shape.
+ *
+ * @param source - Environment to read; defaults to `process.env`.
+ *   Tests pass a fake env so no real secrets are needed.
+ * @throws {ConfigError} When a required variable is missing or malformed.
+ */
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
   const result = EnvSchema.safeParse(normalizeOptionalEmptyStrings(source));
   if (!result.success) {

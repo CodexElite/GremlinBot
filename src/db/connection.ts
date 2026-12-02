@@ -3,7 +3,17 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Logger } from '../core/logger.js';
 
-/** SQLite connection: WAL mode, foreign keys on, UTC epoch-ms timestamps. */
+/**
+ * SQLite connection setup and the two WAL-safe primitives (Spec §10).
+ * Every database the bot opens goes through `openDatabase`: WAL mode,
+ * foreign keys on, 5 s busy timeout. Timestamps are UTC epoch ms by
+ * schema convention — nothing here enforces that; repositories write
+ * them. Raw file copies of a live WAL database are prohibited, so
+ * backups use `VACUUM INTO` (`backupDatabaseSync`) and are verified
+ * with `checkIntegrity`, never a file copy.
+ */
+
+/** Open (creating parent dirs as needed) a SQLite database: WAL mode, foreign keys on, 5 s busy timeout. */
 export function openDatabase(dbPath: string, logger: Logger): Database.Database {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
@@ -32,11 +42,13 @@ export function backupDatabaseSync(db: Database.Database, destinationPath: strin
   db.exec(`VACUUM INTO '${destinationPath.replace(/'/g, "''")}'`);
 }
 
+/** PRAGMA integrity_check on a database. Returns true only when SQLite reports `ok`. */
 export function checkIntegrity(db: Database.Database): boolean {
   const row = db.prepare('PRAGMA integrity_check').get() as { integrity_check: string };
   return row.integrity_check === 'ok';
 }
 
+/** Liveness probe: true when the database answers `SELECT 1`. Used by the health signal — it proves the connection works, not that the data is intact (see `checkIntegrity`). */
 export function selectOne(db: Database.Database): boolean {
   const row = db.prepare('SELECT 1 AS ok').get() as { ok: number };
   return row.ok === 1;

@@ -65,6 +65,17 @@ export interface ChannelSearchResult {
   complete: boolean;
 }
 
+/**
+ * The Discord port every dashboard operation goes through. The
+ * lifecycle and dispatcher depend on this interface, not on the real
+ * client, so tests run against a fake gateway with scripted failures
+ * and no real Discord call. Implementations are thin: they perform
+ * the call and classify Unknown Message (10008); the dashboard
+ * identity rule (P1-31) is applied by the lifecycle, not here.
+ * All methods may throw `LockLostError` (ownership lost mid-call)
+ * or a Discord/network error — callers rethrow lock loss first and
+ * map the rest to a needs-review outcome, never to a blind retry.
+ */
 export interface DashboardGateway {
   /** The bot's own user ID (author check in the identity rule). */
   readonly botUserId: string;
@@ -144,6 +155,14 @@ function toShape(message: APIMessage): ApiMessageShape {
   };
 }
 
+/**
+ * The real gateway: raw REST calls through `client.rest`, so the
+ * payload builder's raw JSON (`allowed_mentions`, nonce,
+ * `enforce_nonce`) is sent exactly as built. The client is created
+ * with REST retries disabled (see `createDiscordClient`) — this class
+ * never retries a call itself; a failed call throws and the caller
+ * decides (park needs-review, reconcile via search/tick).
+ */
 export class DiscordDashboardGateway implements DashboardGateway {
   constructor(private readonly client: Client) {}
 
