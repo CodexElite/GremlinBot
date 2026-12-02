@@ -125,6 +125,12 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
   },
   {
+    key: 'twitch_channel_url',
+    policy: 'moderator',
+    description: 'Public Twitch channel URL for the dashboard Watch button (Slice 2)',
+    sensitive: false,
+  },
+  {
     key: 'announcements_channel_id',
     policy: 'moderator',
     description: 'Channel for go-live announcements',

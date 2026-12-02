@@ -1,0 +1,111 @@
+# Phase 1 — Slice 2: Dashboard Rendering
+
+Slice record. Prepared by Strider, Dec 2, 2026. Baseline: Phase 1 plan
+(`docs/phase-1-plan.md`, accepted at `d4d740b`); Slice 1 accepted by Rune
+at `f6cdd18` (Issue #7 closed). Slice 2 implements the plan's Slice 2
+exactly: a pure payload builder, Components V2 layout, canonical payload
+hashing, the explicit allowed-mentions policy, and the fixed dashboard
+recovery marker. No Discord API calls, no Slice 3 implementation, no
+schema changes, no Phase 2 work.
+
+## What was built
+
+- `src/discord/components/index.ts` — Components V2 builders (header,
+  weekly focus, live-now block, upcoming section, support slot, link
+  buttons, last-updated footer, fixed marker) plus the constants the
+  plan requires: `DASHBOARD_MARKER` (`'Dashboard'`), the explicit
+  `DASHBOARD_ALLOWED_MENTIONS` (`{ parse: [] }`, P1-30), the shipped
+  branding defaults (`DEFAULT_BRANDING_NAME = 'Saber Lounge'`,
+  `DEFAULT_ACCENT_COLOR = 0x7c5cff`), and the 4000-character
+  text-display limit. Pure — no client, no API call.
+- `src/modules/dashboard/payload.ts` — `buildDashboardPayload(input)`:
+  DB state in, canonical payload + hash out. Section order (P1-07):
+  branding header, weekly focus (optional), live-now block (only while
+  live), upcoming 7 days, reserved support slot (only when enabled),
+  Twitch/VOD buttons (only when a URL exists), branding footer text
+  (optional, stable), last-updated footer (volatile), fixed marker
+  (always last, P1-31). Also exports `formatUpcomingWeek`,
+  `parseAccentColor`, and `parseLinkUrl` for direct testing.
+- `src/modules/dashboard/index.ts` — module entry, re-exporting the
+  builder and its types. The `DASHBOARD_NOT_IMPLEMENTED` placeholder is
+  gone.
+- `src/config/settings.ts` — one registry addition, `twitch_channel_url`
+  (moderator tier, non-sensitive): the public Twitch channel URL for
+  the dashboard Watch button. Registry only — no schema change, no new
+  table or column. The VOD button has no setting yet: VOD URLs come
+  from stream records in Phase 2.
+
+## Design decisions (for reviewer confirmation)
+
+1. **Volatile vs stable, split by display.** Only the last-updated
+   timestamp is volatile. The branding footer text is stable content in
+   its own display: changing it changes the hash (and therefore edits
+   the dashboard), while the passing of time does not. The first draft
+   put both in one display and the footer text would have been
+   invisible to the hash — caught by a contract test, fixed by the
+   split. The hash covers `{ accent_color, components }` of the stable
+   children only, via the Phase 0 `payloadHash` helper.
+2. **Marker position is part of the identity.** The marker is the LAST
+   component with the exact content `Dashboard`, never derived from
+   settings. A moderator-set footer text of `Dashboard` produces a
+   second display reading `Dashboard`, so Slice 3's recovery must
+   identify the marker by position (last child) + exact content, not
+   by content alone. Contract-tested.
+3. **Upcoming week: all 7 days, always.** Today + 6 days in the guild
+   timezone, grouped by local date. A rest day renders as `— Rest
+day`; a day with no broadcasts renders as `— No streams scheduled`.
+   Lines are `19:00 — Title · Category (tentative)`; moved instances
+   render plainly at their new time. Notes are NOT rendered (moderator
+   notes, including DST-shift notes, are record-keeping). Cancelled
+   and completed instances are never rendered (defensive — the
+   repository's `listUpcoming` already excludes them).
+4. **Live-now block is built but absent.** `liveNowBlock` exists with
+   its Phase 2 shape (title, category, started time as a relative
+   timestamp); the builder renders it only when live state is
+   supplied, and Slice 2 always passes null. Contract-tested both ways.
+5. **Buttons only when a URL exists.** A row with no buttons is
+   invalid, so no URLs means no buttons row. URLs are validated
+   fail-closed: https only, Twitch URLs must be on twitch.tv;
+   malformed URLs throw `ValidationError` rather than rendering an
+   untrusted link. Slice 4 must validate at write time so this never
+   fires in production.
+6. **Branding defaults ship; malformed colour falls back.** An unset
+   or blank name renders `Saber Lounge`; an unset, blank, or malformed
+   accent colour renders the default violet. The dashboard keeps
+   rendering on bad configuration rather than failing the render.
+7. **Defensive 4000-character guard.** The upcoming text is truncated
+   with an ellipsis if it ever exceeds the Discord text-display limit
+   (it does not at realistic volumes: ~12 instances × ~60 chars).
+
+## Traceability
+
+| Plan item                                                          | Covered by                                                                                                            |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| P1-04 (volatile-only render triggers no edit)                      | Hash excludes the last-updated footer; contract test: two builds 60 s apart, same hash, different footer              |
+| P1-07 (Components V2 layout, section order, one message per guild) | Contract tests: single V2 container, no embeds, section order, marker last; lifecycle (post/edit/recreate) is Slice 3 |
+| P1-15 / P1-30 (explicit allowed mentions)                          | Every built message carries `{ parse: [] }`; the constant is shared for Slice 4 replies/errors                        |
+| P1-31 (stable marker identity)                                     | Marker is a constant, emitted last, never from settings; contract tests incl. the footer-text collision case          |
+| Slice 2 exit                                                       | P1-04 and P1-07 contract tests green, including the marker presence test; no Discord API called in this slice         |
+
+## Gates
+
+- `npm test`: **16 files, 187 tests, all passing** (was 166; +21 new
+  in `test/unit/dashboard-payload.test.ts`).
+- `tsc --noEmit`, `eslint src test`, `prettier --check .`,
+  `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged; no Discord API
+  call anywhere in `src/modules/dashboard/` or
+  `src/discord/components/` (verified by grep — builders only, no
+  client, no send/fetch).
+
+## Open items / not in this slice
+
+- Slice 3 — lifecycle (post/edit/recreate, reattach/recovery per
+  P1-21/22/31/32) and the dashboard-edit dispatcher; Slice 4 — admin
+  commands; Slice 5 — privacy + deletion; Slice 6 — acceptance.
+- Slice 3 will wire the builder's input from the settings service,
+  the schedule service, and the injected clock (including reading
+  `twitch_channel_url`); Slice 4 will validate `twitch_channel_url`
+  at write time.
+- Schedule times + weekly-focus confirmation from the Product Owner
+  are still needed when the schedule is first loaded (Spec §12 #6).
