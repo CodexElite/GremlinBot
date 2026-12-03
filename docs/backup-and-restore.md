@@ -215,26 +215,31 @@ database backups (for example, copied to the same protected
 off-host location as the backups, but as its own files), refreshed
 after every purge and at the monthly verification. To recover:
 
-1. Stop the bot.
-2. Copy the protected ledger file AND the sentinel into the data
-   volume beside the database, replacing whatever is there.
-3. Start the bot. It validates the file on load (full entry
-   validation, not just the envelope) and reports the entries in
-   `/status` with no DEGRADED.
-4. Confirm the copy covers the latest purge: the newest entry's
-   timestamps must be at least as new as the last purge (compare
-   against the purge reply or the audit log). A copy that predates
-   the last purge is missing newer entries and must NOT be used —
-   the deletions it lacks would read as "never happened", and a
-   future restore could bring that data back with nothing to
-   re-apply.
+1. Stop the bot and keep it stopped throughout verification.
+2. Before installing either file, verify the protected ledger and
+   sentinel against independently protected evidence of the complete
+   latest ledger state (a trusted manifest with file digests and
+   complete entry inventory, or an equivalent verified record).
+   Include unfinished purges and subsequent entry updates. Confirm
+   that no later purge or update is missing. A timestamp, valid JSON,
+   or matching file digest alone cannot establish freshness and
+   completeness. Keep the evidence current after every ledger change;
+   capture the files and evidence consistently under the backup/purge
+   exclusion lock or while the bot and backup writers are stopped.
+3. Only after completeness, freshness and integrity are established,
+   install both verified files beside the database. Preserve the
+   existing files securely for investigation. Confirm the installed
+   files match the verified copies.
+4. Start the bot and verify its full entry validation, key status,
+   recovery gates and /status. Startup validation is an additional
+   check, not a substitute for the pre-start verification.
 
-If no protected copy exists, or the only copy is stale (missing
-newer entries), fail closed: do not restore from a database backup
-(it has no ledger), do not delete the ledger or the sentinel, do
-not hand-edit entries, and do not restore an old backup to bring
-back deleted data. Publishing stays refused while the ledger is
-corrupt or lost.
+If the protected copy or independent evidence is missing, stale,
+inconsistent or unverifiable, keep the bot stopped and fail closed.
+Do not restore the ledger from a database backup, delete the ledger
+or sentinel, hand-edit entries, or restore an old backup to resurrect
+deleted data. Any alternative recovery requires separate explicit
+owner authorization.
 
 ## Deletion tombstone key — generation, rotation, recovery (Slice 5, D-P1-04)
 
@@ -309,17 +314,10 @@ tombstones unverifiable, publishing refused`. It never completes
    through the restore gate (above), and no backup contains the
    ledger — an old backup must never be used to resurrect deleted
    identifiers.
-5. Understand what was lost: a future restore cannot re-apply the
-   old deletions automatically (their identifiers cannot be matched
-   without the key). If a restore is ever needed after a key loss,
-   treat every old tombstone as a manual review item: check the
-   restored database for the deleted persons' data by hand before
-   publishing resumes.
-   cannot re-apply the old deletions automatically (their
-   identifiers cannot be matched without the key). If a restore is
-   ever needed after a key loss, treat every old tombstone as a
-   manual review item: check the restored database for the deleted
-   persons' data by hand before publishing resumes.
+5. Without the required keys, a restore cannot reliably re-apply
+   old deletions. Manual review may support investigation, but cannot
+   substitute for key recovery, clear the restore marker, or override
+   the fail-closed publishing gate.
 
 **Key version:** the file stores only a fingerprint (first 8 hex of
 SHA-256 of the key), never the key itself — the fingerprint is safe to
