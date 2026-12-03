@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createTestDb, testLogger, FIXTURES } from '../helpers.js';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
@@ -47,6 +47,10 @@ function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {
     logger: testLogger,
     guildId: GUILD_ID,
   });
+  // Slice 5: ONE keyed tombstone store shared by the lifecycle and
+  // the dispatcher — the publish gate must agree on both sides.
+  // Gate-closed behaviour is covered by the Slice 5 tests below.
+  const { store: tombstones } = makeTestTombstones();
   const lifecycle = new DashboardLifecycle({
     dashboardState,
     audit,
@@ -58,6 +62,7 @@ function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {
     logger: testLogger,
     guildId: GUILD_ID,
     outbox,
+    tombstones,
   });
   const lostCalls: { jobId?: number; reason: string }[] = [];
   const dispatcher = new DashboardDispatcher({
@@ -67,6 +72,7 @@ function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {
     lock,
     clock: { now: () => NOW },
     logger: testLogger,
+    tombstones,
     onOwnershipLost: (detail) => {
       lostCalls.push(detail);
     },
@@ -95,6 +101,7 @@ function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {
     instances,
     owner,
     lostCalls,
+    tombstones,
   };
 }
 
@@ -463,6 +470,7 @@ describe('dashboard dispatcher — Issue #9 follow-up (durable recovery intent)'
       dashboardState,
       outbox,
       audit,
+      tombstones,
       dispatcher,
       gateway,
       owner,
@@ -500,6 +508,7 @@ describe('dashboard dispatcher — Issue #9 follow-up (durable recovery intent)'
       logger: testLogger,
       guildId: GUILD_ID,
       outbox,
+      tombstones,
     });
     const lostCalls2: { jobId?: number; reason: string }[] = [];
     const dispatcher2 = new DashboardDispatcher({
@@ -509,6 +518,7 @@ describe('dashboard dispatcher — Issue #9 follow-up (durable recovery intent)'
       lock: lock2,
       clock: { now: () => NOW },
       logger: testLogger,
+      tombstones,
       onOwnershipLost: (detail) => {
         lostCalls2.push(detail);
       },
@@ -527,5 +537,66 @@ describe('dashboard dispatcher — Issue #9 follow-up (durable recovery intent)'
     expect(gateway.callsOf('send')).toHaveLength(sendsAfterFailure + 1);
     expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
     expect(lostCalls2).toEqual([]);
+  });
+});
+
+describe('dashboard dispatcher — tombstone publish gate (Slice 5, P1-24/F-5)', () => {
+  it('refuses the poll cycle while a purge is unfinished; the job stays pending and dispatches after', async () => {
+    const { dispatcher, outbox, gateway, tombstones } = buildHarness();
+    const { hash, keyVersion } = tombstones.computeHash('person', FIXTURES.memberId);
+    tombstones.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    outbox.enqueueDashboardEdit(GUILD_ID, 'test');
+    await dispatcher.poll();
+    expect(gateway.callsOf('send')).toHaveLength(0);
+    expect(outbox.getPendingDashboardEdit()).toBeDefined();
+    // Completing the purge re-opens the gate; the next poll dispatches.
+    tombstones.updateEntry(hash, { status: 'completed', completedAt: NOW });
+    await dispatcher.poll();
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(outbox.getPendingDashboardEdit()).toBeUndefined();
+  });
+
+  it('refuses the tick while the gate is closed', async () => {
+    const { dispatcher, gateway, tombstones } = buildHarness();
+    const { hash, keyVersion } = tombstones.computeHash('person', FIXTURES.memberId);
+    tombstones.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await dispatcher.tick();
+    expect(gateway.callsOf('send')).toHaveLength(0);
+  });
+
+  it('runExclusive serializes a purge with dispatch: no send lands while the purge holds the executor', async () => {
+    const { dispatcher, outbox, gateway } = buildHarness();
+    outbox.enqueueDashboardEdit(GUILD_ID, 'test');
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const purgeTurn = dispatcher.runExclusive(async () => {
+      await hold;
+    });
+    const pollTurn = dispatcher.poll();
+    await sleep(20);
+    expect(gateway.callsOf('send')).toHaveLength(0);
+    release();
+    await Promise.all([purgeTurn, pollTurn]);
+    expect(gateway.callsOf('send')).toHaveLength(1);
   });
 });

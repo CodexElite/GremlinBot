@@ -1,0 +1,163 @@
+import type { ChatInputCommandInteraction } from 'discord.js';
+import { ValidationError } from '../../core/errors.js';
+import type { AgeOutInfo, PurgeResult } from '../privacy/purge-service.js';
+import type { AdminActor, AdminCommandContext } from './commands.js';
+
+/**
+ * `/owner purge` handlers (Phase 1, Slice 5; P1-11, P1-12, P1-26).
+ *
+ * Two invocations per deletion, by design: the first previews
+ * (counts + confirmation code), the second — with the matching
+ * code — executes. The code is the first 8 hex of the tombstone
+ * hash, so it is bound to the target: a code copied from another
+ * preview cannot confirm this one. Destructive work never runs on
+ * a single invocation, and the preview is what the owner checks
+ * before committing — especially for a guild purge, which deletes
+ * every guild row and leaves the bot with no configuration at all.
+ *
+ * Replies carry the tombstone hash and counts only — never the raw
+ * identifier (the audit entry, log line, and tombstone itself
+ * follow the same rule). The owner typed the identifier, so the
+ * hash is the receipt they correlate with the audit log.
+ */
+
+function formatAgeOut(ageOut: AgeOutInfo): string {
+  if (ageOut.ageOutAt === null) {
+    return 'No local backups exist, so there is nothing local to age out.';
+  }
+  const date = new Date(ageOut.ageOutAt).toISOString().slice(0, 10);
+  if (ageOut.assured) {
+    return `Backups that could contain this data age out on ${date}.`;
+  }
+  return (
+    `Backups that could contain this data would age out on ${date}, ` +
+    `but that date is NOT assured — no successful backup has run in over 48 hours, ` +
+    `so rotation may be stalled. Fix backups first; the age-out date holds only once they run normally again.`
+  );
+}
+
+const HONEST_LIMITS =
+  'Limits: the bot writes no log files of its own — logs go to stdout and are captured by Docker, ' +
+  'which the bot cannot rewrite — and off-host backup copies age out under the operator’s off-host ' +
+  'retention, not the bot’s rotation. Neither is promised as deleted.';
+
+function formatCounts(counts: Record<string, number>): string {
+  const parts = Object.entries(counts)
+    .filter(([, value]) => value > 0)
+    .map(([key, value]) => `${key}: ${value}`);
+  return parts.length > 0 ? parts.join(', ') : 'none';
+}
+
+/** Shared completion / failure wording for both purge kinds. */
+function describeResult(result: PurgeResult, kind: 'person' | 'guild'): string {
+  const lines = [`Tombstone: ${result.hash}`];
+  if (result.completed && result.alreadyCompleted) {
+    lines.push('This deletion was already completed and verified — nothing further was removed.');
+  } else if (result.completed) {
+    lines.push(
+      `Deletion complete and verified (post-purge search returned zero). Removed — ${formatCounts(result.counts)}.`,
+    );
+  } else {
+    lines.push(
+      `Deletion did NOT complete (${result.error ?? 'unknown'}). Removed so far — ${formatCounts(result.counts)}. ` +
+        `Still present — ${formatCounts(result.remaining)}. ` +
+        'Re-run the purge to resume it; nothing was reported as complete that was not.',
+    );
+  }
+  lines.push(formatAgeOut(result.ageOut));
+  if (kind === 'guild' && result.completed) {
+    lines.push(
+      'The guild’s stored data is gone, including all settings — the bot now holds no configuration and must be set up again.',
+    );
+  }
+  if (result.dashboardMessageManualDelete !== undefined) {
+    lines.push(
+      `The live dashboard message could not be deleted from Discord — delete it by hand: channel ${result.dashboardMessageManualDelete.channelId}, message ${result.dashboardMessageManualDelete.messageId}.`,
+    );
+  }
+  lines.push(HONEST_LIMITS);
+  return lines.join('\n');
+}
+
+/**
+ * `/owner purge user`: preview on the first invocation, execute on
+ * the second (with the confirmation code from the preview). The
+ * tombstone key must be configured or the preview itself fails
+ * closed (`TombstoneKeyError` → the ConfigError branch of the
+ * router's error mapping, which shows the plain-language message).
+ */
+export async function handleOwnerPurgeUser(
+  interaction: ChatInputCommandInteraction,
+  ctx: AdminCommandContext,
+  actor: AdminActor,
+): Promise<string> {
+  const userId = interaction.options.getString('user_id', true);
+  const confirm = interaction.options.getString('confirm');
+  if (confirm === null) {
+    const preview = ctx.purge.previewPerson(userId);
+    if (preview.alreadyCompleted) {
+      return (
+        `This person’s data was already deleted and verified.\nTombstone: ${preview.hash}\n` +
+        `${formatAgeOut(preview.ageOut)}\n${HONEST_LIMITS}`
+      );
+    }
+    if (preview.total === 0) {
+      return (
+        `No stored data names this person.\nTombstone: ${preview.hash}\n` +
+        `Confirmation code: ${preview.confirmCode}\n` +
+        'Re-run with that code to record the deletion anyway (it protects against data coming back in a restore), ' +
+        'or do nothing — there is nothing to delete.\n' +
+        `${formatAgeOut(preview.ageOut)}\n${HONEST_LIMITS}`
+      );
+    }
+    return (
+      `Deletion preview — ${preview.total} stored row(s) name this person: ${formatCounts(preview.counts)}.\n` +
+      `Audit entries and schedule entries are anonymized (ID replaced with deleted-user); ` +
+      `person-only queued jobs are cancelled; shared jobs are scrubbed.\n` +
+      `Confirmation code: ${preview.confirmCode}\n` +
+      'Re-run /owner purge user with this user ID and that confirmation code to delete. ' +
+      'The purge writes its tombstone first, then deletes, then verifies the search returns zero before reporting completion.\n' +
+      `${formatAgeOut(preview.ageOut)}\n${HONEST_LIMITS}`
+    );
+  }
+  const result = await ctx.purge.executePerson(userId, confirm, actor.id);
+  return describeResult(result, 'person');
+}
+
+/**
+ * `/owner purge guild`: preview on the first invocation, execute on
+ * the second. Gated by `guild_purge_enabled` — the preview refuses
+ * outright while it is off, so the counts are never even shown.
+ */
+export async function handleOwnerPurgeGuild(
+  interaction: ChatInputCommandInteraction,
+  ctx: AdminCommandContext,
+  actor: AdminActor,
+): Promise<string> {
+  const confirm = interaction.options.getString('confirm');
+  const preview = ctx.purge.previewGuild();
+  if (!preview.enabled) {
+    throw new ValidationError(
+      'Guild purge is disabled. An owner must set guild_purge_enabled to true first.',
+    );
+  }
+  if (confirm === null) {
+    if (preview.alreadyCompleted) {
+      return (
+        `This guild’s data was already deleted and verified.\nTombstone: ${preview.hash}\n` +
+        `${formatAgeOut(preview.ageOut)}\n${HONEST_LIMITS}`
+      );
+    }
+    return (
+      `GUILD PURGE preview — this deletes ALL of the guild’s stored data (${preview.total} row(s)): ${formatCounts(preview.counts)}.\n` +
+      'Settings, schedule templates and broadcasts, stream records, publications, dashboard state, queued jobs, ' +
+      'processed events, the audit log, and Twitch tokens are all deleted. The live dashboard message is deleted from Discord too. ' +
+      'Afterwards the bot holds no configuration and must be set up again.\n' +
+      `Confirmation code: ${preview.confirmCode}\n` +
+      'Re-run /owner purge guild with that confirmation code to delete. There is no undo.\n' +
+      `${formatAgeOut(preview.ageOut)}\n${HONEST_LIMITS}`
+    );
+  }
+  const result = await ctx.purge.executeGuild(confirm, actor.id);
+  return describeResult(result, 'guild');
+}

@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
+import { escapeLike } from '../json-scrub.js';
 
 /** One row of `outbox_jobs`: a unit of work to deliver, its state, its claim (if any), and its result. The payload is a trigger only — the dispatcher regenerates the real payload from current DB state. */
 export interface OutboxJobRow {
@@ -361,5 +362,55 @@ export class OutboxRepository {
       .prepare("SELECT COUNT(*) AS n FROM outbox_jobs WHERE kind = ? AND state = 'pending'")
       .get(kind) as { n: number };
     return row.n;
+  }
+
+  /** Search for any job whose payload names an identifier (deletion verification, R2-006). */
+  countNaming(identifier: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS n FROM outbox_jobs WHERE payload LIKE ? ESCAPE ?')
+      .get(`%${escapeLike(identifier)}%`, '\\') as { n: number };
+    return row.n;
+  }
+
+  /** Every job whose payload names an identifier, any state, oldest first. */
+  listNaming(identifier: string): OutboxJobRow[] {
+    return this.db
+      .prepare('SELECT * FROM outbox_jobs WHERE payload LIKE ? ESCAPE ? ORDER BY created_at, id')
+      .all(`%${escapeLike(identifier)}%`, '\\') as OutboxJobRow[];
+  }
+
+  /**
+   * Purge step (P1-11): replace a job's payload with a scrubbed
+   * version (identifier removed), keeping the job itself — used for
+   * shared jobs and for jobs already terminal (delivered,
+   * superseded, dead), whose payload is a record that must stop
+   * naming the person. Returns true when a row changed.
+   */
+  scrubPayload(jobId: number, payload: string, now = Date.now()): boolean {
+    const result = this.db
+      .prepare('UPDATE outbox_jobs SET payload = ?, updated_at = ? WHERE id = ?')
+      .run(payload, now, jobId);
+    return result.changes === 1;
+  }
+
+  /**
+   * Purge step (P1-11): cancel a person-only job — state to `dead`
+   * with its payload scrubbed, so the cancelled job neither runs
+   * nor keeps naming the person. Only non-terminal states
+   * (pending, dispatching, needs_review) can be cancelled; a
+   * terminal job is scrubbed instead (see `scrubPayload`). A
+   * `dispatching` job cancelled here is a stale claim by
+   * construction: purges run through the dispatcher's executor,
+   * so no dispatch is live while a purge runs. Returns true when
+   * a row changed.
+   */
+  cancelJob(jobId: number, payload: string, now = Date.now()): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE outbox_jobs SET state = 'dead', payload = ?, updated_at = ?
+         WHERE id = ? AND state IN ('pending', 'dispatching', 'needs_review')`,
+      )
+      .run(payload, now, jobId);
+    return result.changes === 1;
   }
 }

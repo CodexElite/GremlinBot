@@ -71,10 +71,23 @@ recovery plan (Spec §10).
 3. Run `PRAGMA integrity_check` on the restored file (e.g. open it
    with the backup script's verification or `sqlite3`); do not start
    the bot against a file that fails it.
-4. **Privacy (R2-006):** before publishing resumes, re-apply any
-   deletion tombstones — a restore can silently bring back an
-   identifier that was deleted after the backup was taken. Re-purge
-   tombstoned identifiers from the restored database first.
+4. **Privacy (R2-006) — the restore gate (Slice 5, P1-25).** A restore
+   can silently bring back an identifier that was deleted after the
+   backup was taken. Before starting the bot, create the marker file
+   `restore-pending.json` in the data volume (beside the database),
+   e.g. `{"backup": "<filename>", "restoredAt": "<ISO timestamp>"}`.
+   On startup the bot sees the marker, re-applies every deletion
+   tombstone to the restored database (re-purging any identifier that
+   came back), and clears the marker ONLY when re-application
+   succeeds. While the marker stands, publishing is refused and
+   `/status` reports `RESTORE PENDING`. If re-application fails, the
+   bot refuses to start — read the fatal log line, fix the cause
+   (usually the tombstone key — see below), and start again. **Never
+   delete the marker by hand to make the bot start**: that is the
+   gate, and removing it lets publishing resume over unrestored data.
+   The marker is created by the operator and cleared by the bot; the
+   bot never creates it itself, because a restore is a manual deploy
+   procedure, not something the bot can detect.
 5. Start the bot (`docker compose up -d`) and verify with `/status`
    (healthy, lock owned) and a dashboard render.
 
@@ -84,6 +97,82 @@ repo, `test/integration/backup.test.ts` restores a produced backup
 into a clean directory, checks integrity, and compares row counts
 against the source — and manually on the VPS once per quarter. A backup
 that has never been restored is treated as no backup.
+
+## Monthly backup verification (Slice 5, P1-26)
+
+Once a month, the operator verifies rotation is actually running —
+a purge reply's age-out date is only assured while backups run, so a
+stalled rotation must be caught here, not at purge time:
+
+1. List the backup files (`docker compose exec bot ls -l /backups`,
+   or list the host backup directory): confirm the newest file is
+   **less than 48 hours old** and the oldest is **less than 8 days
+   old**. With 7 nightly backups kept, the oldest should be ~6–7 days
+   old; an oldest file older than 8 days, or a newest file older than
+   48 hours, means rotation has stalled — investigate before the next
+   purge, and say so in any purge reply until it is fixed.
+2. Confirm `/status` reports a recent successful backup (not `FAILED`,
+   not `none yet`).
+3. Confirm the tombstone file exists beside the database if any
+   deletion has ever run (`deletion-tombstones.json` in the data
+   volume) — it is never part of a backup payload, so a restore must
+   never be expected to bring it back.
+
+## Deletion tombstone key — generation, rotation, recovery (Slice 5, D-P1-04)
+
+The tombstone key is a dedicated HMAC key, separate from every other
+secret. It is what makes a deletion verifiable after the identifier
+itself is gone — without it, the bot cannot prove a tombstone, and
+publishing refuses rather than publishing past an unverifiable
+deletion. The key value must never go in the repo, in chat, or in a
+log.
+
+**Generation (first setup, on the operator's PC):**
+
+```
+openssl rand -hex 32
+```
+
+Set the output as `DELETION_TOMBSTONE_KEY` in the deployment
+environment (the same place `DISCORD_TOKEN` lives). The bot refuses to
+publish or purge until it is set — it starts degraded and `/status`
+reports `Tombstone key: MISSING`. There is no default and no fallback.
+
+**Rotation (changing the key):**
+
+1. Move the current value into `DELETION_TOMBSTONE_RETIRED_KEYS`
+   (comma-separated if several old keys exist).
+2. Set the new value as `DELETION_TOMBSTONE_KEY`.
+3. Restart the bot. Old tombstones keep verifying under the retired
+   key — they cannot be re-derived, because the raw identifiers are
+   deleted, so the old key must be kept for verification as long as
+   its tombstones exist. A tombstone entry becomes removable once
+   every backup that could contain its identifier has aged out
+   (7 days after the newest such backup); until then, keep the key.
+4. Verify with `/status`: `Tombstone key: ok`, no unverifiable
+   entries. If `/status` shows `LOST`, a retired key is missing —
+   restore it to the retired list.
+
+**Recovery (every key is lost):**
+
+1. Do NOT delete the tombstone file. The entries are the only record
+   that deletions happened; deleting them would let a restore bring
+   back deleted data with nothing to re-apply.
+2. Set `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` in the environment
+   and restart. Publishing resumes, and `/status` reports `loss
+acknowledged — old tombstones unverifiable`. Old entries stay in
+   the file, marked unverifiable — they are never deleted and never
+   re-verified. New purges work normally under the current key.
+3. Understand what was lost: a future restore cannot re-apply the old
+   deletions automatically (their identifiers cannot be matched
+   without the key). If a restore is ever needed after a key loss,
+   treat every old tombstone as a manual review item: check the
+   restored database for the deleted persons' data by hand before
+   publishing resumes.
+
+**Key version:** the file stores only a fingerprint (first 8 hex of
+SHA-256 of the key), never the key itself — the fingerprint is safe to
+see in `/status`, logs, and the tombstone file.
 
 ## Phase boundaries (confirmed against the approved spec)
 
@@ -103,5 +192,9 @@ that has never been restored is treated as no backup.
   above, start the previous image, verify with `/status` and a
   dashboard render. A release is not complete until its rollback has
   been rehearsed once in the local environment.
-- **Deletion / tombstones** (R2-006) are Phase 1 procedures; the
-  restore step above references them but does not implement them.
+- **Deletion / tombstones** (R2-006) are implemented in Phase 1 Slice 5:
+  `src/core/tombstones.ts` (owner-only `deletion-tombstones.json` beside
+  the database), `src/modules/privacy/purge-service.ts` (`/owner purge`,
+  interrupted-purge recovery, restore re-application), the restore gate
+  above, and the key procedure above. The tombstone file is never inside
+  a backup payload and never overwritten by a restore.

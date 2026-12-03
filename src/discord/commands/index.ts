@@ -1,6 +1,7 @@
 /**
  * Slash command definitions for the admin suite (Slice 4, P1-06):
- * `/schedule`, `/dashboard`, `/config`, `/privacy`.
+ * `/schedule`, `/dashboard`, `/config`, `/privacy`; plus `/owner`
+ * (Slice 5, P1-11 — owner-only purge commands).
  *
  * No Discord-level default member permissions are set on purpose
  * (D-P1-19): the tier is role-based (`admin_role_id` /
@@ -193,12 +194,48 @@ export const PRIVACY_COMMAND = new SlashCommandBuilder()
   .setName('privacy')
   .setDescription('Show the link to the privacy statement');
 
+export const OWNER_COMMAND = new SlashCommandBuilder()
+  .setName('owner')
+  .setDescription('Owner-only deletion commands')
+  .addSubcommandGroup((group) =>
+    group
+      .setName('purge')
+      .setDescription('Delete stored data')
+      .addSubcommand((subcommand) =>
+        subcommand
+          .setName('user')
+          .setDescription('Delete one person’s stored data (preview first, then confirm)')
+          .addStringOption((option) =>
+            option
+              .setName('user_id')
+              .setDescription('Discord user ID, 16–20 digits')
+              .setRequired(true),
+          )
+          .addStringOption((option) =>
+            option
+              .setName('confirm')
+              .setDescription('Confirmation code from the preview (omit to preview)'),
+          ),
+      )
+      .addSubcommand((subcommand) =>
+        subcommand
+          .setName('guild')
+          .setDescription('Delete ALL of this guild’s stored data (preview first, then confirm)')
+          .addStringOption((option) =>
+            option
+              .setName('confirm')
+              .setDescription('Confirmation code from the preview (omit to preview)'),
+          ),
+      ),
+  );
+
 /** All admin command definitions, for guild-scoped registration. */
 export const ADMIN_COMMANDS: (SlashCommandBuilder | SlashCommandSubcommandsOnlyBuilder)[] = [
   SCHEDULE_COMMAND,
   DASHBOARD_COMMAND,
   CONFIG_COMMAND,
   PRIVACY_COMMAND,
+  OWNER_COMMAND,
 ];
 
 /** Command names the admin router handles. */
@@ -207,4 +244,5 @@ export const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set([
   'dashboard',
   'config',
   'privacy',
+  'owner',
 ]);

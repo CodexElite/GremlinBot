@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createTestDb, testLogger, FIXTURES } from '../helpers.js';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { LockLostError, NotAuthorizedError } from '../../src/core/errors.js';
 import { SettingsService } from '../../src/config/settings-service.js';
@@ -11,6 +11,7 @@ import { ScheduleInstancesRepository } from '../../src/db/repositories/schedule-
 import { ScheduleSlotsRepository } from '../../src/db/repositories/schedule-slots-repository.js';
 import { ScheduleService } from '../../src/modules/schedule/schedule-service.js';
 import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
+import { TombstoneStore } from '../../src/core/tombstones.js';
 import { isDashboardMessage } from '../../src/modules/dashboard/identity.js';
 import {
   FakeDashboardGateway,
@@ -41,6 +42,8 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
   const gateway = new FakeDashboardGateway(BOT_ID);
   const dashboardState = new DashboardStateRepository(db);
   const outbox = new OutboxRepository(db);
+  // Slice 5: one keyed tombstone store for the lifecycle.
+  const { store: tombstones } = makeTestTombstones();
   const schedule = new ScheduleService(db, {
     slots: new ScheduleSlotsRepository(db),
     instances: new ScheduleInstancesRepository(db),
@@ -63,6 +66,10 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     logger: testLogger,
     guildId: GUILD_ID,
     outbox,
+    // Slice 5: a keyed tombstone store, so the publish gate is open
+    // by default — gate-closed behaviour is covered by the Slice 5
+    // lifecycle tests at the end of this file.
+    tombstones,
   });
   const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
   const member = { id: FIXTURES.memberId, tier: 'member' as const };
@@ -82,6 +89,7 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     owner,
     member,
     outbox,
+    tombstones,
   };
 }
 
@@ -865,5 +873,74 @@ describe('dashboard lifecycle — Issue #11 corrective (P1-R19 refresh gate, par
         .listNeedsReviewDashboardEdits()
         .some((job) => job.parkedReason === 'change-channel-delete-in-progress'),
     ).toBe(true);
+  });
+});
+
+describe('dashboard lifecycle — tombstone publish gate (Slice 5, P1-24/F-5)', () => {
+  it('refuses to publish while a purge is unfinished, with no Discord call', async () => {
+    const { lifecycle, gateway, tombstones } = buildHarness();
+    const { hash, keyVersion } = tombstones.computeHash('person', FIXTURES.memberId);
+    tombstones.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const result = await lifecycle.ensureDashboard();
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'tombstone-gate' });
+    expect(gateway.callsOf('send')).toHaveLength(0);
+    expect(gateway.callsOf('edit')).toHaveLength(0);
+    // Completing the purge re-opens publishing on the next cycle.
+    tombstones.updateEntry(hash, { status: 'completed', completedAt: NOW });
+    const delivered = await lifecycle.ensureDashboard();
+    expect(delivered.outcome).toBe('delivered');
+    expect(gateway.callsOf('send')).toHaveLength(1);
+  });
+
+  it('refuses to publish when the tombstone key is missing', async () => {
+    const { db, settings, schedule, gateway, lock, dashboardState, outbox } = buildHarness();
+    const noKey = new TombstoneStore({
+      dir: makeTestTombstones().dir,
+      keys: { current: undefined, retired: [], lostAcknowledged: false },
+      logger: testLogger,
+    });
+    expect(noKey.canPublish()).toBe(false);
+    const keyless = new DashboardLifecycle({
+      dashboardState,
+      audit: new AuditRepository(db),
+      settings,
+      schedule,
+      gateway,
+      lock,
+      clock: { now: () => NOW },
+      logger: testLogger,
+      guildId: GUILD_ID,
+      outbox,
+      tombstones: noKey,
+    });
+    const result = await keyless.ensureDashboard();
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'tombstone-gate' });
+    expect(gateway.callsOf('send')).toHaveLength(0);
+  });
+
+  it('deleteMessageById deletes, and treats an already-gone message as deleted', async () => {
+    const { lifecycle, gateway } = buildHarness();
+    gateway.seed(CHANNEL_ID, dashboardMessageShape('1000', CHANNEL_ID, BOT_ID));
+    expect(await lifecycle.deleteMessageById(CHANNEL_ID, '1000')).toBe(true);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    // Unknown message (10008): already gone counts as deleted.
+    expect(await lifecycle.deleteMessageById(CHANNEL_ID, '1000')).toBe(true);
+  });
+
+  it('deleteMessageById returns false on a non-10008 Discord error', async () => {
+    const { lifecycle, gateway } = buildHarness();
+    gateway.seed(CHANNEL_ID, dashboardMessageShape('1000', CHANNEL_ID, BOT_ID));
+    gateway.failNext('delete', new Error('network down'));
+    expect(await lifecycle.deleteMessageById(CHANNEL_ID, '1000')).toBe(false);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
   });
 });

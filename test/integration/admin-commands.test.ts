@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { MessageFlags } from 'discord.js';
 import { describe, expect, it, vi, type Mock } from 'vitest';
-import { createTestDb, testLogger, FIXTURES } from '../helpers.js';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
@@ -16,6 +16,7 @@ import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
 import { handleAdminCommand, type AdminCommandContext } from '../../src/modules/admin/commands.js';
 import type { ChatInputCommandInteraction } from 'discord.js';
 import { FakeDashboardGateway } from '../fakes/dashboard-gateway.js';
+import { PurgeService } from '../../src/modules/privacy/purge-service.js';
 
 /**
  * Admin command integration tests (Slice 4; plan P1-02, P1-03, P1-06
@@ -56,6 +57,9 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     logger: testLogger,
     guildId: GUILD_ID,
   });
+  // Slice 5: one keyed tombstone store shared by the lifecycle,
+  // the dispatcher, and the purge service.
+  const { store: tombstones, dir: tombstoneDir } = makeTestTombstones();
   const lifecycle = new DashboardLifecycle({
     dashboardState,
     audit,
@@ -67,6 +71,7 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     logger: testLogger,
     guildId: GUILD_ID,
     outbox,
+    tombstones,
   });
   const lostCalls: { jobId?: number; reason: string }[] = [];
   const dispatcher = new DashboardDispatcher({
@@ -76,11 +81,32 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     lock,
     clock: { now: () => NOW },
     logger: testLogger,
+    tombstones,
     onOwnershipLost: (detail) => {
       lostCalls.push(detail);
     },
   });
   dispatcher.markReady();
+  // Slice 5: the purge service, serialized through the dispatcher
+  // (the same wiring as src/index.ts, with the lifecycle delete for
+  // the guild purge's live message).
+  const purge = new PurgeService({
+    db,
+    audit,
+    settings: new SettingsRepository(db),
+    instances,
+    outbox,
+    dashboardState,
+    tombstones,
+    logger: testLogger,
+    clock: { now: () => NOW },
+    backupDir: tombstoneDir,
+    guildId: GUILD_ID,
+    runExclusive: (fn) => dispatcher.runExclusive(fn),
+    isGuildPurgeEnabled: () => settings.get('guild_purge_enabled') === 'true',
+    deleteDashboardMessage: (channelId, messageId) =>
+      lifecycle.deleteMessageById(channelId, messageId),
+  });
   const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
   if (opts.channelConfigured !== false) {
     settings.set('dashboard_channel_id', CHANNEL_ID, owner);
@@ -98,6 +124,7 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     logger: testLogger,
     clock: { now: () => NOW },
     guildId: GUILD_ID,
+    purge,
   };
   return {
     db,
@@ -113,6 +140,9 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     owner,
     lostCalls,
     ctx,
+    purge,
+    tombstones,
+    tombstoneDir,
   };
 }
 
@@ -1554,5 +1584,167 @@ describe('/config set dashboard_channel_id — partial move (P1-R19)', () => {
     expect(rebuilt.content).toBe('Dashboard rebuilt (new message posted).');
     expect(harness.gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
     expect(harness.outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+});
+
+describe('/owner purge — preview/confirm, tier, and guild gate (Slice 5, P1-11/P1-12)', () => {
+  const TARGET = FIXTURES.memberId;
+
+  function seedTarget(harness: Harness): void {
+    harness.audit.record({ actorId: TARGET, action: 'schedule.add', detail: {} });
+    harness.db
+      .prepare(
+        `INSERT INTO outbox_jobs (idempotency_key, kind, payload, state, attempts, created_at, updated_at)
+         VALUES ('seed-job', 'announce', ?, 'pending', 0, ?, ?)`,
+      )
+      .run(JSON.stringify({ userId: TARGET }), NOW, NOW);
+  }
+
+  function confirmCode(content: string): string {
+    const match = /Confirmation code: ([0-9a-f]{8})/.exec(content);
+    expect(match).not.toBeNull();
+    return match![1]!;
+  }
+
+  it('denies a moderator: owner-only, audited, no tombstone written', async () => {
+    const harness = buildHarness();
+    const denied = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET },
+      },
+    });
+    expect(denied.content).toBe('You are not authorized to use this command.');
+    expect(harness.tombstones.listEntries()).toHaveLength(0);
+    const denials = harness.db
+      .prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'commands.denied'")
+      .get() as { n: number };
+    expect(denials.n).toBe(1);
+  });
+
+  it('previews, then deletes on confirmation with the matching code', async () => {
+    const harness = buildHarness();
+    seedTarget(harness);
+    const preview = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET },
+      },
+    });
+    expect(preview.content).toMatch(/Deletion preview/);
+    expect(preview.content).toMatch(/Confirmation code: [0-9a-f]{8}/);
+    expect(preview.content).not.toContain(TARGET);
+    const code = confirmCode(preview.content);
+
+    // A wrong code refuses and deletes nothing.
+    const wrong = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET, confirm: 'deadbeef' },
+      },
+    });
+    expect(wrong.content).toMatch(/Confirmation does not match/);
+    expect(Object.values(harness.purge.verifyPerson(TARGET)).some((n) => n > 0)).toBe(true);
+
+    const done = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET, confirm: code },
+      },
+    });
+    expect(done.content).toMatch(/Deletion complete and verified/);
+    expect(done.content).toMatch(/Tombstone: [0-9a-f]{64}/);
+    expect(done.content).not.toContain(TARGET);
+    expect(Object.values(harness.purge.verifyPerson(TARGET)).every((n) => n === 0)).toBe(true);
+  });
+
+  it('says plainly when no stored data names the person', async () => {
+    const harness = buildHarness();
+    const preview = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET },
+      },
+    });
+    expect(preview.content).toMatch(/No stored data names this person/);
+  });
+
+  it('refuses a malformed user ID', async () => {
+    const harness = buildHarness();
+    const preview = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: 'not-an-id' },
+      },
+    });
+    expect(preview.content).toMatch(/A user ID must be 16–20 digits/);
+  });
+
+  it('guild purge refuses while disabled, then previews and deletes once enabled', async () => {
+    const harness = buildHarness();
+    const disabled = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: { subcommandGroup: 'purge', subcommand: 'guild' },
+    });
+    expect(disabled.content).toMatch(/Guild purge is disabled/);
+
+    harness.settings.set('guild_purge_enabled', 'true', harness.owner);
+    const preview = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: { subcommandGroup: 'purge', subcommand: 'guild' },
+    });
+    expect(preview.content).toMatch(/GUILD PURGE preview/);
+    expect(preview.content).toMatch(/There is no undo/);
+    const code = confirmCode(preview.content);
+    const done = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: { subcommandGroup: 'purge', subcommand: 'guild', strings: { confirm: code } },
+    });
+    expect(done.content).toMatch(/Deletion complete and verified/);
+    expect(done.content).toMatch(/must be set up again/);
+    // Every guild table is empty except the audit log's single
+    // completion entry.
+    const remaining = harness.purge.countGuildRows();
+    expect(remaining['audit_log']).toBe(1);
+    for (const [table, count] of Object.entries(remaining)) {
+      if (table !== 'audit_log') expect(count).toBe(0);
+    }
+  });
+
+  it('/privacy links the configured statement URL once set', async () => {
+    const harness = buildHarness();
+    harness.settings.set(
+      'privacy_statement_url',
+      'https://codexelite.github.io/gremlinbot-privacy/',
+      harness.owner,
+    );
+    const reply = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'privacy',
+    });
+    expect(reply.content).toBe(
+      'Privacy statement: https://codexelite.github.io/gremlinbot-privacy/',
+    );
   });
 });

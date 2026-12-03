@@ -1,0 +1,145 @@
+import { describe, expect, it } from 'vitest';
+import { createTestDb, testLogger, FIXTURES } from '../helpers.js';
+import { AuditRepository } from '../../src/db/repositories/audit-repository.js';
+import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
+import { SettingsService } from '../../src/config/settings-service.js';
+import { pruneRetention, resolveAuditRetentionDays } from '../../src/modules/privacy/retention.js';
+
+/**
+ * Retention pruning tests (Slice 5, P1-14; Spec §7). Real database,
+ * fixed clock — no live Discord, no real time.
+ */
+
+const DAY = 24 * 60 * 60 * 1000;
+const NOW = Date.UTC(2026, 11, 7, 17, 0);
+const OWNER = { id: FIXTURES.ownerId, tier: 'owner' as const };
+
+function buildHarness() {
+  const db = createTestDb();
+  const audit = new AuditRepository(db);
+  const settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
+  return { db, audit, settings };
+}
+
+describe('resolveAuditRetentionDays', () => {
+  it('defaults to 90 days when unset', () => {
+    const { settings } = buildHarness();
+    expect(resolveAuditRetentionDays(settings)).toEqual({ days: 90, invalid: false });
+  });
+
+  it('accepts a value inside 30–365', () => {
+    const { db, settings } = buildHarness();
+    new SettingsRepository(db).upsert('audit_retention_days', '30', OWNER.id, NOW);
+    expect(resolveAuditRetentionDays(settings)).toEqual({ days: 30, invalid: false });
+  });
+
+  it('falls back to 90 (flagged invalid) for out-of-range or non-numeric values', () => {
+    const { db, settings } = buildHarness();
+    const repo = new SettingsRepository(db);
+    for (const bad of ['29', '366', 'abc', '90.5', '']) {
+      repo.upsert('audit_retention_days', bad, OWNER.id, NOW);
+      expect(resolveAuditRetentionDays(settings)).toEqual({ days: 90, invalid: true });
+    }
+  });
+});
+
+describe('pruneRetention', () => {
+  it('prunes audit rows past the window, processed events past 30 days, and streams past 12 months', () => {
+    const { db, audit, settings } = buildHarness();
+    // Audit: one row 100 days old (pruned), one 10 days old (kept).
+    audit.record({ actorId: OWNER.id, action: 'old', detail: {} }, NOW - 100 * DAY);
+    audit.record({ actorId: OWNER.id, action: 'new', detail: {} }, NOW - 10 * DAY);
+    // Processed events: one 31 days old (pruned), one 10 days old (kept).
+    db.prepare(
+      `INSERT INTO processed_events (event_id, type, received_at) VALUES ('old', 't', ?)`,
+    ).run(NOW - 31 * DAY);
+    db.prepare(
+      `INSERT INTO processed_events (event_id, type, received_at) VALUES ('new', 't', ?)`,
+    ).run(NOW - 10 * DAY);
+    // Streams: one ended 13 months ago (pruned, children cascade),
+    // one started 1 month ago (kept).
+    const oldStream = db
+      .prepare(
+        `INSERT INTO streams (twitch_stream_id, started_at, ended_at, title) VALUES ('old', ?, ?, 'Old')`,
+      )
+      .run(NOW - 400 * DAY, NOW - 395 * DAY);
+    const oldId = Number(oldStream.lastInsertRowid);
+    db.prepare(
+      `INSERT INTO stream_category_history (stream_id, category_name, observed_at_utc) VALUES (?, 'Game', ?)`,
+    ).run(oldId, NOW - 400 * DAY);
+    db.prepare(
+      `INSERT INTO stream_viewer_samples (stream_id, sampled_at_utc, viewer_count) VALUES (?, ?, 5)`,
+    ).run(oldId, NOW - 400 * DAY);
+    db.prepare(
+      `INSERT INTO streams (twitch_stream_id, started_at, ended_at, title) VALUES ('new', ?, NULL, 'New')`,
+    ).run(NOW - 30 * DAY);
+
+    const report = pruneRetention({
+      db,
+      audit,
+      settings,
+      logger: testLogger,
+      clock: { now: () => NOW },
+    });
+    expect(report).toEqual({
+      auditPruned: 1,
+      processedEventsPruned: 1,
+      streamsPruned: 1,
+      auditRetentionDays: 90,
+      auditRetentionInvalid: false,
+    });
+    expect((db.prepare('SELECT COUNT(*) AS n FROM audit_log').get() as { n: number }).n).toBe(1);
+    expect(
+      (db.prepare('SELECT COUNT(*) AS n FROM processed_events').get() as { n: number }).n,
+    ).toBe(1);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM streams').get() as { n: number }).n).toBe(1);
+    // Children of the pruned stream are gone via ON DELETE CASCADE.
+    expect(
+      (db.prepare('SELECT COUNT(*) AS n FROM stream_category_history').get() as { n: number }).n,
+    ).toBe(0);
+    expect(
+      (db.prepare('SELECT COUNT(*) AS n FROM stream_viewer_samples').get() as { n: number }).n,
+    ).toBe(0);
+  });
+
+  it('uses the configured audit window and prunes nothing when everything is fresh', () => {
+    const { db, audit, settings } = buildHarness();
+    new SettingsRepository(db).upsert('audit_retention_days', '30', OWNER.id, NOW);
+    audit.record({ actorId: OWNER.id, action: 'recent', detail: {} }, NOW - 20 * DAY);
+    const report = pruneRetention({
+      db,
+      audit,
+      settings,
+      logger: testLogger,
+      clock: { now: () => NOW },
+    });
+    expect(report.auditPruned).toBe(0);
+    expect(report.auditRetentionDays).toBe(30);
+    expect(report.auditRetentionInvalid).toBe(false);
+    // A 40-day-old row IS pruned under the 30-day window.
+    audit.record({ actorId: OWNER.id, action: 'old', detail: {} }, NOW - 40 * DAY);
+    const second = pruneRetention({
+      db,
+      audit,
+      settings,
+      logger: testLogger,
+      clock: { now: () => NOW },
+    });
+    expect(second.auditPruned).toBe(1);
+  });
+
+  it('a stream with no end uses its start for the 12-month window', () => {
+    const { db, audit, settings } = buildHarness();
+    db.prepare(
+      `INSERT INTO streams (twitch_stream_id, started_at, ended_at, title) VALUES ('live', ?, NULL, 'Live')`,
+    ).run(NOW - 400 * DAY);
+    const report = pruneRetention({
+      db,
+      audit,
+      settings,
+      logger: testLogger,
+      clock: { now: () => NOW },
+    });
+    expect(report.streamsPruned).toBe(1);
+  });
+});

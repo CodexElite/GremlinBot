@@ -1,0 +1,561 @@
+import { readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
+import { AuditRepository } from '../../src/db/repositories/audit-repository.js';
+import { DashboardStateRepository } from '../../src/db/repositories/dashboard-state-repository.js';
+import { OutboxRepository } from '../../src/db/repositories/outbox-repository.js';
+import { ScheduleInstancesRepository } from '../../src/db/repositories/schedule-instances-repository.js';
+import { ScheduleSlotsRepository } from '../../src/db/repositories/schedule-slots-repository.js';
+import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
+import { SettingsService } from '../../src/config/settings-service.js';
+import { ANONYMIZED_ACTOR } from '../../src/core/constants.js';
+import { loadTombstoneKeys, TombstoneStore } from '../../src/core/tombstones.js';
+import {
+  computeAgeOut,
+  enumeratePersonCandidates,
+  PurgeService,
+  type PurgeServiceDeps,
+} from '../../src/modules/privacy/purge-service.js';
+import { FakeDashboardGateway, dashboardMessageShape } from '../fakes/dashboard-gateway.js';
+import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
+import { InstanceLock } from '../../src/core/instance-lock.js';
+import { ScheduleService } from '../../src/modules/schedule/schedule-service.js';
+
+/**
+ * Purge service tests (Slice 5; Spec §7, Addendum A6/R2-006,
+ * plan P1-11/P1-12/P1-24/P1-25/P1-26/P1-27/P1-33/P1-34, D-P1-03,
+ * D-P1-04, F-2/F-3/F-5). Real database, real tombstone store on a
+ * temp directory, fake Discord gateway — no live Discord.
+ */
+
+const GUILD_ID = FIXTURES.guildId;
+const CHANNEL_ID = FIXTURES.channelId;
+const BOT_ID = '999999999999999999';
+const TARGET = FIXTURES.memberId;
+const OTHER = FIXTURES.moderatorId;
+const OWNER = { id: FIXTURES.ownerId, tier: 'owner' as const };
+const NOW = Date.UTC(2026, 11, 7, 17, 0);
+const TEST_KEY = 'test-only-tombstone-key-for-slice-5-tests';
+
+function buildPurgeHarness(opts: { guildPurgeEnabled?: boolean } = {}) {
+  const db = createTestDb();
+  const audit = new AuditRepository(db);
+  const settingsRepo = new SettingsRepository(db);
+  const settings = new SettingsService(db, settingsRepo, audit, testLogger);
+  const instances = new ScheduleInstancesRepository(db);
+  const outbox = new OutboxRepository(db);
+  const dashboardState = new DashboardStateRepository(db);
+  const { store: tombstones, dir } = makeTestTombstones();
+  const purge = new PurgeService({
+    db,
+    audit,
+    settings: settingsRepo,
+    instances,
+    outbox,
+    dashboardState,
+    tombstones,
+    logger: testLogger,
+    clock: { now: () => NOW },
+    backupDir: dir,
+    guildId: GUILD_ID,
+    runExclusive: (fn) => fn(),
+    isGuildPurgeEnabled: () => settings.get('guild_purge_enabled') === 'true',
+  } satisfies PurgeServiceDeps);
+  if (opts.guildPurgeEnabled === true) {
+    settings.set('guild_purge_enabled', 'true', OWNER);
+  }
+  return {
+    db,
+    audit,
+    settings,
+    settingsRepo,
+    instances,
+    outbox,
+    dashboardState,
+    tombstones,
+    dir,
+    purge,
+  };
+}
+
+type Harness = ReturnType<typeof buildPurgeHarness>;
+
+/** Seed every identifier-bearing field with the target. */
+function seedPersonData(h: Harness): void {
+  // Audit: authored by the target, and by someone else but naming the target in the detail.
+  h.audit.record({ actorId: TARGET, action: 'schedule.add', detail: { at: 'x' } });
+  h.audit.record({ actorId: OTHER, action: 'schedule.add', detail: { aboutUserId: TARGET } });
+  h.audit.record({ actorId: OTHER, action: 'schedule.add', detail: { at: 'x' } });
+  // Settings: last written by the target, and a value naming the target.
+  h.settingsRepo.upsert('dashboard_footer_text', 'Saber Lounge', TARGET, NOW);
+  h.settingsRepo.upsert('branding_name', `contact ${TARGET}`, OTHER, NOW);
+  // Instances: created by the target, and a note naming the target.
+  h.instances.create({
+    slotId: null,
+    origin: 'additional',
+    startUtcMs: NOW + 3_600_000,
+    title: 'Target stream',
+    createdBy: TARGET,
+  });
+  h.instances.create({
+    slotId: null,
+    origin: 'additional',
+    startUtcMs: NOW + 7_200_000,
+    title: 'Other stream',
+    note: `ask ${TARGET} about this`,
+    createdBy: OTHER,
+  });
+  // Outbox: a person-only job (exact leaf) and a shared job (substring).
+  // Idempotency keys are unique per seed call, so a restore simulation
+  // can re-seed the same data without colliding with the scrubbed rows.
+  h.db
+    .prepare(
+      `INSERT INTO outbox_jobs (idempotency_key, kind, payload, state, attempts, created_at, updated_at)
+       VALUES (?, 'announce', ?, 'pending', 0, ?, ?)`,
+    )
+    .run(randomUUID(), JSON.stringify({ userId: TARGET }), NOW, NOW);
+  h.db
+    .prepare(
+      `INSERT INTO outbox_jobs (idempotency_key, kind, payload, state, attempts, created_at, updated_at)
+       VALUES (?, 'announce', ?, 'pending', 0, ?, ?)`,
+    )
+    .run(randomUUID(), JSON.stringify({ guildId: GUILD_ID, text: `hello ${TARGET}` }), NOW, NOW);
+  // A delivered job naming the target: scrubbed, not cancelled.
+  h.db
+    .prepare(
+      `INSERT INTO outbox_jobs (idempotency_key, kind, payload, state, attempts, created_at, updated_at)
+       VALUES (?, 'announce', ?, 'delivered', 0, ?, ?)`,
+    )
+    .run(randomUUID(), JSON.stringify({ text: `was ${TARGET}` }), NOW, NOW);
+}
+
+describe('person purge — the R2-006 deletion drill', () => {
+  it('seeds, previews, confirms, purges to zero, and never stores the raw identifier', async () => {
+    const h = buildPurgeHarness();
+    seedPersonData(h);
+
+    const preview = h.purge.previewPerson(TARGET);
+    expect(preview.total).toBeGreaterThan(0);
+    expect(preview.counts['auditAnonymized']).toBe(2);
+    expect(preview.counts['settingsAnonymized']).toBe(2);
+    expect(preview.counts['instancesAnonymized']).toBe(2);
+    expect(preview.counts['outboxScrubbed']).toBe(3);
+    expect(preview.alreadyCompleted).toBe(false);
+    expect(preview.confirmCode).toBe(preview.hash.slice(0, 8));
+    expect(preview.hash).toMatch(/^[0-9a-f]{64}$/);
+
+    // A wrong confirmation code refuses before anything is written.
+    await expect(h.purge.executePerson(TARGET, 'deadbeef', OWNER.id)).rejects.toThrow(
+      'Confirmation does not match',
+    );
+    expect(h.tombstones.listEntries()).toHaveLength(0);
+
+    const result = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    expect(result.alreadyCompleted).toBe(false);
+    expect(result.hash).toBe(preview.hash);
+    expect(result.counts['auditAnonymized']).toBe(1);
+    expect(result.counts['auditScrubbed']).toBe(1);
+    expect(result.counts['settingsAnonymized']).toBe(1);
+    expect(result.counts['settingsScrubbed']).toBe(1);
+    expect(result.counts['instancesAnonymized']).toBe(1);
+    expect(result.counts['instancesScrubbed']).toBe(1);
+    expect(result.counts['outboxCancelled']).toBe(1);
+    expect(result.counts['outboxScrubbed']).toBe(2);
+
+    // Verification: zero everywhere.
+    const remaining = h.purge.verifyPerson(TARGET);
+    expect(Object.values(remaining).every((n) => n === 0)).toBe(true);
+
+    // Attribution is anonymized (D-P1-03), not deleted: the audit
+    // rows survive with the marker, the other actor's rows untouched.
+    const auditRows = h.db.prepare('SELECT actor_id, detail FROM audit_log').all() as {
+      actor_id: string;
+      detail: string;
+    }[];
+    expect(auditRows.some((r) => r.actor_id === ANONYMIZED_ACTOR)).toBe(true);
+    expect(auditRows.some((r) => r.actor_id === OTHER)).toBe(true);
+    expect(auditRows.some((r) => r.detail.includes(TARGET))).toBe(false);
+    expect(
+      h.db.prepare('SELECT COUNT(*) AS n FROM settings WHERE updated_by = ?').get(ANONYMIZED_ACTOR),
+    ).toEqual({ n: 1 });
+    const note = h.db
+      .prepare('SELECT note FROM schedule_instances WHERE title = ?')
+      .get('Other stream') as { note: string };
+    expect(note.note).toContain(ANONYMIZED_ACTOR);
+    expect(note.note).not.toContain(TARGET);
+
+    // Outbox: exactly one job cancelled (the person-only one), with
+    // its payload scrubbed; the shared jobs are scrubbed, not cancelled.
+    const jobs = h.db
+      .prepare('SELECT kind, payload, state FROM outbox_jobs ORDER BY idempotency_key')
+      .all() as {
+      kind: string;
+      payload: string;
+      state: string;
+    }[];
+    expect(jobs.every((j) => !j.payload.includes(TARGET))).toBe(true);
+    const dead = jobs.filter((j) => j.state === 'dead');
+    expect(dead).toHaveLength(1);
+    expect(dead[0]?.payload).toBe(JSON.stringify({ userId: ANONYMIZED_ACTOR }));
+
+    // The tombstone file carries hashes only — never the raw identifier.
+    const entry = h.tombstones.getEntry(preview.hash);
+    expect(entry?.status).toBe('completed');
+    expect(entry?.kind).toBe('person');
+    expect(entry?.steps.map((s) => s.name)).toEqual(['audit', 'settings', 'instances', 'outbox']);
+    const rawFile = readFileSync(join(h.dir, 'deletion-tombstones.json'), 'utf8');
+    expect(rawFile).not.toContain(TARGET);
+
+    // The completion audit entry carries the hash only.
+    const completion = h.db
+      .prepare("SELECT actor_id, detail FROM audit_log WHERE action = 'privacy.purge.completed'")
+      .all() as { actor_id: string; detail: string }[];
+    expect(completion).toHaveLength(1);
+    expect(completion[0]?.actor_id).toBe(OWNER.id);
+    expect(completion[0]?.detail).toContain(preview.hash);
+    expect(completion[0]?.detail).not.toContain(TARGET);
+
+    // A dashboard-edit job was enqueued for the re-render.
+    expect(h.outbox.countPendingByKind('dashboard-edit')).toBe(1);
+
+    // Re-running confirms instead of re-purging (idempotent).
+    const again = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(again.completed).toBe(true);
+    expect(again.alreadyCompleted).toBe(true);
+    expect(
+      h.db
+        .prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'privacy.purge.completed'")
+        .get(),
+    ).toEqual({ n: 1 });
+  });
+
+  it('rejects a malformed identifier before touching the store', async () => {
+    const h = buildPurgeHarness();
+    expect(() => h.purge.previewPerson('not-a-snowflake')).toThrow(
+      'A user ID must be 16–20 digits.',
+    );
+    await expect(h.purge.executePerson('123', 'deadbeef', OWNER.id)).rejects.toThrow(
+      'A user ID must be 16–20 digits.',
+    );
+    expect(h.tombstones.listEntries()).toHaveLength(0);
+  });
+
+  it('a purge with nothing to delete still records the deletion', async () => {
+    const h = buildPurgeHarness();
+    const preview = h.purge.previewPerson(TARGET);
+    expect(preview.total).toBe(0);
+    const result = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    expect(h.tombstones.getEntry(preview.hash)?.status).toBe('completed');
+  });
+});
+
+describe('interrupted-purge recovery (P1-33/34)', () => {
+  it('resumes an in-progress entry after a simulated restart', async () => {
+    const h = buildPurgeHarness();
+    seedPersonData(h);
+    // Simulate the crash: the entry was written, no step ran.
+    const { hash, keyVersion } = h.tombstones.computeHash('person', TARGET);
+    h.tombstones.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    expect(h.tombstones.canPublish()).toBe(false);
+
+    // A new process: a fresh store re-reads the file, a fresh
+    // service resumes from the entry alone.
+    const store2 = new TombstoneStore({
+      dir: h.dir,
+      keys: loadTombstoneKeys({ ...process.env, DELETION_TOMBSTONE_KEY: TEST_KEY }),
+      logger: testLogger,
+    });
+    const purge2 = new PurgeService({
+      db: h.db,
+      audit: h.audit,
+      settings: h.settingsRepo,
+      instances: h.instances,
+      outbox: h.outbox,
+      dashboardState: h.dashboardState,
+      tombstones: store2,
+      logger: testLogger,
+      clock: { now: () => NOW },
+      backupDir: h.dir,
+      guildId: GUILD_ID,
+      runExclusive: (fn) => fn(),
+      isGuildPurgeEnabled: () => false,
+    });
+    const outcome = await purge2.resumeUnfinished();
+    expect(outcome.resumed).toBe(1);
+    expect(outcome.completed).toBe(1);
+    expect(outcome.failed).toEqual([]);
+    expect(Object.values(purge2.verifyPerson(TARGET)).every((n) => n === 0)).toBe(true);
+    expect(store2.getEntry(hash)?.status).toBe('completed');
+    expect(store2.canPublish()).toBe(true);
+  });
+
+  it('completes an entry whose data is already gone (no candidate to recover)', async () => {
+    const h = buildPurgeHarness();
+    // The purge deleted everything but crashed before marking
+    // complete — the entry is in-progress, the data is gone.
+    const { hash, keyVersion } = h.tombstones.computeHash('person', TARGET);
+    h.tombstones.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [{ name: 'audit', at: NOW, counts: { auditAnonymized: 1 } }],
+      counts: { auditAnonymized: 1 },
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const outcome = await h.purge.resumeUnfinished();
+    expect(outcome).toEqual({ resumed: 1, completed: 1, failed: [] });
+    const entry = h.tombstones.getEntry(hash);
+    expect(entry?.status).toBe('completed');
+    expect(entry?.steps.map((s) => s.name)).toContain('resume-no-candidate');
+  });
+
+  it('a failed entry stays resumable by re-running the command', async () => {
+    const h = buildPurgeHarness();
+    seedPersonData(h);
+    const { hash, keyVersion } = h.tombstones.computeHash('person', TARGET);
+    h.tombstones.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'failed',
+      steps: [],
+      counts: {},
+      createdAt: NOW,
+      updatedAt: NOW,
+      error: 'verification-nonzero',
+    });
+    expect(h.tombstones.canPublish()).toBe(false);
+    const preview = h.purge.previewPerson(TARGET);
+    expect(preview.resumable).toBe(true);
+    const result = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    expect(h.tombstones.canPublish()).toBe(true);
+  });
+});
+
+describe('restore re-application (P1-25)', () => {
+  it('re-purges data that came back with a restore, before publishing resumes', async () => {
+    const h = buildPurgeHarness();
+    seedPersonData(h);
+    const preview = h.purge.previewPerson(TARGET);
+    const result = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+
+    // Simulate a restore: the same data is back (re-seeded), the
+    // tombstone entry is still completed.
+    seedPersonData(h);
+    expect(h.purge.verifyPerson(TARGET).auditAnonymized).toBeGreaterThan(0);
+    const outcome = await h.purge.reapplyAfterRestore();
+    expect(outcome.failed).toEqual([]);
+    expect(outcome.completed).toBeGreaterThanOrEqual(1);
+    expect(Object.values(h.purge.verifyPerson(TARGET)).every((n) => n === 0)).toBe(true);
+    expect(h.tombstones.getEntry(preview.hash)?.status).toBe('completed');
+  });
+
+  it('enumeration recovers the identifier from every covered field', () => {
+    const h = buildPurgeHarness();
+    seedPersonData(h);
+    const candidates = enumeratePersonCandidates(h.db);
+    expect(candidates).toContain(TARGET);
+    // A longer digit run containing the identifier still yields it
+    // (substring enumeration, matching the LIKE verification).
+    h.db
+      .prepare('UPDATE schedule_instances SET note = ? WHERE title = ?')
+      .run(`call ${`9${TARGET}7`} later`, 'Other stream');
+    expect(enumeratePersonCandidates(h.db)).toContain(TARGET);
+  });
+});
+
+describe('guild purge (P1-12, P1-27)', () => {
+  function seedGuildData(h: Harness, gateway: FakeDashboardGateway): void {
+    h.settingsRepo.upsert('dashboard_channel_id', CHANNEL_ID, OWNER.id, NOW);
+    h.settingsRepo.upsert('branding_name', 'Saber Lounge', OWNER.id, NOW);
+    const slot = h.db
+      .prepare(
+        `INSERT INTO schedule_slots (weekday, local_time, title, category, active, created_at, updated_at)
+         VALUES (1, '19:00', 'Slot', NULL, 1, ?, ?)`,
+      )
+      .run(NOW, NOW);
+    h.instances.create({
+      slotId: Number(slot.lastInsertRowid),
+      origin: 'recurring',
+      startUtcMs: NOW + 3_600_000,
+      title: 'Guild stream',
+      createdBy: OWNER.id,
+    });
+    h.db
+      .prepare(`INSERT INTO processed_events (event_id, type, received_at) VALUES ('e1', 't', ?)`)
+      .run(NOW);
+    h.db
+      .prepare(
+        `INSERT INTO streams (twitch_stream_id, started_at, ended_at, title) VALUES ('s1', ?, NULL, 'Stream')`,
+      )
+      .run(NOW);
+    h.audit.record({ actorId: OWNER.id, action: 'test', detail: {} });
+    h.outbox.enqueueDashboardEdit(GUILD_ID, 'seed');
+    // A live dashboard message to delete from Discord.
+    gateway.seed(CHANNEL_ID, dashboardMessageShape('1000', CHANNEL_ID, BOT_ID));
+    h.dashboardState.upsert(GUILD_ID, {
+      channelId: CHANNEL_ID,
+      messageId: '1000',
+      lastPayloadHash: 'x'.repeat(64),
+      lastRenderedAt: NOW,
+    });
+  }
+
+  function buildGuildHarness(): Harness & {
+    gateway: FakeDashboardGateway;
+    lifecycle: DashboardLifecycle;
+  } {
+    const h = buildPurgeHarness({ guildPurgeEnabled: true });
+    const gateway = new FakeDashboardGateway(BOT_ID);
+    const lock = new InstanceLock(h.db, 60, testLogger);
+    expect(lock.acquire()).toBe(true);
+    const schedule = new ScheduleService(h.db, {
+      slots: new ScheduleSlotsRepository(h.db),
+      instances: h.instances,
+      dashboardState: h.dashboardState,
+      outbox: h.outbox,
+      audit: h.audit,
+      settings: h.settings,
+      clock: { now: () => NOW },
+      logger: testLogger,
+      guildId: GUILD_ID,
+    });
+    const lifecycle = new DashboardLifecycle({
+      dashboardState: h.dashboardState,
+      audit: h.audit,
+      settings: h.settings,
+      schedule,
+      gateway,
+      lock,
+      clock: { now: () => NOW },
+      logger: testLogger,
+      guildId: GUILD_ID,
+      outbox: h.outbox,
+      tombstones: h.tombstones,
+    });
+    // Re-wire the purge service with the live-message delete.
+    const purgeWithDelete = new PurgeService({
+      db: h.db,
+      audit: h.audit,
+      settings: h.settingsRepo,
+      instances: h.instances,
+      outbox: h.outbox,
+      dashboardState: h.dashboardState,
+      tombstones: h.tombstones,
+      logger: testLogger,
+      clock: { now: () => NOW },
+      backupDir: h.dir,
+      guildId: GUILD_ID,
+      runExclusive: (fn) => fn(),
+      isGuildPurgeEnabled: () => h.settings.get('guild_purge_enabled') === 'true',
+      deleteDashboardMessage: (channelId, messageId) =>
+        lifecycle.deleteMessageById(channelId, messageId),
+    });
+    return { ...h, gateway, lifecycle, purge: purgeWithDelete };
+  }
+
+  it('deletes every guild row, the live message, and leaves one completion audit entry', async () => {
+    const h = buildGuildHarness();
+    seedGuildData(h, h.gateway);
+    const preview = h.purge.previewGuild();
+    expect(preview.enabled).toBe(true);
+    expect(preview.total).toBeGreaterThan(0);
+    const result = await h.purge.executeGuild(preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    expect(result.dashboardMessageManualDelete).toBeUndefined();
+    expect(h.gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    const remaining = h.purge.countGuildRows();
+    // Every table is empty except audit_log, which holds exactly the
+    // completion entry (the purge's own trail).
+    expect(remaining['audit_log']).toBe(1);
+    for (const [table, count] of Object.entries(remaining)) {
+      if (table !== 'audit_log') expect(count).toBe(0);
+    }
+    expect(h.tombstones.getEntry(preview.hash)?.status).toBe('completed');
+    // The instance lock survives: it is the publisher lock, not guild data.
+    expect((h.db.prepare('SELECT COUNT(*) AS n FROM instance_lock').get() as { n: number }).n).toBe(
+      1,
+    );
+  });
+
+  it('reports the live message for manual deletion when Discord deletion is unavailable', async () => {
+    const h = buildPurgeHarness({ guildPurgeEnabled: true });
+    seedGuildData(h, new FakeDashboardGateway(BOT_ID));
+    const preview = h.purge.previewGuild();
+    const result = await h.purge.executeGuild(preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    // No delete callback was wired in this harness, so the message
+    // is listed for manual deletion with its location.
+    expect(result.dashboardMessageManualDelete).toEqual({
+      channelId: CHANNEL_ID,
+      messageId: expect.any(String),
+    });
+  });
+
+  it('refuses while guild_purge_enabled is off', async () => {
+    const h = buildPurgeHarness();
+    const preview = h.purge.previewGuild();
+    expect(preview.enabled).toBe(false);
+    await expect(h.purge.executeGuild(preview.confirmCode, OWNER.id)).rejects.toThrow(
+      'Guild purge is disabled',
+    );
+  });
+});
+
+describe('backup age-out (P1-26)', () => {
+  function backupDirWith(mtimes: number[]): string {
+    const { dir } = makeTestTombstones();
+    mtimes.forEach((mtime, i) => {
+      const path = join(dir, `saber-lounge-2026-12-0${i + 1}.db`);
+      writeFileSync(path, 'x');
+      const at = new Date(mtime);
+      utimesSync(path, at, at);
+    });
+    return dir;
+  }
+
+  it('ages out 7 days after the newest backup, assured when backups are running', () => {
+    const dir = backupDirWith([NOW - 60 * 60 * 1000, NOW - 25 * 60 * 60 * 1000]);
+    const ageOut = computeAgeOut(dir, NOW);
+    expect(ageOut.assured).toBe(true);
+    expect(ageOut.ageOutAt).toBe(NOW - 60 * 60 * 1000 + 7 * 24 * 60 * 60 * 1000);
+    expect(ageOut.backupCount).toBe(2);
+  });
+
+  it('is not assured when the newest backup is over 48 h old', () => {
+    const dir = backupDirWith([NOW - 72 * 60 * 60 * 1000]);
+    const ageOut = computeAgeOut(dir, NOW);
+    expect(ageOut.assured).toBe(false);
+    expect(ageOut.ageOutAt).not.toBeNull();
+  });
+
+  it('has nothing to age out when no backups exist', () => {
+    const { dir } = makeTestTombstones();
+    const ageOut = computeAgeOut(dir, NOW);
+    expect(ageOut).toEqual({ ageOutAt: null, assured: true, newestBackupAt: null, backupCount: 0 });
+  });
+
+  it('ignores non-backup files in the directory', () => {
+    const { dir } = makeTestTombstones();
+    writeFileSync(join(dir, 'deletion-tombstones.json'), '{}');
+    writeFileSync(join(dir, 'notes.txt'), 'x');
+    expect(computeAgeOut(dir, NOW).backupCount).toBe(0);
+  });
+});

@@ -24,16 +24,20 @@ import {
 import { DiscordDashboardGateway } from './discord/gateway.js';
 import { backupStatusDir, readBackupStatus } from './core/backup.js';
 import { systemClock } from './core/clock.js';
+import { loadTombstoneKeys, TombstoneStore } from './core/tombstones.js';
 import { DashboardDispatcher } from './modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from './modules/dashboard/lifecycle.js';
+import { PurgeService } from './modules/privacy/purge-service.js';
+import { pruneRetention } from './modules/privacy/retention.js';
 import { ScheduleService } from './modules/schedule/schedule-service.js';
 
 /**
  * Entry point (Phase 1, Slice 3: schedule domain + dashboard
  * lifecycle/dispatch; Spec §11).
  * Boot order: env → logging → database + migration 001 → settings registry
- * validation → OS publisher lock → DB instance lock → health/scheduler →
- * Discord client → schedule service → dashboard lifecycle/dispatcher →
+ * validation → tombstone store → OS publisher lock → DB instance lock →
+ * health/scheduler → Discord client → schedule service → dashboard
+ * lifecycle/dispatcher → purge service → restore gate + purge resume →
  * scheduler jobs → Discord login → dispatcher ready + startup reattach.
  * Any failure before Discord login exits non-zero with a plain-language
  * log line; the bot never starts half-configured.
@@ -113,9 +117,10 @@ async function main(): Promise<void> {
       logger.info({ applied }, 'migrations applied');
     }
 
+    const settingsRepository = new SettingsRepository(db);
     const settingsService = new SettingsService(
       db,
-      new SettingsRepository(db),
+      settingsRepository,
       new AuditRepository(db),
       logger,
     );
@@ -128,6 +133,24 @@ async function main(): Promise<void> {
     const instancesRepository = new ScheduleInstancesRepository(db);
     const dashboardStateRepository = new DashboardStateRepository(db);
     const outboxRepository = new OutboxRepository(db);
+
+    // Slice 5: deletion tombstones — the owner-only JSON file beside
+    // the database (same directory as backup-status.json), built
+    // before the locks so the publish gate exists before any dispatch
+    // can run. A missing key is a FATAL log line, not a startup
+    // failure: the bot starts degraded (purge and publishing refuse,
+    // /status says why) so the owner can fix the key and restart,
+    // instead of the bot dying on every start until the key exists.
+    const tombstoneStore = new TombstoneStore({
+      dir: backupStatusDir(env.DATABASE_PATH),
+      keys: loadTombstoneKeys(),
+      logger,
+    });
+    if (tombstoneStore.keyState() === 'missing') {
+      logger.fatal(
+        'DELETION_TOMBSTONE_KEY is not configured; purge and publishing are refused until it is set (see docs/backup-and-restore.md)',
+      );
+    }
 
     // OS-level exclusive publisher lock (final-review criterion) — before the
     // DB lock, so a second process on this host is stopped even before it
@@ -181,6 +204,16 @@ async function main(): Promise<void> {
       lastBackup: readBackupStatus(backupStatusDir(env.DATABASE_PATH)),
       dashboardJobs: dispatcher?.getJobCounts() ?? { pending: 0, needsReview: 0, dead: 0 },
       dashboardDiagnostics: dispatcher?.diagnostics ?? [],
+      // Slice 5: tombstone/key state, read fresh on each /status
+      // call — a missing key or a standing restore marker is shown
+      // honestly here instead of a silent publishing stall.
+      tombstones: {
+        keyState: tombstoneStore.keyState(),
+        fileState: tombstoneStore.tombstoneFileState(),
+        unfinished: tombstoneStore.countUnfinished(),
+        unverifiable: tombstoneStore.listUnverifiable().length,
+        restorePending: tombstoneStore.restoreMarkerPresent(),
+      },
     });
 
     // The Discord client is created before the dashboard objects:
@@ -239,6 +272,37 @@ async function main(): Promise<void> {
       // P1-R12 review gate: the lifecycle reads parked jobs and
       // clears them on delivered admin operations.
       outbox: outboxRepository,
+      // Slice 5 (P1-24/F-5): the lifecycle re-checks the publish
+      // gate immediately before every Discord publish.
+      tombstones: tombstoneStore,
+    });
+    // Slice 5: the purge service. It serializes through the
+    // dispatcher's executor (no dispatch in flight during a purge)
+    // and deletes the live dashboard message through the lifecycle
+    // on a guild purge. Created here — after the lifecycle, before
+    // the dispatcher — so the dispatcher can take the resume
+    // callback in its own deps.
+    const purgeService = new PurgeService({
+      db,
+      audit: auditRepository,
+      settings: settingsRepository,
+      instances: instancesRepository,
+      outbox: outboxRepository,
+      dashboardState: dashboardStateRepository,
+      tombstones: tombstoneStore,
+      logger,
+      clock: systemClock,
+      backupDir: env.BACKUP_DIR,
+      guildId: env.DISCORD_GUILD_ID,
+      runExclusive: (fn) => {
+        if (dispatcher === undefined) {
+          return Promise.reject(new Error('Dashboard dispatcher is not ready yet.'));
+        }
+        return dispatcher.runExclusive(fn);
+      },
+      isGuildPurgeEnabled: () => settingsService.get('guild_purge_enabled') === 'true',
+      deleteDashboardMessage: (channelId, messageId) =>
+        lifecycle.deleteMessageById(channelId, messageId),
     });
     dispatcher = new DashboardDispatcher({
       lifecycle,
@@ -247,6 +311,11 @@ async function main(): Promise<void> {
       lock: instanceLock,
       clock: systemClock,
       logger,
+      tombstones: tombstoneStore,
+      // Slice 5 (P1-33/34): the dispatcher resumes unfinished
+      // purges from inside its own executor turn when the publish
+      // gate is closed — the resume must not re-enter the executor.
+      resumeUnfinished: () => purgeService.resumeUnfinished(),
       // Terminal ownership loss (P1-19): stop publishing and shut
       // down, like the heartbeat loss path.
       onOwnershipLost: (detail) => {
@@ -271,7 +340,46 @@ async function main(): Promise<void> {
       logger,
       clock: systemClock,
       guildId: env.DISCORD_GUILD_ID,
+      purge: purgeService,
     };
+    // Slice 5 (P1-25/P1-33): restore gate + interrupted-purge
+    // resume. Runs after the locks are held and before login, so no
+    // dispatch can publish unrestored data. A standing restore
+    // marker means a database restore happened: tombstones are
+    // re-applied BEFORE publishing resumes, and the marker is
+    // cleared only on success — a failure is fatal (throwing here
+    // runs the shutdown cleanup in the catch below) because
+    // publishing over unrestored data would undo deletions. Without
+    // a marker, unfinished purges are still resumed (crash
+    // recovery); a resume failure is logged and the bot continues
+    // degraded — the tombstone gate refuses publishing until the
+    // owner re-runs the purge.
+    if (tombstoneStore.restoreMarkerPresent()) {
+      const outcome = await purgeService.reapplyAfterRestore();
+      if (outcome.failed.length > 0) {
+        throw new Error(
+          `Restore re-application failed for ${outcome.failed.length} tombstone(s); refusing to start`,
+        );
+      }
+      tombstoneStore.clearRestoreMarker();
+      logger.info(
+        { resumed: outcome.resumed, completed: outcome.completed },
+        'tombstones re-applied after restore; restore marker cleared',
+      );
+    } else {
+      const outcome = await purgeService.resumeUnfinished();
+      if (outcome.failed.length > 0) {
+        logger.error(
+          { failed: outcome.failed },
+          'interrupted purge resume had failures; publishing stays refused until the purge is re-run',
+        );
+      } else if (outcome.resumed > 0) {
+        logger.info(
+          { resumed: outcome.resumed, completed: outcome.completed },
+          'interrupted purges resumed',
+        );
+      }
+    }
     // The dispatcher gates on readiness (P1-R10): the scheduler jobs
     // and wake listener are registered before login, but poll/tick
     // are no-ops and admin operations fail closed until markReady()
@@ -334,6 +442,24 @@ async function main(): Promise<void> {
       name: 'dashboard-tick',
       intervalMs: 5 * 60 * 1000,
       run: () => dispatcher?.tick(),
+    });
+    // Slice 5 (P1-14): daily retention pruning — audit log at the
+    // owner-configurable window (default 90 days), processed_events
+    // at 30 days, stream records at 12 months. Non-critical: a
+    // failure logs and retries the next day; it never shuts the bot
+    // down.
+    scheduler.register({
+      name: 'retention-pruning',
+      intervalMs: 24 * 60 * 60 * 1000,
+      run: () => {
+        pruneRetention({
+          db,
+          audit: auditRepository,
+          settings: settingsService,
+          logger,
+          clock: systemClock,
+        });
+      },
     });
     scheduler.start();
     writeHealth();

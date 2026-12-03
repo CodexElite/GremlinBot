@@ -277,11 +277,23 @@ export function verifyBackupFile(path: string, logger: Logger): boolean {
   }
 }
 
-function listBackups(backupDir: string): Array<{ name: string; mtime: number }> {
-  return readdirSync(backupDir)
-    .filter((name) => name.startsWith('saber-lounge-') && name.endsWith('.db'))
-    .map((name) => ({ name, mtime: statSync(join(backupDir, name)).mtimeMs }))
-    .sort((a, b) => b.mtime - a.mtime);
+/**
+ * List backup files in a directory, newest first by modification
+ * time. Exported for the purge service (Slice 5, P1-26): the
+ * age-out date is computed from the newest backup that could
+ * contain a deleted identifier, and from whether backups are still
+ * running. A missing directory reads as no backups — the caller
+ * reports that plainly rather than treating it as an error.
+ */
+export function listBackups(backupDir: string): Array<{ name: string; mtime: number }> {
+  try {
+    return readdirSync(backupDir)
+      .filter((name) => name.startsWith('saber-lounge-') && name.endsWith('.db'))
+      .map((name) => ({ name, mtime: statSync(join(backupDir, name)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+  } catch {
+    return [];
+  }
 }
 
 /**

@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { escapeLike } from '../json-scrub.js';
+import { ANONYMIZED_ACTOR } from '../../core/constants.js';
 
 /** Where a concrete broadcast came from. `recurring` is materialized from a template; `additional` is a one-off; `moved` is the replacement created when an original is moved (its `original_start_utc` is the root start, never the intermediate one). */
 export type InstanceOrigin = 'recurring' | 'additional' | 'moved';
@@ -182,5 +184,48 @@ export class ScheduleInstancesRepository {
       .prepare('UPDATE schedule_instances SET note = ?, updated_at = ? WHERE id = ?')
       .run(note, now, id);
     return result.changes > 0;
+  }
+
+  /** Search for any instance naming an identifier (deletion verification, R2-006). */
+  countNaming(identifier: string): number {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS n FROM schedule_instances WHERE created_by = ? OR note LIKE ? ESCAPE ?',
+      )
+      .get(identifier, `%${escapeLike(identifier)}%`, '\\') as { n: number };
+    return row.n;
+  }
+
+  /**
+   * Purge step (P1-27): replace a creator's ID with the anonymized
+   * marker on every instance they created. The instance survives —
+   * only the attribution changes (D-P1-03). Returns the rows changed.
+   */
+  anonymizeCreatedBy(identifier: string): number {
+    return this.db
+      .prepare('UPDATE schedule_instances SET created_by = ? WHERE created_by = ?')
+      .run(ANONYMIZED_ACTOR, identifier).changes;
+  }
+
+  /**
+   * Purge step (P1-27): replace the identifier inside the note of
+   * every instance whose note names it. Notes that only mention the
+   * identifier in passing keep their text with the ID replaced,
+   * instead of losing the whole note. Returns the rows changed.
+   */
+  scrubNotes(identifier: string, now = Date.now()): number {
+    const rows = this.db
+      .prepare('SELECT id, note FROM schedule_instances WHERE note LIKE ? ESCAPE ?')
+      .all(`%${escapeLike(identifier)}%`, '\\') as { id: number; note: string | null }[];
+    const update = this.db.prepare(
+      'UPDATE schedule_instances SET note = ?, updated_at = ? WHERE id = ?',
+    );
+    let changed = 0;
+    for (const row of rows) {
+      if (row.note === null || !row.note.includes(identifier)) continue;
+      update.run(row.note.split(identifier).join(ANONYMIZED_ACTOR), now, row.id);
+      changed += 1;
+    }
+    return changed;
   }
 }

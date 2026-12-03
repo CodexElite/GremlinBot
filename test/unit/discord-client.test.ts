@@ -26,6 +26,14 @@ const STATUS: BotStatus = {
   lastBackup: { state: 'never-run' },
   dashboardJobs: { pending: 0, needsReview: 0, dead: 0 },
   dashboardDiagnostics: [],
+  // Slice 5: keyed store, no deletions recorded yet.
+  tombstones: {
+    keyState: 'ok',
+    fileState: 'missing',
+    unfinished: 0,
+    unverifiable: 0,
+    restorePending: false,
+  },
 };
 
 function recordingLogger(): { logger: Logger; warns: unknown[][] } {
@@ -270,5 +278,61 @@ describe('client REST retries and status diagnostics (Issue #9, P1-R13, P1-R14)'
       'Dashboard diagnostics: twitchUrl=invalid-url, vodUrl=url-too-long',
     );
     expect(withDiagnostics).not.toContain('http');
+  });
+});
+
+describe('formatStatus — tombstone state (Slice 5, P1-12)', () => {
+  it('reports a healthy key and no deletions', () => {
+    const text = formatStatus(STATUS);
+    expect(text).toContain('Tombstone key: ok');
+    expect(text).toContain(
+      'Tombstone file: none yet (no deletions recorded) · 0 unfinished purge(s)',
+    );
+  });
+
+  it('reports a missing key loudly', () => {
+    const text = formatStatus({
+      ...STATUS,
+      tombstones: { ...STATUS.tombstones, keyState: 'missing' },
+    });
+    expect(text).toContain('Tombstone key: MISSING — purge and publishing refused');
+  });
+
+  it('reports an invalid key, a lost key, and an acknowledged loss distinctly', () => {
+    const invalid = formatStatus({
+      ...STATUS,
+      tombstones: { ...STATUS.tombstones, keyState: 'invalid' },
+    });
+    expect(invalid).toContain('Tombstone key: INVALID — purge and publishing refused');
+    const lost = formatStatus({
+      ...STATUS,
+      tombstones: { ...STATUS.tombstones, keyState: 'lost', unverifiable: 2 },
+    });
+    expect(lost).toContain('Tombstone key: LOST — old tombstones unverifiable, publishing refused');
+    expect(lost).toContain('2 unverifiable');
+    const acknowledged = formatStatus({
+      ...STATUS,
+      tombstones: { ...STATUS.tombstones, keyState: 'lost-acknowledged', unverifiable: 2 },
+    });
+    expect(acknowledged).toContain(
+      'Tombstone key: loss acknowledged — old tombstones unverifiable',
+    );
+  });
+
+  it('reports a corrupt file, unfinished purges, and a standing restore marker', () => {
+    const text = formatStatus({
+      ...STATUS,
+      tombstones: {
+        keyState: 'ok',
+        fileState: 'corrupt',
+        unfinished: 1,
+        unverifiable: 0,
+        restorePending: true,
+      },
+    });
+    expect(text).toContain(
+      'Tombstone file: CORRUPT — purge and publishing refused · 1 unfinished purge(s)',
+    );
+    expect(text).toContain('RESTORE PENDING — publishing refused until tombstones are re-applied');
   });
 });

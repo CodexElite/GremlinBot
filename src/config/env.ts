@@ -26,6 +26,9 @@ const OPTIONAL_EMPTY_AS_UNSET = [
   'TWITCH_CLIENT_SECRET',
   'TWITCH_BROADCASTER_ID',
   'TOKEN_ENCRYPTION_KEY',
+  'DELETION_TOMBSTONE_KEY',
+  'DELETION_TOMBSTONE_RETIRED_KEYS',
+  'DELETION_TOMBSTONE_KEYS_LOST',
 ] as const;
 
 function normalizeOptionalEmptyStrings(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -53,6 +56,18 @@ const EnvSchema = z.object({
     .string()
     .min(32, 'TOKEN_ENCRYPTION_KEY must be at least 32 characters')
     .optional(),
+  /**
+   * Deletion tombstone keys (Slice 5, D-P1-04). Optional at startup
+   * on purpose: the bot starts degraded without them (purge and
+   * publishing refuse, /status says so) rather than crashing, so
+   * the owner can fix the key by restarting. Shape (≥32 chars) is
+   * enforced by the tombstone store, not here — the store reports
+   * `invalid` instead of throwing. Retired keys are comma-separated;
+   * the loss acknowledgement must read exactly `acknowledged`.
+   */
+  DELETION_TOMBSTONE_KEY: z.string().optional(),
+  DELETION_TOMBSTONE_RETIRED_KEYS: z.string().optional(),
+  DELETION_TOMBSTONE_KEYS_LOST: z.string().optional(),
   DATABASE_PATH: z.string().min(1).default('data/saber-lounge.db'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),

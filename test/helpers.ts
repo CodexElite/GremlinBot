@@ -1,6 +1,10 @@
 import Database from 'better-sqlite3';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import pino from 'pino';
 import { migrate } from '../src/db/migrations/index.js';
+import { loadTombstoneKeys, TombstoneStore } from '../src/core/tombstones.js';
 
 /** Silent logger for tests. */
 export const testLogger = pino({ level: 'silent' });
@@ -24,3 +28,23 @@ export const FIXTURES = {
   channelId: '666666666666666666',
   roleId: '777777777777777777',
 } as const;
+
+/**
+ * Tombstone store for tests (Slice 5): a temp directory (the file
+ * lives beside the database in production) and an injected test-only
+ * HMAC key — never a real key, never a Discord token. The key is a
+ * plain string, not a quoted token-looking literal. Returns the
+ * store and its directory (for restore-marker tests).
+ */
+export function makeTestTombstones(): { store: TombstoneStore; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+  const store = new TombstoneStore({
+    dir,
+    keys: loadTombstoneKeys({
+      ...process.env,
+      DELETION_TOMBSTONE_KEY: 'test-only-tombstone-key-for-slice-5-tests',
+    }),
+    logger: testLogger,
+  });
+  return { store, dir };
+}

@@ -4,6 +4,7 @@ import type { Clock } from '../../core/clock.js';
 import { LockLostError, NotAuthorizedError, ValidationError } from '../../core/errors.js';
 import { InstanceLock } from '../../core/instance-lock.js';
 import type { Logger } from '../../core/logger.js';
+import type { TombstoneStore } from '../../core/tombstones.js';
 import type { AuditRepository } from '../../db/repositories/audit-repository.js';
 import type { DashboardStateRepository } from '../../db/repositories/dashboard-state-repository.js';
 import type { OutboxRepository } from '../../db/repositories/outbox-repository.js';
@@ -52,6 +53,14 @@ import {
  *   finding no candidate). A failed/ambiguous deletion or an
  *   inconclusive absence check parks needs_review WITHOUT creating
  *   and retains the old identity (P1-22).
+ * - Tombstone publish gate (Slice 5, P1-24/F-5): the dispatcher
+ *   gates every cycle on the tombstone store, AND the lifecycle
+ *   re-checks immediately before every Discord publish (edit,
+ *   adopt edit, create). A closed gate — unfinished purge,
+ *   unusable key, corrupt file, standing restore marker — refuses
+ *   the publish as needs-review 'tombstone-gate', never silently
+ *   publishing past unverifiable tombstones. Deletions are not
+ *   gated: deleting removes content, it cannot leak an identifier.
  * - A recovery search must COMPLETE authoritatively before any
  *   create; a failed or incomplete search parks needs_review and
  *   creates nothing (P1-21). The search first establishes
@@ -154,6 +163,9 @@ export interface DashboardLifecycleDeps {
   /** Outbox access for the durable review gate (P1-R12): the
    * lifecycle reads parked jobs and clears them on admin success. */
   outbox: OutboxRepository;
+  /** Deletion tombstones (Slice 5, P1-24/F-5): re-checked
+   * immediately before every Discord publish. */
+  tombstones: TombstoneStore;
 }
 
 const CHANNEL_ID_PATTERN = /^\d{16,20}$/;
@@ -162,8 +174,16 @@ const CHANNEL_ID_PATTERN = /^\d{16,20}$/;
  * dashboard was never touched, so there is no uncertain state to
  * protect. Every other parked reason — including an unknown one
  * (null, e.g. a job parked before this field existed) — blocks
- * automatic creates until an admin resolves it. */
-const REVIEW_GATE_NON_BLOCKING = new Set(['not-configured', 'invalid-channel-id']);
+ * automatic creates until an admin resolves it. `tombstone-gate`
+ * (Slice 5) belongs here: the publish was refused before any
+ * Discord call, so nothing is uncertain — and the refusal is
+ * transient by design (the purge completes, the gate reopens), so
+ * it must not leave a sticky block behind. */
+const REVIEW_GATE_NON_BLOCKING = new Set([
+  'not-configured',
+  'invalid-channel-id',
+  'tombstone-gate',
+]);
 
 /**
  * Reasons whose uncertainty is resolved by verifying the live
@@ -268,6 +288,46 @@ export class DashboardLifecycle {
   ): ChangeChannelResult {
     this.needsReview(reason, detail);
     return { outcome: 'needs-review', reason };
+  }
+
+  /**
+   * Tombstone publish gate (Slice 5, P1-24/F-5): re-checked
+   * immediately before every Discord publish, next to the epoch
+   * verification. Returns null when publishing may proceed, or a
+   * needs-review result when the gate is closed. The dispatcher
+   * gates at cycle entry too, but the gate can close mid-cycle (a
+   * restore marker appearing, the tombstone file going corrupt) —
+   * the lifecycle check is the last line of defence, and it runs
+   * after the payload is built (the render is pure; only the
+   * Discord call is gated).
+   */
+  private tombstoneGate(): EnsureResult | null {
+    if (this.deps.tombstones.canPublish()) return null;
+    return this.needsReview('tombstone-gate');
+  }
+
+  /**
+   * Delete one dashboard message by channel + message id (Slice 5,
+   * guild purge). Returns true when deleted or already gone
+   * (10008 — authoritative absence is a deletion for this
+   * purpose); false on any other Discord error, so the purge can
+   * report the orphan for manual deletion instead of failing the
+   * whole purge over one message. Never throws for a Discord error.
+   */
+  async deleteMessageById(channelId: string, messageId: string): Promise<boolean> {
+    this.verifyEpoch();
+    try {
+      await this.deps.gateway.deleteMessage(channelId, messageId);
+      return true;
+    } catch (error) {
+      this.rethrowIfLockLost(error);
+      if (isUnknownMessage(error)) return true;
+      this.deps.logger.warn(
+        { error: describeDiscordError(error), channelId },
+        'dashboard message delete failed during guild purge',
+      );
+      return false;
+    }
   }
 
   /**
@@ -579,6 +639,8 @@ export class DashboardLifecycle {
     adminRetry?: boolean | undefined;
   }): Promise<EnsureResult> {
     this.verifyEpoch();
+    const gate = this.tombstoneGate();
+    if (gate !== null) return gate;
     try {
       await this.deps.gateway.editMessage(args.actualChannelId, args.messageId, args.built.message);
     } catch (error) {
@@ -686,6 +748,8 @@ export class DashboardLifecycle {
       return { outcome: 'delivered', action: 'adopted', messageId: newest.id };
     }
     this.verifyEpoch();
+    const gate = this.tombstoneGate();
+    if (gate !== null) return gate;
     try {
       await this.deps.gateway.editMessage(channelId, newest.id, built.message);
     } catch (error) {
@@ -735,6 +799,11 @@ export class DashboardLifecycle {
     now: number,
   ): Promise<EnsureResult> {
     this.verifyEpoch();
+    // Tombstone gate BEFORE the create barrier is recorded: a
+    // refused create must not leave a barrier behind (there is no
+    // uncertain state — nothing was sent).
+    const gate = this.tombstoneGate();
+    if (gate !== null) return gate;
     // P1-R10/R12/R13 follow-up: record the intent BEFORE the
     // ambiguous call. If the send fails ambiguously — or the process
     // dies before anything parks a job — the barrier still blocks

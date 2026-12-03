@@ -73,6 +73,14 @@ const BASE_STATUS: BotStatus = {
   lastBackup: { state: 'never-run' },
   dashboardJobs: { pending: 0, needsReview: 0, dead: 0 },
   dashboardDiagnostics: [],
+  // Slice 5: keyed store, no deletions recorded yet.
+  tombstones: {
+    keyState: 'ok',
+    fileState: 'missing',
+    unfinished: 0,
+    unverifiable: 0,
+    restorePending: false,
+  },
 };
 
 describe('backup preflight (P0-R21, R2-008.3)', () => {

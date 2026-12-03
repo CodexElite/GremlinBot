@@ -2,12 +2,14 @@ import type { Clock } from '../../core/clock.js';
 import { LockLostError } from '../../core/errors.js';
 import type { InstanceLock } from '../../core/instance-lock.js';
 import type { Logger } from '../../core/logger.js';
+import type { TombstoneStore } from '../../core/tombstones.js';
 import type { AuditRepository } from '../../db/repositories/audit-repository.js';
 import type { OutboxJobRow, OutboxRepository } from '../../db/repositories/outbox-repository.js';
 import { describeDiscordError } from '../../discord/gateway.js';
 import { ExecutorStoppedError, LifecycleExecutor } from './executor.js';
 import type { ChangeChannelResult, DashboardLifecycle, EnsureResult } from './lifecycle.js';
 import type { LinkDiagnostic } from './payload.js';
+import type { ResumeOutcome } from '../privacy/purge-service.js';
 
 /**
  * Dashboard-edit dispatcher (Phase 1, Slice 3; plan D-P1-01, D-P1-02,
@@ -58,6 +60,19 @@ export interface DashboardDispatcherDeps {
   lock: InstanceLock;
   clock: Clock;
   logger: Logger;
+  /** Deletion tombstones (Slice 5, P1-24/F-5): every cycle and every
+   * admin operation checks the publish gate before touching
+   * Discord — never silent publishing past unverifiable tombstones. */
+  tombstones: TombstoneStore;
+  /**
+   * Resume unfinished purges when the gate is closed (Slice 5,
+   * P1-33/34). Called from inside the dispatcher's own executor
+   * turn, so the resume must NOT re-enter the executor — the purge
+   * service's resume is written for exactly that. Optional: without
+   * it the gate still refuses, and a purge re-run or a restart
+   * resumes instead.
+   */
+  resumeUnfinished?: () => Promise<ResumeOutcome>;
   /** Called when ownership is proven lost (P1-19 terminal path). The
    * process wires this to shutdown; tests observe it. */
   onOwnershipLost?: (detail: { jobId?: number; reason: string }) => void;
@@ -93,8 +108,63 @@ export class DashboardDispatcher {
   private ready = false;
   private stopped = false;
   private lastDiagnostics: LinkDiagnostic[] = [];
+  /** Throttle for purge-resume attempts while the tombstone gate is
+   * closed: a failed purge is retried at most once a minute, not
+   * every 2 s poll cycle. */
+  private lastResumeAttemptAt = 0;
+  /** Throttle for the gate-refusal log line: same reason, at most once a minute. */
+  private lastGateRefusalLogAt = 0;
 
   constructor(private readonly deps: DashboardDispatcherDeps) {}
+
+  /**
+   * Run a function through the shared executor (Slice 5, P1-24):
+   * the purge service's serialization boundary. A purge running
+   * here cannot interleave with a dispatch, a tick, or an admin
+   * operation — the purge waits for / blocks in-flight dashboard
+   * dispatch for the guild instead of racing it.
+   */
+  runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.executor.run(fn);
+  }
+
+  /**
+   * Tombstone publish gate (Slice 5, P1-24/F-5). True when the store
+   * allows publishing. When the gate is closed, resume unfinished
+   * purges once (throttled to one attempt a minute — a failed purge
+   * must not be retried every poll cycle), then re-check. A still-
+   * closed gate refuses the cycle: no job is claimed, no lifecycle
+   * call is made, and the refusal is logged at most once a minute.
+   * The gate is checked inside the executor turn, so the resume and
+   * the refusal are serialized with dispatch.
+   */
+  private async ensurePublishable(): Promise<boolean> {
+    if (this.deps.tombstones.canPublish()) return true;
+    const now = this.deps.clock.now();
+    if (this.deps.resumeUnfinished !== undefined && now - this.lastResumeAttemptAt >= 60_000) {
+      this.lastResumeAttemptAt = now;
+      try {
+        const outcome = await this.deps.resumeUnfinished();
+        if (outcome.failed.length > 0) {
+          this.deps.logger.warn(
+            { failed: outcome.failed.map((failure) => failure.hash) },
+            'purge resume had failures; publishing stays refused',
+          );
+        }
+      } catch (error) {
+        this.deps.logger.error(
+          { error: describeDiscordError(error) },
+          'purge resume failed; publishing stays refused',
+        );
+      }
+    }
+    if (this.deps.tombstones.canPublish()) return true;
+    if (now - this.lastGateRefusalLogAt >= 60_000) {
+      this.lastGateRefusalLogAt = now;
+      this.deps.logger.warn('dashboard dispatch refused: tombstone gate is closed (see /status)');
+    }
+    return false;
+  }
 
   /** Latest render diagnostics (P1-R14), for /status. Empty when the
    * last render was clean. */
@@ -183,6 +253,10 @@ export class DashboardDispatcher {
         // and the poll must not read or claim the outbox until that
         // transaction commits.
         await Promise.resolve();
+        // Tombstone gate (Slice 5, P1-24/F-5): refuse the whole
+        // cycle while a purge is unfinished, the key is unusable,
+        // or a restore marker stands.
+        if (!(await this.ensurePublishable())) return;
         let noProgress = 0;
         let lastFailedJobId: number | undefined;
         for (;;) {
@@ -236,6 +310,10 @@ export class DashboardDispatcher {
       await this.executor.run(async () => {
         await Promise.resolve();
         if (this.stopped) return;
+        // Tombstone gate (Slice 5, P1-24/F-5): same refusal as the
+        // poll cycle — the tick regenerates from DB state and would
+        // publish, so it checks first.
+        if (!(await this.ensurePublishable())) return;
         try {
           const result = await this.deps.lifecycle.ensureDashboard();
           this.surfaceDiagnostics(result.diagnostics);
@@ -277,7 +355,12 @@ export class DashboardDispatcher {
   async reattach(): Promise<EnsureResult> {
     if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
     try {
-      const result = await this.executor.run(() => this.deps.lifecycle.reattach());
+      const result = await this.executor.run(async () => {
+        if (!(await this.ensurePublishable())) {
+          return { outcome: 'needs-review', reason: 'tombstone-gate' } as EnsureResult;
+        }
+        return this.deps.lifecycle.reattach();
+      });
       this.surfaceDiagnostics(result.diagnostics);
       if (this.deps.lock.isLost) {
         this.handleOwnershipLost(undefined, 'reattach-terminal-loss');
@@ -302,9 +385,12 @@ export class DashboardDispatcher {
   async changeChannel(newChannelId: string, actor: unknown): Promise<ChangeChannelResult> {
     if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
     try {
-      const result = await this.executor.run(() =>
-        this.deps.lifecycle.changeChannel(newChannelId, actor),
-      );
+      const result = await this.executor.run(async () => {
+        if (!(await this.ensurePublishable())) {
+          return { outcome: 'needs-review', reason: 'tombstone-gate' } as ChangeChannelResult;
+        }
+        return this.deps.lifecycle.changeChannel(newChannelId, actor);
+      });
       this.surfaceDiagnostics(result.diagnostics);
       if (this.deps.lock.isLost) {
         this.handleOwnershipLost(undefined, 'admin-terminal-loss');
@@ -327,7 +413,12 @@ export class DashboardDispatcher {
   async rebuild(actor: unknown): Promise<EnsureResult> {
     if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
     try {
-      const result = await this.executor.run(() => this.deps.lifecycle.rebuild(actor));
+      const result = await this.executor.run(async () => {
+        if (!(await this.ensurePublishable())) {
+          return { outcome: 'needs-review', reason: 'tombstone-gate' } as EnsureResult;
+        }
+        return this.deps.lifecycle.rebuild(actor);
+      });
       this.surfaceDiagnostics(result.diagnostics);
       if (this.deps.lock.isLost) {
         this.handleOwnershipLost(undefined, 'admin-terminal-loss');
@@ -358,7 +449,12 @@ export class DashboardDispatcher {
   async refresh(actor: unknown): Promise<EnsureResult> {
     if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
     try {
-      const result = await this.executor.run(() => this.deps.lifecycle.refresh(actor));
+      const result = await this.executor.run(async () => {
+        if (!(await this.ensurePublishable())) {
+          return { outcome: 'needs-review', reason: 'tombstone-gate' } as EnsureResult;
+        }
+        return this.deps.lifecycle.refresh(actor);
+      });
       this.surfaceDiagnostics(result.diagnostics);
       if (this.deps.lock.isLost) {
         this.handleOwnershipLost(undefined, 'admin-terminal-loss');

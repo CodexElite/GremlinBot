@@ -1,6 +1,7 @@
 /**
  * Administrative Discord commands (Slice 4, P1-06): `/schedule`,
- * `/dashboard`, `/config`, `/privacy`.
+ * `/dashboard`, `/config`, `/privacy`; plus `/owner` (Slice 5,
+ * P1-11 — owner-only purge commands).
  *
  * Every command is ephemeral, carries `allowed_mentions: { parse: [] }`
  * (P1-30), and is tier-checked server-side on every invocation (P1-02)
@@ -13,12 +14,14 @@
  * replies — a reply never carries a stack trace, a raw error message,
  * or a secret value.
  *
- * Slow commands (`/dashboard refresh`, `/dashboard rebuild`, and the
- * `/config set dashboard_channel_id` move) defer ephemerally BEFORE
- * the slow work (P1-R15, D-P1-28): Discord requires acknowledgement
- * within 3 s, and a dashboard operation can await a 1000-message
- * search and the serialized executor. The router then answers with
- * exactly one `editReply`. Fast commands answer with one `reply`.
+ * Slow commands (`/dashboard refresh`, `/dashboard rebuild`, the
+ * `/config set dashboard_channel_id` move, and `/owner purge`) defer
+ * ephemerally BEFORE the slow work (P1-R15, D-P1-28): Discord
+ * requires acknowledgement within 3 s, and a dashboard operation
+ * can await a 1000-message search and the serialized executor,
+ * while a purge scans the database and serializes through that
+ * same executor. The router then answers with exactly one
+ * `editReply`. Fast commands answer with one `reply`.
  * A failed defer ABORTS before dispatch (Issue #11 follow-up) — an
  * expired or ambiguous acknowledgement must not run (possibly
  * destructive) work with no valid response channel. And a failed
@@ -50,7 +53,12 @@ import {
   type ActorTier,
 } from '../../config/settings.js';
 import type { SettingsService } from '../../config/settings-service.js';
-import { LockLostError, NotAuthorizedError, ValidationError } from '../../core/errors.js';
+import {
+  ConfigError,
+  LockLostError,
+  NotAuthorizedError,
+  ValidationError,
+} from '../../core/errors.js';
 import type { Clock } from '../../core/clock.js';
 import type { DashboardDispatcher } from '../dashboard/dispatcher.js';
 import type { ChangeChannelResult, EnsureResult } from '../dashboard/lifecycle.js';
@@ -64,6 +72,8 @@ import {
   parseRestDay,
 } from '../schedule/validation.js';
 import { actorFromInteraction, resolveActorTier, tierSatisfies } from './tiers.js';
+import { handleOwnerPurgeGuild, handleOwnerPurgeUser } from './purge-commands.js';
+import type { PurgeService } from '../privacy/purge-service.js';
 
 /** Everything a command handler needs; assembled once in `src/index.ts`. */
 export interface AdminCommandContext {
@@ -75,6 +85,8 @@ export interface AdminCommandContext {
   logger: Logger;
   clock: Clock;
   guildId: string;
+  /** Deletion purges (Slice 5, P1-11): owner-only, via `/owner purge`. */
+  purge: PurgeService;
 }
 
 /** The actor shape the services enforce at runtime (P1-28). */
@@ -206,6 +218,9 @@ function describeEnsureResult(result: EnsureResult, command: string): string {
         return 'Dashboard recovered — the existing message was adopted.';
     }
   }
+  if (result.outcome === 'needs-review' && result.reason === 'tombstone-gate') {
+    return 'Dashboard update refused: a deletion is in progress, or the tombstone key is unavailable. See /status for details.';
+  }
   return `Dashboard ${command} needs review: ${result.reason ?? 'unknown'}. See /status for details.`;
 }
 
@@ -232,6 +247,9 @@ function describeChangeChannelResult(result: ChangeChannelResult, newChannelId: 
       `and the old dashboard was deleted, but the new dashboard could not be created ` +
       `(${result.reason ?? 'unknown'}). Run /dashboard rebuild to finish the move.`
     );
+  }
+  if (result.outcome === 'needs-review' && result.reason === 'tombstone-gate') {
+    return 'Dashboard move refused: a deletion is in progress, or the tombstone key is unavailable. See /status for details. The setting was not changed.';
   }
   return `Dashboard move needs review: ${result.reason ?? 'unknown'}. The setting was not changed.`;
 }
@@ -535,6 +553,8 @@ function describeCommand(interaction: ChatInputCommandInteraction): string {
  */
 function requiredTierFor(interaction: ChatInputCommandInteraction): ActorTier {
   try {
+    // `/owner` is owner-only, whole-command (Slice 5, P1-11).
+    if (interaction.commandName === 'owner') return 'owner';
     if (interaction.commandName === 'config') {
       const subcommand = interaction.options.getSubcommand(false);
       if (subcommand === 'set') {
@@ -564,6 +584,10 @@ function requiredTierFor(interaction: ChatInputCommandInteraction): ActorTier {
 function needsDefer(interaction: ChatInputCommandInteraction): boolean {
   try {
     if (interaction.commandName === 'dashboard') return true;
+    // `/owner purge` scans the database, writes a tombstone, and
+    // serializes through the dispatcher executor (Slice 5) — well
+    // beyond the 3 s acknowledgement window.
+    if (interaction.commandName === 'owner') return true;
     if (interaction.commandName === 'config') {
       const subcommand = interaction.options.getSubcommand(false);
       if (subcommand !== 'set') return false;
@@ -781,6 +805,21 @@ async function dispatchCommand(
     }
     case 'privacy':
       return handlePrivacy(ctx);
+    case 'owner': {
+      const group = interaction.options.getSubcommandGroup(false);
+      const subcommand = interaction.options.getSubcommand(true);
+      if (group !== 'purge') {
+        throw new ValidationError(`Unknown subcommand group "${group ?? 'none'}".`);
+      }
+      switch (subcommand) {
+        case 'user':
+          return handleOwnerPurgeUser(interaction, ctx, actor);
+        case 'guild':
+          return handleOwnerPurgeGuild(interaction, ctx, actor);
+        default:
+          throw new ValidationError(`Unknown subcommand "${subcommand}".`);
+      }
+    }
     default:
       throw new ValidationError(`Unknown command "${interaction.commandName}".`);
   }
@@ -812,6 +851,13 @@ async function replyWithError(
     return;
   }
   if (error instanceof ValidationError) {
+    await respondOnce(interaction, ctx, command, deferred, error.message);
+    return;
+  }
+  if (error instanceof ConfigError) {
+    // Configuration failures in the command path are the tombstone
+    // key errors (Slice 5): the messages are written to be shown
+    // to an owner, with no secret in them.
     await respondOnce(interaction, ctx, command, deferred, error.message);
     return;
   }

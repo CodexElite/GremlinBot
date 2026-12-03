@@ -13,6 +13,7 @@ import type { Logger } from '../core/logger.js';
 import type { BackupStatusRead } from '../core/backup.js';
 import { EVENTSUB_STATE } from '../twitch/eventsub.js';
 import type { LinkDiagnostic } from '../modules/dashboard/payload.js';
+import type { TombstoneFileState, TombstoneKeyState } from '../core/tombstones.js';
 import { ADMIN_COMMANDS, ADMIN_COMMAND_NAMES } from './commands/index.js';
 import { handleAdminCommand, type AdminCommandContext } from '../modules/admin/index.js';
 
@@ -39,6 +40,21 @@ export interface BotStatus {
    * links dropped from the render, as field + reason code — never a
    * raw URL. Empty when the last render was clean. */
   dashboardDiagnostics: LinkDiagnostic[];
+  /**
+   * Deletion tombstone state (Slice 5, P1-12): the HMAC key health,
+   * the tombstone file health, unfinished purges, entries no loaded
+   * key can verify, and whether a restore marker stands. /status
+   * shows it honestly — a missing key or a standing marker means
+   * publishing is refused, and the owner sees why here instead of
+   * wondering why the dashboard stopped updating.
+   */
+  tombstones: {
+    keyState: TombstoneKeyState;
+    fileState: TombstoneFileState;
+    unfinished: number;
+    unverifiable: number;
+    restorePending: boolean;
+  };
 }
 
 /** The /status slash command. Guild-scoped at registration; the
@@ -73,6 +89,25 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     status.dashboardDiagnostics.length === 0
       ? 'none'
       : status.dashboardDiagnostics.map((d) => `${d.field}=${d.reason}`).join(', ');
+  // Slice 5: tombstone/key state, honestly. A missing or invalid
+  // key, a corrupt file, or a standing restore marker all refuse
+  // publishing — the owner sees the reason here, not a silent stall.
+  const tombstoneKey =
+    status.tombstones.keyState === 'ok'
+      ? 'ok'
+      : status.tombstones.keyState === 'missing'
+        ? 'MISSING — purge and publishing refused'
+        : status.tombstones.keyState === 'invalid'
+          ? 'INVALID — purge and publishing refused'
+          : status.tombstones.keyState === 'lost'
+            ? 'LOST — old tombstones unverifiable, publishing refused'
+            : 'loss acknowledged — old tombstones unverifiable';
+  const tombstoneFile =
+    status.tombstones.fileState === 'ok'
+      ? 'ok'
+      : status.tombstones.fileState === 'missing'
+        ? 'none yet (no deletions recorded)'
+        : 'CORRUPT — purge and publishing refused';
   const lines = [
     'Saber Lounge Bot — status',
     `Uptime: ${uptimeSeconds}s`,
@@ -84,6 +119,8 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     `Dashboard diagnostics: ${diagnostics}`,
     `Last event received: ${status.lastEventReceived === null ? 'none yet' : new Date(status.lastEventReceived).toISOString()}`,
     `Last backup: ${lastBackup}`,
+    `Tombstone key: ${tombstoneKey}`,
+    `Tombstone file: ${tombstoneFile} · ${status.tombstones.unfinished} unfinished purge(s)${status.tombstones.unverifiable > 0 ? ` · ${status.tombstones.unverifiable} unverifiable` : ''}${status.tombstones.restorePending ? ' · RESTORE PENDING — publishing refused until tombstones are re-applied' : ''}`,
   ];
   return lines.join('\n');
 }

@@ -73,4 +73,16 @@ export class DashboardStateRepository {
       )
       .run(guildId);
   }
+
+  /**
+   * Guild purge (P1-27): delete the guild's dashboard state row.
+   * The live Discord message is NOT deleted by this — it contains
+   * no identifiers, and deleting it is a Discord-side operation
+   * owned by the lifecycle (see the purge service). Returns true
+   * when a row was deleted.
+   */
+  deleteGuild(guildId: string): boolean {
+    const result = this.db.prepare('DELETE FROM dashboard_state WHERE guild_id = ?').run(guildId);
+    return result.changes === 1;
+  }
 }
