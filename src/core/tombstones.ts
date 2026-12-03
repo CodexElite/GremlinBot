@@ -48,8 +48,14 @@ import { ConfigError } from './errors.js';
  * store and log. Rotation keeps the old key for verification:
  * tombstones cannot be re-derived without the raw identifiers,
  * which are deleted. If every key is lost, publishing stays refused
- * until the owner explicitly acknowledges the loss (see
- * `DELETION_TOMBSTONE_KEYS_LOST`); old entries are then kept but
+ * while any entry is unverifiable — acknowledgement does NOT re-open
+ * it (owner decision D-P1-55, Dec 2, 2026, superseding the Slice 5
+ * behaviour where `DELETION_TOMBSTONE_KEYS_LOST=acknowledged`
+ * re-opened publishing). The env var is now only a marker that the
+ * owner knows the loss, visible in /status as `lost-acknowledged`;
+ * publishing resumes only when the keys are recovered, or after the
+ * deliberate owner reset procedure in docs/backup-and-restore.md
+ * that destroys the deletion record. Old entries are kept but
  * marked unverifiable, never deleted, never re-verified.
  *
  * Entry identity across rotation (P1-R20, D-P1-47): a tombstone's
@@ -94,7 +100,10 @@ export type TombstoneStatus = 'in-progress' | 'completed' | 'failed';
 /** Key health, for /status and the publish gate. `lost` means
  * entries exist whose key version matches no loaded key and the loss
  * has not been acknowledged; `lost-acknowledged` is the same state
- * after the owner explicitly accepted it. */
+ * after the owner explicitly accepted it — a marker only (D-P1-55):
+ * acknowledgement records that the loss is known, it does NOT
+ * re-open publishing, which stays refused while any entry is
+ * unverifiable. */
 export type TombstoneKeyState = 'ok' | 'missing' | 'invalid' | 'lost' | 'lost-acknowledged';
 /** Tombstone-file health, for /status and the publish gate. */
 export type TombstoneFileState = 'ok' | 'missing' | 'corrupt';
@@ -106,7 +115,11 @@ export interface TombstoneKeySet {
   /** Retired keys (verify old tombstones only, in order). */
   retired: string[];
   /** True when the owner explicitly acknowledged that all old keys
-   * are lost (`DELETION_TOMBSTONE_KEYS_LOST=acknowledged`). */
+   * are lost (`DELETION_TOMBSTONE_KEYS_LOST=acknowledged`). A marker
+   * only (D-P1-55): it records that the loss is known and is shown
+   * in /status as `lost-acknowledged`; it does NOT re-open
+   * publishing, which stays refused while any entry is
+   * unverifiable. */
   lostAcknowledged: boolean;
 }
 
@@ -180,8 +193,10 @@ export interface TombstoneEntry {
   completedAt?: number;
   /** When the last backup that could contain the identifier ages out. */
   ageOutAt?: number;
-  /** False when the age-out date is not yet assured (backups stalled). */
-  ageOutAssured?: boolean;
+  /** False when the predicted age-out date is not yet assured
+   * (backups stalled). This is a prediction, not verified expiry:
+   * see `AgeOutInfo.predictionAssured` in the purge service. */
+  predictionAssured?: boolean;
   /** Last failure, when an attempt ended without completing. */
   error?: string;
   /** True when no loaded key verifies this entry's key version. */
@@ -313,7 +328,7 @@ export function validateTombstoneEntry(value: unknown): TombstoneEntry | null {
   }
   if (value['completedAt'] !== undefined && typeof value['completedAt'] !== 'number') return null;
   if (value['ageOutAt'] !== undefined && typeof value['ageOutAt'] !== 'number') return null;
-  if (value['ageOutAssured'] !== undefined && typeof value['ageOutAssured'] !== 'boolean') {
+  if (value['predictionAssured'] !== undefined && typeof value['predictionAssured'] !== 'boolean') {
     return null;
   }
   if (value['error'] !== undefined && typeof value['error'] !== 'string') return null;
@@ -402,12 +417,17 @@ export function tombstoneLedgerState(dir: string): 'none' | 'unfinished' | 'unkn
  * by reading the file back from disk). Only this store writes the
  * file — nothing else in the bot touches it.
  *
- * Durability contract (P1-R21, D-P1-49): the in-memory cache is a
- * read model, never the proof of a write. `writeEntry` /
- * `updateEntry` build the next entry list, persist it, verify the
- * on-disk readback matches the intended list, and only then swap
- * the cache in. A failed save leaves the cache — and the file —
- * exactly as they were. A corrupt store refuses every write.
+ * Durability contract (P1-R21, D-P1-49; latch, D-P1-58): the
+ * in-memory cache is a read model, never the proof of a write.
+ * `writeEntry` / `updateEntry` build the next entry list, persist
+ * it, verify the on-disk readback matches the intended list, and
+ * only then swap the cache in. A failure before the rename leaves
+ * the cache — and the file — exactly as they were. A failure after
+ * the rename (readback mismatch, sentinel failure) latches the
+ * store degraded: the disk state is ambiguous, so no further write
+ * and no publishing happen until `attemptRecovery()` re-reads the
+ * file and proves what is on disk. A corrupt store refuses every
+ * write.
  */
 export class TombstoneStore {
   readonly dir: string;
@@ -419,6 +439,24 @@ export class TombstoneStore {
   private entriesCache: TombstoneEntry[];
   private fileState: TombstoneFileState;
   private ledgerEstablished: boolean;
+  /**
+   * Degraded latch (P1-R21 follow-up, D-P1-58): once a save fails
+   * ambiguously — after the rename, at readback or sentinel
+   * creation — the on-disk state is UNKNOWN, not "unchanged", so the
+   * store stops trusting its cache. While latched, every write is
+   * refused and publishing is refused, until `attemptRecovery()`
+   * re-reads the file from disk and confirms it matches either the
+   * intended state or the pre-save state. A failure before the
+   * rename does not latch: the live file was never touched, so the
+   * old state is provably intact.
+   */
+  private degraded = false;
+  /**
+   * The exact bytes the last save intended to land, while a save is
+   * in flight — the reference `attemptRecovery()` compares the disk
+   * against. Cleared on a verified save.
+   */
+  private lastIntended: string | null = null;
 
   constructor(opts: { dir: string; keys: TombstoneKeySet; logger: Logger; fs?: TombstoneFs }) {
     this.dir = opts.dir;
@@ -437,6 +475,22 @@ export class TombstoneStore {
         { file: TOMBSTONE_FILENAME },
         'deletion tombstone file is corrupt or lost; publishing and purge refused until it is repaired',
       );
+    }
+    // Sentinel migration (P1-R21 follow-up, D-P1-58): a ledger that
+    // predates the sentinel must get one once its file is verified
+    // on load — otherwise a later loss of the file would read as
+    // "no ledger ever existed". A failed migration latches the
+    // store degraded rather than running without the sentinel.
+    if (this.fileState === 'ok' && !this.fs.existsSync(this.sentinelPath)) {
+      try {
+        this.ensureSentinel();
+        this.ledgerEstablished = true;
+      } catch (error) {
+        this.latchDegraded(
+          'tombstone sentinel migration failed on load; the ledger is verified but its establishment marker could not be written',
+          error,
+        );
+      }
     }
   }
 
@@ -466,6 +520,14 @@ export class TombstoneStore {
     return this.fileState;
   }
 
+  /** Whether the store is latched degraded after an ambiguous
+   * persistence failure (P1-R21 follow-up, D-P1-58). While degraded,
+   * writes and publishing are refused until `attemptRecovery()`
+   * verifies the disk. */
+  isDegraded(): boolean {
+    return this.degraded;
+  }
+
   /** Whether a ledger was ever established (a tombstone was written
    * at least once). A missing file while this is true means the
    * ledger was lost, not that no deletions ever happened. */
@@ -473,18 +535,143 @@ export class TombstoneStore {
     return this.ledgerEstablished;
   }
 
+  /**
+   * Verified recovery from a degraded latch (P1-R21 follow-up,
+   * D-P1-58): re-read the ledger from disk and validate it. The
+   * recovery succeeds only when the disk matches either the state
+   * the failed save intended to land (`lastIntended` — the write
+   * did land, only the verification failed) or the in-memory cache
+   * (the write did not land — the pre-save state is intact). Any
+   * third state is unprovable, so the latch stays and the method
+   * returns false. A `missing` disk is a valid pre-save state only
+   * when the cache is also empty — a first write that never
+   * landed; a missing file against a non-empty cache is a loss,
+   * never a recovery. On success the cache is adopted from disk,
+   * the sentinel is ensured when a ledger exists, and the latch
+   * clears. Never throws for a merely unreadable file — that is a
+   * failed recovery, not a crash.
+   */
+  attemptRecovery(): boolean {
+    const onDisk = this.readFile();
+    if (onDisk.state === 'corrupt') {
+      this.logger.error(
+        { file: TOMBSTONE_FILENAME, state: onDisk.state },
+        'tombstone recovery failed: the ledger on disk is not a valid verified file; staying degraded',
+      );
+      return false;
+    }
+    const diskJson = stableStringify({ version: TOMBSTONE_FILE_VERSION, entries: onDisk.entries });
+    const cacheJson = stableStringify({
+      version: TOMBSTONE_FILE_VERSION,
+      entries: this.entriesCache,
+    });
+    const matchesIntended = this.lastIntended !== null && diskJson === this.lastIntended;
+    const matchesCache = diskJson === cacheJson;
+    if (!matchesIntended && !matchesCache) {
+      this.logger.error(
+        { file: TOMBSTONE_FILENAME },
+        'tombstone recovery failed: the ledger on disk matches neither the intended write nor the pre-save state; staying degraded',
+      );
+      return false;
+    }
+    if (onDisk.state === 'missing' && this.entriesCache.length > 0) {
+      this.logger.error(
+        { file: TOMBSTONE_FILENAME },
+        'tombstone recovery failed: the ledger file is missing while the cache holds entries; staying degraded',
+      );
+      return false;
+    }
+    if (onDisk.state === 'ok') {
+      try {
+        this.ensureSentinel();
+      } catch (error) {
+        this.logger.error(
+          { error: error instanceof Error ? error.message : 'unknown error' },
+          'tombstone recovery failed: the sentinel could not be written; staying degraded',
+        );
+        return false;
+      }
+    }
+    this.entriesCache = onDisk.entries;
+    this.fileState = onDisk.state;
+    this.ledgerEstablished = onDisk.established;
+    this.lastIntended = null;
+    this.degraded = false;
+    this.logger.info(
+      { file: TOMBSTONE_FILENAME, recoveredTo: matchesIntended ? 'intended' : 'pre-save' },
+      'tombstone store recovered from degraded state; publishing re-enabled',
+    );
+    return true;
+  }
+
+  /** Latch the store degraded: log fatally and refuse writes and
+   * publishing until verified recovery. The latch is in-memory —
+   * a restart re-reads the file and adopts it when it is valid,
+   * which is itself a verified recovery. */
+  private latchDegraded(message: string, cause?: unknown): void {
+    this.degraded = true;
+    this.logger.fatal(
+      { file: TOMBSTONE_FILENAME, error: cause instanceof Error ? cause.message : undefined },
+      message,
+    );
+  }
+
+  /**
+   * Create the establishment sentinel if it is missing, and fsync
+   * the DIRECTORY strictly afterwards: the sentinel's durability
+   * is the directory entry, not just the file bytes (P1-R21
+   * follow-up, D-P1-58) — a file fsync alone does not prove the
+   * name survives a crash. Throws when the sentinel cannot be
+   * created or durably recorded; callers latch degraded on that.
+   * A no-op when the sentinel already exists.
+   */
+  private ensureSentinel(): void {
+    if (this.fs.existsSync(this.sentinelPath)) return;
+    const fd = this.fs.openSync(this.sentinelPath, 'w', 0o600);
+    try {
+      this.fs.writeFileSync(fd, JSON.stringify({ version: 1, createdAt: Date.now() }));
+      this.fs.fsyncSync(fd);
+    } finally {
+      this.fs.closeSync(fd);
+    }
+    this.fsyncDir();
+  }
+
+  /**
+   * Fsync the data directory so a rename or a new file name is
+   * durable. Throws on failure: callers decide whether that is
+   * best-effort (the tombstone file's own directory fsync, where
+   * the file fsync + rename already give the atomicity) or strict
+   * (the sentinel, whose durability IS the directory entry —
+   * P1-R21 follow-up, D-P1-58).
+   */
+  private fsyncDir(): void {
+    const dirFd = this.fs.openSync(this.dir, 'r');
+    try {
+      this.fs.fsyncSync(dirFd);
+    } finally {
+      this.fs.closeSync(dirFd);
+    }
+  }
+
   /** Whether publishing may proceed for this guild: a usable key,
-   * a readable tombstone file, no unverifiable entries unless the
-   * loss was acknowledged, no restore marker standing, and no
-   * unfinished purge (in-progress OR failed — a failed purge may
-   * have left data behind, so publishing stays refused until the
-   * owner re-runs the purge or restarts and the resume completes
-   * it). This is the gate the dispatcher checks at cycle entry and
-   * the lifecycle checks immediately before every Discord publish
-   * — never silent publishing past unverifiable tombstones. */
+   * a readable tombstone file, no unverifiable entries, no restore
+   * marker standing, and no unfinished purge (in-progress OR failed
+   * — a failed purge may have left data behind, so publishing stays
+   * refused until the owner re-runs the purge or restarts and the
+   * resume completes it). A latched-degraded store also refuses
+   * (P1-R21 follow-up, D-P1-58): an unverified ledger cannot prove
+   * what was deleted. Acknowledgement does NOT satisfy the key
+   * requirement (D-P1-55): `lost-acknowledged` still refuses, so a
+   * lost key can never be waved through — publishing resumes only
+   * when the keys are recovered. This is the gate the dispatcher
+   * checks at cycle entry and the lifecycle checks immediately
+   * before every Discord publish — never silent publishing past
+   * unverifiable tombstones. */
   canPublish(): boolean {
+    if (this.degraded) return false;
     const keyState = this.keyState();
-    if (keyState !== 'ok' && keyState !== 'lost-acknowledged') return false;
+    if (keyState !== 'ok') return false;
     if (this.fileState === 'corrupt') return false;
     if (this.restoreMarkerPresent()) return false;
     return !this.entriesCache.some((entry) => entry.status !== 'completed');
@@ -662,13 +849,20 @@ export class TombstoneStore {
     this.fileState = 'ok';
   }
 
-  /** A corrupt store refuses every write (P1-R21): overwriting it
-   * could destroy the only record of deletions that already
-   * happened. Repair is an operator action + restart. */
+  /** A corrupt or degraded store refuses every write (P1-R21):
+   * overwriting it could destroy the only record of deletions
+   * that already happened, and a degraded store cannot prove what
+   * is on disk. Repair is an operator action + restart, or a
+   * verified `attemptRecovery()`. */
   private assertWritable(): void {
     if (this.fileState === 'corrupt') {
       throw new ConfigError(
         'The deletion tombstone file is corrupt or lost; refusing to overwrite it.',
+      );
+    }
+    if (this.degraded) {
+      throw new ConfigError(
+        'The deletion tombstone store is latched degraded after an unverified write; refusing to write until the ledger is verified (restart, or verified recovery).',
       );
     }
   }
@@ -748,14 +942,24 @@ export class TombstoneStore {
 
   /**
    * Persist the given entry list atomically and verify it from disk
-   * (P1-R21, D-P1-49): write a temp file in the same directory,
-   * fsync it, rename over the live file, fsync the directory entry,
-   * then read the live file back from disk, validate it, and compare
-   * it with what was intended. A mismatch or any failure throws —
-   * the caller keeps its old cache, so a failed save changes
-   * nothing in memory and nothing the bot will act on. The sentinel
-   * is created after the first verified write, so a later missing
-   * file is provably a loss.
+   * (P1-R21, D-P1-49; latch, D-P1-58): write a temp file in the
+   * same directory, fsync it, rename over the live file, fsync the
+   * directory entry, then read the live file back from disk,
+   * validate it, and compare it with what was intended. A mismatch
+   * or any failure throws — the caller keeps its old cache, so a
+   * failed save changes nothing in memory and nothing the bot will
+   * act on. The sentinel is created after the first verified write,
+   * so a later missing file is provably a loss.
+   *
+   * Failure semantics, and why they differ by step (P1-R21
+   * follow-up): a failure BEFORE the rename leaves the live file
+   * untouched, so the error may honestly say the previous ledger
+   * is unchanged and the store does NOT latch. A failure AT
+   * readback or sentinel creation happens AFTER the rename — the
+   * disk may hold the new state, the old state, or neither — so
+   * the error must NOT claim the ledger is unchanged: the store
+   * latches degraded, refuses further writes and publishing, and
+   * waits for `attemptRecovery()` to establish what is on disk.
    */
   private save(nextEntries: TombstoneEntry[]): void {
     const tmpPath = `${this.filePath}.tmp-${process.pid}`;
@@ -768,6 +972,7 @@ export class TombstoneStore {
       JSON.stringify({ version: TOMBSTONE_FILE_VERSION, entries: nextEntries }),
     ) as TombstoneFile;
     const intended = stableStringify(payload);
+    this.lastIntended = intended;
     try {
       const fd = this.fs.openSync(tmpPath, 'w', 0o600);
       try {
@@ -778,17 +983,15 @@ export class TombstoneStore {
       }
       this.fs.renameSync(tmpPath, this.filePath);
       try {
-        const dirFd = this.fs.openSync(this.dir, 'r');
-        try {
-          this.fs.fsyncSync(dirFd);
-        } finally {
-          this.fs.closeSync(dirFd);
-        }
+        this.fsyncDir();
       } catch {
         // Directory fsync is best effort (some filesystems refuse it);
         // the file fsync + rename already gives the atomicity.
       }
     } catch (error) {
+      // Before the rename: the live file was never touched, so the
+      // previous ledger IS unchanged and no latch is needed.
+      this.lastIntended = null;
       try {
         this.fs.rmSync(tmpPath, { force: true });
       } catch {
@@ -809,22 +1012,33 @@ export class TombstoneStore {
       readBack = null;
     }
     if (readBack === null || stableStringify(readBack) !== intended) {
+      // AFTER the rename: the disk state is ambiguous, not
+      // "unchanged". Latch degraded — do not let the bot publish
+      // or write again on a cache it cannot prove matches disk.
+      this.latchDegraded(
+        'Tombstone write could not be verified from disk; the on-disk ledger state is unknown. The store is latched degraded and publishing is refused until the ledger is verified.',
+      );
       throw new ConfigError(
-        'Tombstone write could not be verified from disk; the previous ledger is unchanged.',
+        'Tombstone write could not be verified from disk; the on-disk ledger state is unknown. The store is latched degraded and publishing is refused until the ledger is verified.',
       );
     }
     // The ledger is now established: record the sentinel so a later
     // missing file is recognised as loss, not emptiness. The
     // sentinel write is part of the save — if it fails, the save
     // fails, because establishment without a sentinel is a lie.
-    if (!this.ledgerEstablished) {
-      const fd = this.fs.openSync(this.sentinelPath, 'w', 0o600);
-      try {
-        this.fs.writeFileSync(fd, JSON.stringify({ version: 1, createdAt: Date.now() }));
-        this.fs.fsyncSync(fd);
-      } finally {
-        this.fs.closeSync(fd);
-      }
+    // A sentinel failure is also AFTER the rename, so it latches
+    // degraded for the same reason as a readback failure.
+    try {
+      this.ensureSentinel();
+    } catch (error) {
+      this.latchDegraded(
+        'Tombstone sentinel could not be written after a verified ledger write; the on-disk establishment state is unknown. The store is latched degraded and publishing is refused until the ledger is verified.',
+        error,
+      );
+      throw new ConfigError(
+        'Tombstone sentinel could not be written after a verified ledger write; the store is latched degraded and publishing is refused until the ledger is verified.',
+      );
     }
+    this.lastIntended = null;
   }
 }

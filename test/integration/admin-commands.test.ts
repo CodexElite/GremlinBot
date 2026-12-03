@@ -1,5 +1,7 @@
 import type Database from 'better-sqlite3';
 import { MessageFlags } from 'discord.js';
+import { utimesSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
@@ -1671,6 +1673,37 @@ describe('/owner purge — preview/confirm, tier, and guild gate (Slice 5, P1-11
     expect(done.content).toMatch(/Tombstone: [0-9a-f]{64}/);
     expect(done.content).not.toContain(TARGET);
     expect(Object.values(harness.purge.verifyPerson(TARGET)).every((n) => n === 0)).toBe(true);
+  });
+
+  it('states the backup age-out as a PREDICTION, never as verified expiry (P1-R23 follow-up, D-P1-57)', async () => {
+    const harness = buildHarness();
+    seedTarget(harness);
+    // A fresh local backup exists, so the reply can state a date.
+    const backup = join(harness.tombstoneDir, 'saber-lounge-2026-12-07.db');
+    writeFileSync(backup, 'x');
+    const at = new Date(NOW - 60 * 60 * 1000);
+    utimesSync(backup, at, at);
+    const preview = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET },
+      },
+    });
+    const code = confirmCode(preview.content);
+    const done = await invokeDeferred(harness, {
+      ...OWNER_CALL,
+      commandName: 'owner',
+      options: {
+        subcommandGroup: 'purge',
+        subcommand: 'user',
+        strings: { user_id: TARGET, confirm: code },
+      },
+    });
+    expect(done.content).toMatch(/predicted to age out on 20\d\d-\d\d-\d\d/);
+    expect(done.content).toMatch(/That is a prediction, not a verification/);
   });
 
   it('says plainly when no stored data names the person', async () => {

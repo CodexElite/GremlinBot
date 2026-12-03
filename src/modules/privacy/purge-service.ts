@@ -1,9 +1,11 @@
 import type Database from 'better-sqlite3';
+import { join } from 'node:path';
 import { ANONYMIZED_ACTOR } from '../../core/constants.js';
 import type { Clock } from '../../core/clock.js';
 import { AppError, ValidationError } from '../../core/errors.js';
 import type { Logger } from '../../core/logger.js';
 import { listBackups, readBackupJobHealth } from '../../core/backup.js';
+import { BACKUP_PURGE_LOCK_FILENAME, FileLock } from '../../core/file-lock.js';
 import type { BackupSnapshotEntry } from '../../core/tombstones.js';
 import {
   type TombstoneEntry,
@@ -175,10 +177,10 @@ const EMPTY_PERSON_COUNTS: PersonPurgeCounts = {
 
 /** Backup age-out computation (P1-26, P1-R23). */
 export interface AgeOutInfo {
-  /** When the newest backup that could contain the identifier ages out, or null when no local backups exist or the inventory is unknown. */
+  /** When the newest backup that could contain the identifier ages out, or null when no local backups exist or the inventory is unknown. This is a PREDICTION, never verified expiry: the verified state comes only from `verifyBackupExpiry` against the recorded pre-purge snapshot (P1-R23 follow-up, D-P1-57). */
   ageOutAt: number | null;
-  /** False when the age-out date is not yet assured (backups stalled, job unhealthy, or inventory unknown). */
-  assured: boolean;
+  /** Whether the PREDICTION is well-founded — the newest backup is fresh and the backup job is healthy. It does not mean the data is gone: a predicted date can still be wrong (rotation stalled after the prediction, an off-host copy), so replies must always call it "predicted". */
+  predictionAssured: boolean;
   /** Newest local backup's mtime, or null when there are none or the inventory is unknown. */
   newestBackupAt: number | null;
   /** How many local backup files exist (0 when the inventory is unknown — the count is not known then). */
@@ -190,16 +192,23 @@ export interface AgeOutInfo {
 }
 
 /**
- * Age-out from the backup files on disk: the newest backup that
- * could contain the identifier ages out `AGE_OUT_DAYS` after it
- * was taken, under normal rotation. Assured only when backups are
- * demonstrably still running — the newest backup is < 48 h old
- * AND, when a status directory is given, the backup job's own
- * status record shows a recent successful run. A recent mtime
- * alone cannot prove the job is running (a file can be recent
- * because it was copied), and an unreadable inventory cannot prove
- * anything at all: both make the date unassured instead of
- * promised. No local backups means nothing local to age out.
+ * Age-out PREDICTION from the backup files on disk: the newest backup
+ * that could contain the identifier ages out `AGE_OUT_DAYS` after it
+ * was taken, under normal rotation. The prediction is well-founded
+ * only when backups are demonstrably still running — the newest
+ * backup is < 48 h old AND, when a status directory is given, the
+ * backup job's own status record shows a recent successful run. A
+ * recent mtime alone cannot prove the job is running (a file can be
+ * recent because it was copied), and an unreadable inventory cannot
+ * prove anything at all: both make the prediction unassured instead
+ * of promised. No local backups means nothing local to age out.
+ *
+ * This is a prediction, not verified expiry (P1-R23 follow-up,
+ * D-P1-57): the date says when the data SHOULD be gone if rotation
+ * runs normally from here. Whether it IS gone is proven only by
+ * `verifyBackupExpiry` against the snapshot recorded at purge
+ * time. Nothing in this function inspects whether the recorded
+ * files were actually removed.
  */
 export function computeAgeOut(
   backupDir: string,
@@ -210,7 +219,7 @@ export function computeAgeOut(
   if (inventory.state === 'unknown') {
     return {
       ageOutAt: null,
-      assured: false,
+      predictionAssured: false,
       newestBackupAt: null,
       backupCount: 0,
       inventory: 'unknown',
@@ -220,7 +229,7 @@ export function computeAgeOut(
   if (inventory.backups.length === 0) {
     return {
       ageOutAt: null,
-      assured: true,
+      predictionAssured: true,
       newestBackupAt: null,
       backupCount: 0,
       inventory: 'empty',
@@ -231,7 +240,7 @@ export function computeAgeOut(
   if (newest === undefined) {
     return {
       ageOutAt: null,
-      assured: true,
+      predictionAssured: true,
       newestBackupAt: null,
       backupCount: 0,
       inventory: 'empty',
@@ -245,7 +254,7 @@ export function computeAgeOut(
   }
   return {
     ageOutAt: newest.mtime + AGE_OUT_DAYS * 24 * 60 * 60 * 1000,
-    assured: fresh && jobHealthy,
+    predictionAssured: fresh && jobHealthy,
     newestBackupAt: newest.mtime,
     backupCount: inventory.backups.length,
     inventory: 'ok',
@@ -494,6 +503,33 @@ export class PurgeService {
     }
   }
 
+  /**
+   * Take the backup/purge exclusion lock (P1-R23 follow-up,
+   * D-P1-56), or return null when another process holds it. The
+   * lock file lives beside the tombstone ledger (the data dir) —
+   * the same path the backup job locks — so a purge and a backup
+   * can never be inside their windows at once, in either order.
+   * A null return is a fail-closed refusal, not an error: the
+   * caller reports 'backup-in-progress' and deletes nothing.
+   * Throws (fail closed) only when `flock` itself cannot run —
+   * a purge without the exclusion could interleave with a backup.
+   */
+  private tryAcquireBackupPurgeLock(): FileLock | null {
+    const lock = new FileLock(join(this.deps.tombstones.dir, BACKUP_PURGE_LOCK_FILENAME));
+    let held: boolean;
+    try {
+      held = lock.tryAcquire();
+    } catch (error) {
+      throw new AppError(
+        'PURGE_FAILED',
+        `The backup/purge exclusion lock could not be taken; refusing to purge without it: ${
+          error instanceof Error ? error.message : 'unknown error'
+        }`,
+      );
+    }
+    return held ? lock : null;
+  }
+
   // -- person purge -----------------------------------------------
 
   /** Verification search (R2-006): rows naming the identifier anywhere, per table. Zero everywhere is the only pass. */
@@ -624,8 +660,8 @@ export class PurgeService {
       existing !== undefined
         ? { hash: existing.hash, keyVersion: existing.keyVersion }
         : this.deps.tombstones.computeHash('person', identifier);
-    let ageOut = this.ageOutNow(now);
-    let entry = existing ?? this.deps.tombstones.getEntry(hash);
+    const ageOut = this.ageOutNow(now);
+    const entry = existing ?? this.deps.tombstones.getEntry(hash);
     const preCounts = this.verifyPerson(identifier);
     if (entry?.status === 'completed' && this.personTotal(preCounts) === 0) {
       return {
@@ -638,6 +674,60 @@ export class PurgeService {
         dashboardRefreshQueued: false,
       };
     }
+    // Cross-process exclusion (P1-R23 follow-up, D-P1-56): the
+    // purge holds the same lock the backup job holds across its
+    // snapshot-through-rename window, from before the entry is
+    // written through the completion snapshot. A backup that
+    // renames into place during this window is included in the
+    // snapshot; a backup snapshotting pre-purge rows either lands
+    // before this lock (included) or after it (post-purge data).
+    // When the lock is held, the purge fails closed with
+    // 'backup-in-progress' and deletes nothing — the next run
+    // retries and snapshots whatever landed meanwhile.
+    const lock = this.tryAcquireBackupPurgeLock();
+    if (lock === null) {
+      this.deps.logger.error(
+        { tombstoneHash: hash },
+        'person purge refused: the backup/purge exclusion lock is held by another process',
+      );
+      return {
+        hash,
+        completed: false,
+        alreadyCompleted: false,
+        counts: { ...EMPTY_PERSON_COUNTS },
+        remaining: { ...preCounts },
+        ageOut,
+        error: 'backup-in-progress',
+        dashboardRefreshQueued: false,
+      };
+    }
+    try {
+      return this.executePersonLocked(identifier, actorId, hash, keyVersion, entry, ageOut, now);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * The purge work itself, run only while the backup/purge
+   * exclusion lock is held (see `executePersonInternal`). Writes
+   * the entry, deletes/scrubs every identifier-bearing field,
+   * verifies to zero, writes the completion audit, re-verifies,
+   * then snapshots the backup inventory for expiry verification.
+   * The entry is written before any row is purged, so a crash
+   * after this point is resumable from the entry itself (P1-33).
+   */
+  private executePersonLocked(
+    identifier: string,
+    actorId: string,
+    hash: string,
+    keyVersion: string,
+    existingEntry: TombstoneEntry | undefined,
+    initialAgeOut: AgeOutInfo,
+    now: number,
+  ): PurgeResult {
+    let entry = existingEntry;
+    let ageOut = initialAgeOut;
     if (entry === undefined) {
       this.deps.tombstones.writeEntry({
         hash,
@@ -875,7 +965,7 @@ export class PurgeService {
         tombstoneHash: hash,
         counts,
         ageOutAt: ageOut.ageOutAt === null ? null : new Date(ageOut.ageOutAt).toISOString(),
-        ageOutAssured: ageOut.assured,
+        predictionAssured: ageOut.predictionAssured,
         at: new Date(now).toISOString(),
       },
     });
@@ -891,7 +981,7 @@ export class PurgeService {
     const patch: Partial<TombstoneEntry> = {
       status: 'completed',
       completedAt: now,
-      ageOutAssured: ageOut.assured,
+      predictionAssured: ageOut.predictionAssured,
       counts: { ...counts },
       updatedAt: now,
       backupsAtPurge: ageOut.snapshot.map((snapshot) => ({ ...snapshot })),
@@ -1048,7 +1138,30 @@ export class PurgeService {
     return this.deps.runExclusive(() => this.executeGuildInternal(actorId));
   }
 
-  private async executeGuildInternal(actorId: string): Promise<PurgeResult> {
+  /**
+   * The command path for a guild purge, run inside the dispatcher's
+   * executor turn. Re-checks the guild-purge gate HERE — not just
+   * in `executeGuild` before the executor — because the gate can
+   * close while the command waits for its turn (P1-R24 follow-up,
+   * D-P1-59): the owner may have disabled the purge, or an earlier
+   * guild purge may have deleted the `guild_purge_enabled` setting
+   * itself. A gate that closed while waiting refuses the purge
+   * with nothing deleted; the already-consumed confirmation code
+   * is spent, and the owner re-previews for a fresh one. System
+   * resume / re-application must NOT call this method — it uses
+   * `executeGuildRecovery` instead, which bypasses the gate
+   * explicitly (a completed guild purge deletes the gate setting,
+   * so the gate can never be on when a resume runs).
+   */
+  private async executeGuildInternal(
+    actorId: string,
+    opts: { recovery?: boolean } = {},
+  ): Promise<PurgeResult> {
+    if (opts.recovery !== true && !this.deps.isGuildPurgeEnabled()) {
+      throw new ValidationError(
+        'Guild purge is disabled. An owner must set guild_purge_enabled to true first.',
+      );
+    }
     const now = this.deps.clock.now();
     this.assertNoUnverifiableUnfinished();
     const existing = this.resolveGuildEntry();
@@ -1056,9 +1169,9 @@ export class PurgeService {
       existing !== undefined
         ? { hash: existing.hash, keyVersion: existing.keyVersion }
         : this.deps.tombstones.computeHash('guild', this.deps.guildId);
-    let ageOut = this.ageOutNow(now);
+    const ageOut = this.ageOutNow(now);
     const preCounts = this.countGuildRowsExcludingCompletion(hash);
-    let entry = existing ?? this.deps.tombstones.getEntry(hash);
+    const entry = existing ?? this.deps.tombstones.getEntry(hash);
     if (entry?.status === 'completed' && this.guildTotal(preCounts) === 0) {
       // An outstanding manual delete is retried even on the
       // already-completed path (P1-R22, D-P1-52): the purge is done
@@ -1085,6 +1198,85 @@ export class PurgeService {
         ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
       };
     }
+    // Cross-process exclusion (P1-R23 follow-up, D-P1-56): same
+    // lock as the person purge — held from before the entry is
+    // written through the completion snapshot, so a backup cannot
+    // interleave with the guild deletion either. When the lock is
+    // held, the purge fails closed with 'backup-in-progress' and
+    // deletes nothing.
+    const lock = this.tryAcquireBackupPurgeLock();
+    if (lock === null) {
+      this.deps.logger.error(
+        { tombstoneHash: hash },
+        'guild purge refused: the backup/purge exclusion lock is held by another process',
+      );
+      return {
+        hash,
+        completed: false,
+        alreadyCompleted: false,
+        counts: {},
+        remaining: { ...preCounts },
+        ageOut,
+        error: 'backup-in-progress',
+        dashboardRefreshQueued: false,
+      };
+    }
+    try {
+      return await this.executeGuildLocked(actorId, hash, keyVersion, entry, ageOut, now);
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * The system recovery path for a guild purge (P1-R24 follow-up,
+   * D-P1-59): startup resume and restore re-application. It
+   * bypasses the guild-purge gate EXPLICITLY — a completed guild
+   * purge deletes the `guild_purge_enabled` setting itself, so the
+   * gate can never be on when a resume runs, and a restore
+   * re-purge must complete even though the setting is gone. The
+   * bypass is recorded as a `recovery-bypass` step on the
+   * tombstone entry (when one exists) and logged, so it is visible
+   * in the durable record — never an implicit skip. No audit_log
+   * row is written for the bypass: the guild purge deletes audit
+   * rows, and `verifyGuildCompletion` requires exactly one audit
+   * row (the anonymous completion record).
+   */
+  async executeGuildRecovery(): Promise<PurgeResult> {
+    const now = this.deps.clock.now();
+    const entry = this.resolveGuildEntry();
+    if (entry !== undefined) {
+      this.deps.tombstones.updateEntry(entry.hash, {
+        steps: [{ name: 'recovery-bypass', at: now, counts: {} }],
+        updatedAt: now,
+      });
+    }
+    this.deps.logger.warn(
+      { tombstoneHash: entry?.hash ?? 'none' },
+      'guild purge recovery bypasses the guild-purge gate: the gate setting is itself a guild row, so a resume or restore re-purge cannot require it to be on',
+    );
+    return this.executeGuildInternal('system', { recovery: true });
+  }
+  /**
+   * The guild purge work itself, run only while the backup/purge
+   * exclusion lock is held (see `executeGuildInternal`). Deletes
+   * the live dashboard message best-effort first (the state row
+   * holds its location), then every guild row, verifies to the
+   * single anonymous completion record, and snapshots the backup
+   * inventory for expiry verification. The entry is written before
+   * any row is purged, so a crash after this point is resumable
+   * from the entry itself (P1-33).
+   */
+  private async executeGuildLocked(
+    actorId: string,
+    hash: string,
+    keyVersion: string,
+    existingEntry: TombstoneEntry | undefined,
+    initialAgeOut: AgeOutInfo,
+    now: number,
+  ): Promise<PurgeResult> {
+    let entry = existingEntry;
+    let ageOut = initialAgeOut;
     if (entry === undefined) {
       this.deps.tombstones.writeEntry({
         hash,
@@ -1287,7 +1479,7 @@ export class PurgeService {
             continue;
           }
           outcome.resumed += 1;
-          const result = await this.executeGuildInternal('system');
+          const result = await this.executeGuildRecovery();
           if (result.completed) outcome.completed += 1;
           else outcome.failed.push({ hash: entry.hash, error: result.error ?? 'PURGE_FAILED' });
           continue;
@@ -1389,7 +1581,7 @@ export class PurgeService {
             continue;
           }
           outcome.resumed += 1;
-          const result = await this.executeGuildInternal('system');
+          const result = await this.executeGuildRecovery();
           if (result.completed) outcome.completed += 1;
           else outcome.failed.push({ hash: entry.hash, error: result.error ?? 'PURGE_FAILED' });
           continue;

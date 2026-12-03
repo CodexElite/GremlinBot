@@ -13,6 +13,7 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { backupDatabaseSync, checkIntegrity, openDatabase } from '../db/connection.js';
 import type { Logger } from './logger.js';
+import { BACKUP_PURGE_LOCK_FILENAME, FileLock } from './file-lock.js';
 import { tombstoneLedgerState } from './tombstones.js';
 
 /**
@@ -65,7 +66,12 @@ export type BackupFailureReason =
   /** A purge is mid-flight: the backup is deferred, not taken, so it cannot capture pre-purge data (P1-R23, D-P1-53). */
   | 'purge-in-progress'
   /** The tombstone ledger could not be read, so a mid-flight purge cannot be ruled out (P1-R23, D-P1-53). */
-  | 'tombstone-unreadable';
+  | 'tombstone-unreadable'
+  /** Another process holds the backup/purge exclusion lock — a purge,
+   * another backup, or an external backup is inside its window
+   * (P1-R23 follow-up, D-P1-56). The backup defers rather than
+   * interleaving. */
+  | 'backup-in-progress';
 
 /** Durable, nonsecret record of one backup run. */
 export interface BackupOutcome {
@@ -375,7 +381,10 @@ export function readBackupJobHealth(
  * On any failure the previous verified backups are left untouched;
  * rotation runs only after a successful integrity check, and a rotation
  * cleanup failure is logged as a warning without failing an otherwise
- * good backup.
+ * good backup. The snapshot-through-rename window is serialized
+ * against purges by the backup/purge exclusion lock (P1-R23
+ * follow-up, D-P1-56) — the ledger check before it is only an early
+ * deferral, not the serialization.
  *
  * Never throws for a backup failure; the caller decides the process exit
  * code from the returned outcome.
@@ -422,7 +431,10 @@ export function runBackup(
   // ledger cannot prove no purge is running, so it defers too —
   // fail closed, with a distinct reason code. The deferral is a
   // failure outcome (exit 1) so the operator's scheduler retries
-  // it; the previous verified backups are untouched.
+  // it; the previous verified backups are untouched. This ledger
+  // check is only a cheap early deferral with a specific reason —
+  // it is NOT the serialization (a check-then-act race remains
+  // between it and the snapshot). The lock below is.
   const ledgerState = tombstoneLedgerState(statusDir);
   if (ledgerState === 'unfinished' || ledgerState === 'unknown') {
     const reason = ledgerState === 'unfinished' ? 'purge-in-progress' : 'tombstone-unreadable';
@@ -451,6 +463,64 @@ export function runBackup(
         requiredBytes: outcome.requiredBytes,
       },
       'backup preflight failed; backup aborted, previous backup preserved',
+    );
+    writeBackupStatus(statusDir, outcome, logger);
+    return outcome;
+  }
+
+  // Cross-process exclusion (P1-R23 follow-up, D-P1-56): the
+  // ledger check above is a TOCTOU preflight — a purge could start
+  // after it and still be mid-flight when VACUUM INTO snapshots
+  // pre-purge rows, and the purge's completion snapshot could miss
+  // a backup that renames into place after it. The lock is the
+  // serialization: it is held from before the snapshot through the
+  // final rename, and a purge holds the same lock from before its
+  // inventory capture through its completion snapshot, so the two
+  // windows can never overlap. The lock file lives beside the
+  // database (the status dir) — the same path the purge service
+  // locks — and is never unlinked, so every process contends on
+  // the same inode. Rotation runs after release: deleting an old
+  // file after the rename cannot resurrect deleted data in a
+  // purge's snapshot (a file the snapshot lists and rotation then
+  // deletes reads as "gone", i.e. verified).
+  const backupPurgeLock = new FileLock(join(statusDir, BACKUP_PURGE_LOCK_FILENAME));
+  let lockHeld: boolean;
+  try {
+    lockHeld = backupPurgeLock.tryAcquire();
+  } catch (error) {
+    // flock unrunnable: fail closed — a backup taken without the
+    // exclusion could interleave with a purge.
+    const outcome = failure(
+      'backup-failed',
+      preflight.dbBytes,
+      preflight.freeBytes,
+      preflight.requiredBytes,
+    );
+    logger.fatal({ error }, 'backup/purge exclusion lock could not be taken; backup aborted');
+    writeBackupStatus(statusDir, outcome, logger);
+    return outcome;
+  }
+  if (!lockHeld) {
+    // Another process holds the exclusion — a purge, another
+    // backup, or an external backup is inside its window. Re-read
+    // the ledger for the specific reason: a mid-flight purge is
+    // reported as one, anything else as a held lock.
+    const state = tombstoneLedgerState(statusDir);
+    const reason =
+      state === 'unfinished'
+        ? 'purge-in-progress'
+        : state === 'unknown'
+          ? 'tombstone-unreadable'
+          : 'backup-in-progress';
+    const outcome = failure(
+      reason,
+      preflight.dbBytes,
+      preflight.freeBytes,
+      preflight.requiredBytes,
+    );
+    logger.fatal(
+      { reason },
+      'backup deferred: the backup/purge exclusion lock is held by another process',
     );
     writeBackupStatus(statusDir, outcome, logger);
     return outcome;
@@ -486,6 +556,13 @@ export function runBackup(
         renameSync(staging, finalPath);
         staging = ''; // Renamed: nothing left to clean up.
         logger.info({ backupFile: basename(finalPath) }, 'backup complete');
+
+        // Release the exclusion now that the snapshot is finalized:
+        // rotation only deletes already-finalized files, and a
+        // purge snapshotting after this point either sees the new
+        // file or sees it gone — both correct.
+        backupPurgeLock.release();
+        lockHeld = false;
 
         // Rotation: keep the last 7 (Spec §7). Runs only on success, and
         // a cleanup failure here must not fail an otherwise good backup.
@@ -541,6 +618,10 @@ export function runBackup(
     logger.fatal({ error }, 'source database could not be opened; backup aborted');
   }
   if (staging !== '') removeQuietly(staging);
+  // Every failure path above leaves the lock held; release it here
+  // so a failed run cannot block the next backup or purge. The
+  // success path already released it after the rename.
+  if (lockHeld) backupPurgeLock.release();
   writeBackupStatus(statusDir, outcome, logger);
   return outcome;
 }

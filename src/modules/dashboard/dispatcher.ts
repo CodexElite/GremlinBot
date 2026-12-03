@@ -130,32 +130,43 @@ export class DashboardDispatcher {
 
   /**
    * Tombstone publish gate (Slice 5, P1-24/F-5). True when the store
-   * allows publishing. When the gate is closed, resume unfinished
-   * purges once (throttled to one attempt a minute — a failed purge
-   * must not be retried every poll cycle), then re-check. A still-
-   * closed gate refuses the cycle: no job is claimed, no lifecycle
-   * call is made, and the refusal is logged at most once a minute.
-   * The gate is checked inside the executor turn, so the resume and
-   * the refusal are serialized with dispatch.
+   * allows publishing. When the gate is closed, first try a verified
+   * recovery when the store is latched degraded (P1-R21 follow-up,
+   * D-P1-58) — a save that failed ambiguously may have landed after
+   * all, and recovery re-reads the file to prove it — then resume
+   * unfinished purges once (both throttled to one attempt a minute
+   * — a failed purge or a failed recovery must not be retried every
+   * poll cycle), then re-check. A still-closed gate refuses the
+   * cycle: no job is claimed, no lifecycle call is made, and the
+   * refusal is logged at most once a minute. The gate is checked
+   * inside the executor turn, so the resume and the refusal are
+   * serialized with dispatch.
    */
   private async ensurePublishable(): Promise<boolean> {
     if (this.deps.tombstones.canPublish()) return true;
     const now = this.deps.clock.now();
-    if (this.deps.resumeUnfinished !== undefined && now - this.lastResumeAttemptAt >= 60_000) {
+    if (now - this.lastResumeAttemptAt >= 60_000) {
       this.lastResumeAttemptAt = now;
-      try {
-        const outcome = await this.deps.resumeUnfinished();
-        if (outcome.failed.length > 0) {
-          this.deps.logger.warn(
-            { failed: outcome.failed.map((failure) => failure.hash) },
-            'purge resume had failures; publishing stays refused',
+      if (this.deps.tombstones.isDegraded()) {
+        // attemptRecovery never throws for a merely unreadable
+        // file; it returns false and the gate stays closed.
+        this.deps.tombstones.attemptRecovery();
+      }
+      if (this.deps.resumeUnfinished !== undefined) {
+        try {
+          const outcome = await this.deps.resumeUnfinished();
+          if (outcome.failed.length > 0) {
+            this.deps.logger.warn(
+              { failed: outcome.failed.map((failure) => failure.hash) },
+              'purge resume had failures; publishing stays refused',
+            );
+          }
+        } catch (error) {
+          this.deps.logger.error(
+            { error: describeDiscordError(error) },
+            'purge resume failed; publishing stays refused',
           );
         }
-      } catch (error) {
-        this.deps.logger.error(
-          { error: describeDiscordError(error) },
-          'purge resume failed; publishing stays refused',
-        );
       }
     }
     if (this.deps.tombstones.canPublish()) return true;

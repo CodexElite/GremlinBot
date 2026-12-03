@@ -1,4 +1,14 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  openSync as nodeOpenSync,
+  readFileSync,
+  renameSync as nodeRenameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeFileSync as nodeWriteFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -11,6 +21,7 @@ import {
   nodeTombstoneFs,
   TombstoneStore,
   TOMBSTONE_FILENAME,
+  TOMBSTONE_SENTINEL_FILENAME,
   type TombstoneFs,
 } from '../../src/core/tombstones.js';
 import { ConfigError } from '../../src/core/errors.js';
@@ -193,14 +204,17 @@ describe('tombstone store — file, gate, and verification (P1-12, P1-25, F-3)',
     expect(lost.canPublish()).toBe(false);
     expect(lost.listUnverifiable()).toHaveLength(1);
     expect(lost.verifyCandidate('person', TARGET, lost.getEntry(hash)!)).toBe(false);
-    // Acknowledged loss: gate re-opens, entries stay marked unverifiable.
+    // Acknowledged loss (D-P1-55): the state is reported as
+    // acknowledged, but the gate stays CLOSED — acknowledgement
+    // records that the loss is known, it does not re-open
+    // publishing while entries are unverifiable.
     const acknowledged = new TombstoneStore({
       dir,
       keys: { current: OTHER_KEY, retired: [], lostAcknowledged: true },
       logger: testLogger,
     });
     expect(acknowledged.keyState()).toBe('lost-acknowledged');
-    expect(acknowledged.canPublish()).toBe(true);
+    expect(acknowledged.canPublish()).toBe(false);
     expect(acknowledged.listUnverifiable()).toHaveLength(1);
   });
 
@@ -354,6 +368,11 @@ describe('tombstone persistence verification (P1-R21, D-P1-48/D-P1-49)', () => {
     expect(store.listEntries()).toEqual([]);
     expect(store.tombstoneFileState()).toBe('missing');
     expect(existsSync(join(dir, TOMBSTONE_FILENAME))).toBe(false);
+    // The failure happened BEFORE the rename: the live file was
+    // never touched, so the store does NOT latch degraded — the
+    // previous ledger is provably unchanged (P1-R21 follow-up).
+    expect(store.isDegraded()).toBe(false);
+    expect(store.canPublish()).toBe(true);
   });
 
   it('a lying disk — the readback does not match what was written — fails the write', () => {
@@ -387,5 +406,249 @@ describe('tombstone persistence verification (P1-R21, D-P1-48/D-P1-49)', () => {
     ).toThrow();
     // The cache was not mutated by the failed save.
     expect(store.listEntries()).toEqual([]);
+    // The failure happened AFTER the rename (the disk holds '{}',
+    // not the intended entry), so the disk state is ambiguous —
+    // the store latches degraded and refuses publishing and
+    // further writes until verified recovery (P1-R21 follow-up).
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow(/degraded/);
+  });
+});
+
+describe('tombstone degraded latch and verified recovery (P1-R21 follow-up, D-P1-58)', () => {
+  function entryFor(store: TombstoneStore): { hash: string; keyVersion: string } {
+    return store.computeHash('person', TARGET);
+  }
+
+  it('a sentinel creation failure latches degraded; verified recovery adopts the intended write', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // Fail the sentinel write exactly once: the ledger write lands,
+    // but its establishment marker does not.
+    let failSentinel = true;
+    const sentinelFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      openSync: (path, flags, mode) => {
+        if (failSentinel && path.endsWith(TOMBSTONE_SENTINEL_FILENAME)) {
+          failSentinel = false;
+          throw new Error('simulated sentinel failure');
+        }
+        return nodeOpenSync(path, flags, mode);
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: sentinelFs,
+    });
+    const { hash, keyVersion } = entryFor(store);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow(/sentinel/);
+    // The ledger file holds the entry (the rename landed); the
+    // cache was not swapped in, and the store is latched.
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
+    expect(store.listEntries()).toEqual([]);
+    expect(JSON.parse(readFileSync(join(dir, TOMBSTONE_FILENAME), 'utf8')).entries).toHaveLength(1);
+    // Verified recovery: the disk matches the intended write, so
+    // the store adopts it, writes the sentinel, and clears the latch.
+    expect(store.attemptRecovery()).toBe(true);
+    expect(store.isDegraded()).toBe(false);
+    expect(store.canPublish()).toBe(false); // unfinished entry still refuses publishing
+    expect(store.listEntries()).toHaveLength(1);
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    expect(store.isLedgerEstablished()).toBe(true);
+    // And the store is writable again.
+    const { hash: hash2 } = store.computeHash('person', FIXTURES.moderatorId);
+    store.writeEntry({
+      hash: hash2,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(store.listEntries()).toHaveLength(2);
+  });
+
+  it('a rename that silently does nothing latches, and recovery adopts the pre-save state', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // The rename is a no-op exactly once: the live file keeps the
+    // old (empty) content, so the readback cannot match.
+    let failRenameOnce = true;
+    const noRenameFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      renameSync: (oldPath, newPath) => {
+        if (failRenameOnce) {
+          failRenameOnce = false;
+          return;
+        }
+        nodeRenameSync(oldPath, newPath);
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: noRenameFs,
+    });
+    const { hash, keyVersion } = entryFor(store);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow(/could not be verified from disk/);
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
+    // Recovery: the disk holds the pre-save state (empty), which
+    // matches the cache — the write provably did not land, so the
+    // old state is intact and the latch can clear.
+    expect(store.attemptRecovery()).toBe(true);
+    expect(store.isDegraded()).toBe(false);
+    expect(store.listEntries()).toEqual([]);
+    expect(store.canPublish()).toBe(true);
+    // A follow-up write (with a real rename now) lands normally.
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(store.listEntries()).toHaveLength(1);
+  });
+
+  it('recovery stays degraded when the disk matches neither the intended nor the pre-save state', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // The lying disk from the persistence suite: the live file
+    // ends up '{}' — neither the intended entry nor the old state.
+    const lyingFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      writeFileSync: (fd) => {
+        nodeTombstoneFs.writeFileSync(fd, '{}');
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: lyingFs,
+    });
+    const { hash, keyVersion } = entryFor(store);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow();
+    expect(store.isDegraded()).toBe(true);
+    expect(store.attemptRecovery()).toBe(false);
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
+  });
+
+  it('a pre-sentinel ledger gets its sentinel on load after the file is verified', () => {
+    const { store, dir } = makeTestTombstones();
+    const { hash, keyVersion } = entryFor(store);
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    // Simulate a deployment that predates the sentinel: the ledger
+    // exists, the marker does not.
+    rmSync(join(dir, TOMBSTONE_SENTINEL_FILENAME));
+    const migrated = new TombstoneStore({ dir, keys: keysWith(TEST_KEY), logger: testLogger });
+    expect(migrated.tombstoneFileState()).toBe('ok');
+    expect(migrated.isDegraded()).toBe(false);
+    expect(migrated.isLedgerEstablished()).toBe(true);
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    expect(migrated.listEntries()).toHaveLength(1);
+    // And a later loss of the file is recognised as loss, not emptiness.
+    rmSync(join(dir, TOMBSTONE_FILENAME));
+    const afterLoss = new TombstoneStore({ dir, keys: keysWith(TEST_KEY), logger: testLogger });
+    expect(afterLoss.tombstoneFileState()).toBe('corrupt');
+    expect(afterLoss.canPublish()).toBe(false);
+  });
+
+  it('a failed sentinel migration on load latches degraded instead of running without one', () => {
+    const { store, dir } = makeTestTombstones();
+    const { hash, keyVersion } = entryFor(store);
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    rmSync(join(dir, TOMBSTONE_SENTINEL_FILENAME));
+    // The sentinel cannot be created on load (every attempt fails).
+    const failingFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      openSync: (path, flags, mode) => {
+        if (path.endsWith(TOMBSTONE_SENTINEL_FILENAME)) {
+          throw new Error('simulated sentinel failure');
+        }
+        return nodeOpenSync(path, flags, mode);
+      },
+    };
+    const migrated = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: failingFs,
+    });
+    expect(migrated.tombstoneFileState()).toBe('ok');
+    expect(migrated.isDegraded()).toBe(true);
+    expect(migrated.canPublish()).toBe(false);
   });
 });

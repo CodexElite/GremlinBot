@@ -101,8 +101,9 @@ that has never been restored is treated as no backup.
 ## Monthly backup verification (Slice 5, P1-26; Issue #12, P1-R23)
 
 Once a month, the operator verifies rotation is actually running —
-a purge reply's age-out date is only assured while backups run, so a
-stalled rotation must be caught here, not at purge time:
+a purge reply's predicted age-out date is only well-founded while
+backups run, so a stalled rotation must be caught here, not at purge
+time:
 
 1. List the backup files (`docker compose exec bot ls -l /backups`,
    or list the host backup directory): confirm the newest file is
@@ -129,10 +130,10 @@ stalled rotation must be caught here, not at purge time:
    expiry state is **unknown**, never verified: fix backup access
    first and promise no age-out date until then.
 
-## Backup / purge coordination (Issue #12, P1-R23, D-P1-53)
+## Backup / purge coordination (Issue #12, P1-R23, D-P1-53; follow-up D-P1-56)
 
 A backup taken while a purge is mid-flight could capture pre-purge
-data, so the two are serialized:
+data, so the two are serialized — by a lock, not just by a check:
 
 - The nightly backup job checks the tombstone ledger before it
   starts. While any deletion is unfinished, or the ledger is corrupt
@@ -141,11 +142,61 @@ data, so the two are serialized:
   no backup file is written, the outcome is recorded as a failure
   (`purge-in-progress` or `tombstone-unreadable`), and the operator's
   scheduler retries it. Previous verified backups are untouched.
+  This check is only an early deferral: a purge could start after
+  it, so it is NOT the serialization.
+- **The exclusion lock is the serialization.** The backup holds a
+  kernel `flock` on `backup-purge.lock` beside the database from
+  before its snapshot through the final rename; a purge holds the
+  same lock from before its tombstone entry is written through its
+  completion snapshot. Whoever takes it first wins; the other
+  defers (`backup-in-progress`) or fails closed and retries. The
+  lock file is never deleted — every process contends on the same
+  inode.
+- **External backups must take the same lock.** Any live-database
+  reader that is not the bot's own backup job — a volume snapshot,
+  a direct `VACUUM INTO`, a `sqlite3` backup, or any other script
+  that reads the live database file — must run inside the lock, or
+  it can interleave with a purge exactly the way the ledger check
+  alone cannot prevent:
+
+  ```
+  flock -x <data-dir>/backup-purge.lock -c '<your backup command>'
+  ```
+
+  where `<data-dir>` is the directory holding the database (the
+  same directory that holds `deletion-tombstones.json`). The lock
+  is advisory: it excludes only processes that take it, so a
+  backup that ignores this protocol is unprotected by design — do
+  not run one against the live database. Copying already-finalized
+  backup files out of `/backups` needs no lock: a file is immutable
+  after its rename, so it is either in a purge's snapshot or
+  post-purge data.
+
 - Rotation deletes nothing while the backup inventory is unreadable
   — an unknown inventory is never treated as empty.
 - A purge records the backups that existed at purge time on its
   tombstone entry, so the monthly verification (above) can confirm
   those exact files aged out.
+
+## Tombstone ledger degraded (Issue #12 follow-up, D-P1-58)
+
+If a tombstone write fails ambiguously — after the new ledger was
+renamed into place but before the write could be verified from
+disk — the store latches **degraded**: `/status` reports
+`DEGRADED — tombstone persistence unverified`, publishing is
+refused, and no further purge can start. The latch means the
+on-disk state is unknown, not that the data is lost. The bot
+attempts verified recovery on its own (it re-reads the file and
+adopts it only when it matches the intended write or the pre-save
+state); a restart does the same. If `/status` still shows
+DEGRADED after a restart, the file itself needs operator
+attention: inspect `deletion-tombstones.json` beside the database
+— if it is valid JSON with the expected entries, a restart should
+already have recovered it; if it is corrupt or truncated, restore
+it from the newest verified backup taken after the last purge and
+restart. Never hand-edit entries, and never delete the file to
+clear the latch: the file is the only record that deletions
+happened.
 
 ## Deletion tombstone key — generation, rotation, recovery (Slice 5, D-P1-04)
 
@@ -191,22 +242,58 @@ reports `Tombstone key: MISSING`. There is no default and no fallback.
 1. Do NOT delete the tombstone file. The entries are the only record
    that deletions happened; deleting them would let a restore bring
    back deleted data with nothing to re-apply.
-2. Set `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` in the environment
-   and restart. Publishing resumes, and `/status` reports `loss
-acknowledged — old tombstones unverifiable`. Old entries stay in
-   the file, marked unverifiable — they are never deleted and never
-   re-verified. New purges work normally under the current key.
-   Acknowledgement does NOT complete an unfinished purge recorded
-   under a lost key: resume still fails closed for those entries
-   (Issue #12, P1-R20), and a restore does not clear its marker while
-   any entry is unverifiable. Acknowledgement is an explicit owner
-   decision to run again, not proof that a deletion finished.
-3. Understand what was lost: a future restore cannot re-apply the old
-   deletions automatically (their identifiers cannot be matched
-   without the key). If a restore is ever needed after a key loss,
-   treat every old tombstone as a manual review item: check the
-   restored database for the deleted persons' data by hand before
-   publishing resumes.
+2. **Recover the keys — this is the only way publishing resumes.**
+   Restore the lost key from the owner's secure copy of the
+   deployment environment (the same place the key was first generated
+   and stored): put it back as `DELETION_TOMBSTONE_KEY`, or into
+   `DELETION_TOMBSTONE_RETIRED_KEYS` if a newer key has since become
+   current. Restart and verify with `/status`: `Tombstone key: ok`,
+   no unverifiable entries. Publishing resumes only once every entry
+   verifies again.
+3. **Acknowledgement does not re-open publishing (owner decision
+   D-P1-55, Dec 2, 2026).** Setting
+   `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` only records that the
+   owner knows the loss — `/status` reports `loss acknowledged — old
+tombstones unverifiable, publishing refused`. It never completes
+   an unfinished purge recorded under a lost key (resume still fails
+   closed for those entries), and a restore does not clear its marker
+   while any entry is unverifiable. Acknowledgement is a marker that
+   the loss is known, not proof that a deletion finished and not a
+   way back to publishing.
+4. **If the keys are truly unrecoverable, the only way back is a
+   deliberate owner reset that destroys the deletion record.**
+   This is a manual procedure, by hand, with the bot stopped — it
+   must never happen silently or automatically, and it must be
+   recorded (deployment notes) when it happens:
+   1. Stop the bot.
+   2. Delete BOTH `deletion-tombstones.json` AND
+      `deletion-tombstones.established` from the data volume (the
+      sentinel must go too: a missing file with a standing sentinel
+      is treated as a lost ledger and the bot will refuse to start).
+      Remove `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` from the
+      environment — it no longer means anything once the record is
+      gone.
+   3. Restart and verify with `/status`: no deletions recorded,
+      `Tombstone key: ok` (with a fresh key configured, or `MISSING`
+      until one is set — publishing still refuses without a key).
+   4. **Understand what was destroyed, plainly:** the tombstone
+      file was the only record that deletions happened and the only
+      thing the restore gate could re-apply. After the reset, every
+      completed deletion is unverifiable and unrecoverable; a future
+      restore of an old backup can bring back deleted data and the
+      bot will have nothing to detect or re-purge it with — the bot
+      behaves as if no deletions ever happened. Old backups that
+      could contain deleted identifiers must be treated as
+      unexpired and handled by hand (delete them, or keep them under
+      the operator's off-host retention with that knowledge). The
+      anonymized audit rows survive (they were scrubbed, not
+      deleted), but the proof that a deletion completed does not.
+5. Understand what was lost even before a reset: a future restore
+   cannot re-apply the old deletions automatically (their
+   identifiers cannot be matched without the key). If a restore is
+   ever needed after a key loss, treat every old tombstone as a
+   manual review item: check the restored database for the deleted
+   persons' data by hand before publishing resumes.
 
 **Key version:** the file stores only a fingerprint (first 8 hex of
 SHA-256 of the key), never the key itself — the fingerprint is safe to

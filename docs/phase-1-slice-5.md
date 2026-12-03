@@ -33,12 +33,14 @@ privacy statement, and tombstone/key state in `/status`.
   SHA-256(key); HMAC-SHA256 over `kind:identifier`, so a person hash can
   never collide with a guild hash of the same string. Rotation keeps the old
   key for verification — tombstones cannot be re-derived without the raw
-  identifiers, which are deleted. If every key is lost, publishing stays
-  refused until the owner explicitly acknowledges the loss; old entries are
-  kept but marked unverifiable, never deleted, never re-verified.
-- Fail-closed (F-3): a missing, short, or lost-unacknowledged key, a corrupt
-  file, an unfinished purge, or a standing restore marker all make
-  `canPublish()` false. The bot still starts and answers `/status` — it
+  identifiers, which are deleted. If every key is lost, publishing
+  stays refused while any entry is unverifiable — acknowledgement
+  does NOT re-open it (owner decision D-P1-55, Dec 2, 2026,
+  superseding the Slice 5 behaviour); old entries are kept but
+  marked unverifiable, never deleted, never re-verified.
+- Fail-closed (F-3): a missing, short, or lost key (acknowledged or
+  not — D-P1-55), a corrupt file, an unfinished purge, or a standing
+  restore marker all make `canPublish()` false. The bot still starts and answers `/status` — it
   starts degraded, not dead — so the owner can see why and fix the key by
   restarting. The key value never appears in code, tests (injected test key),
   logs, chat, or the repo; `.env.example` carries a commented placeholder
@@ -213,7 +215,10 @@ privacy statement, and tombstone/key state in `/status`.
   acknowledgement; key version = first 8 hex of SHA-256(key). Rationale:
   rotation without re-derivation (raw identifiers are gone); fingerprints
   are safe to store and log; loss acknowledgement is explicit and never
-  deletes old entries.
+  deletes old entries. (Superseded in part by D-P1-55, Dec 2, 2026:
+  acknowledgement no longer re-opens publishing — it is a marker
+  only, and publishing stays refused while any entry is
+  unverifiable.)
 - **D-P1-37 — Tombstone file.** Beside the DB, 0600, atomic temp + fsync +
   rename; never in backups, never overwritten by a restore. Rationale: the
   file survives restore by construction, and it IS the purge state (P1-33).
@@ -376,9 +381,20 @@ the owner restores the retired key or acknowledges the loss
 explicitly. A missing key is never interpreted as "no candidate" and
 an entry is never marked complete on that basis; a restore does not
 clear its marker while any entry is unverifiable
-(`reapplyAfterRestore` fails fast). Acknowledging a loss re-opens
-publishing (the approved runbook procedure) but never completes an
+(`reapplyAfterRestore` fails fast). Acknowledgement never completes an
 unverifiable purge — acknowledgement is not proof.
+
+> **Correction (D-P1-55, Dec 2, 2026):** the sentence above originally
+> said acknowledging a loss re-opened publishing. That was the Slice 5
+> behaviour, and it is superseded: the owner decided publishing stays
+> refused while any entry is unverifiable, acknowledged or not.
+> `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` is now a marker only
+> (visible in /status as `lost-acknowledged`); publishing resumes only
+> when the keys are recovered, or after the deliberate owner reset
+> procedure in docs/backup-and-restore.md that destroys the deletion
+> record. The code, the runbook, and the privacy statement were
+> updated with it — see the second Issue #12 corrective section
+> below.
 
 ### P1-R21 — durable persistence verification
 
@@ -502,8 +518,10 @@ issues no code.
   is its STORED hash, never recomputed under the current key.
   Resume/re-apply/execute verify against stored entries with any
   loaded key (current + retired). Unverifiable unfinished entries
-  block new purges; no acknowledged-loss bypass except the explicit
-  owner-approval mechanism.
+  block new purges. (Superseded in part by D-P1-55: there is no
+  acknowledged-loss bypass at all — acknowledgement is a marker
+  only, and publishing stays refused while any entry is
+  unverifiable.)
 - **D-P1-48 — Missing-ledger sentinel:** `deletion-tombstones.established`,
   created on first verified write. File missing while the sentinel
   stands = corrupt/lost, fail closed. No sentinel = never established
@@ -649,3 +667,320 @@ character`; fixed to the single-backslash form used by the other
   remain); it is reachable through the system paths (resume/reapply)
   that bypass the gate, and through a re-enabled gate. The
   manual-delete retry on that path is tested with a stubbed gate.
+
+## Corrective follow-up — Issue #12 (Rune review of 788f056)
+
+Rune reviewed corrective commit `788f056` and verified CI run #34
+(run 47028922021). The expanded deletion coverage, retired-key
+identity handling, completion-audit verification, and
+confirmation-code improvements were acknowledged. Four findings
+remained blocking; Slice 6 stays on hold until this round is
+accepted.
+
+### R23 — cross-process backup/purge serialization
+
+**Finding.** The backup ledger check is a TOCTOU preflight, not
+serialization: an external backup can pass the check before a purge
+starts, snapshot pre-purge rows, and publish after the purge's
+inventory capture. The purge's completion snapshot could likewise
+miss a backup that renames into place after it.
+
+**Fix (D-P1-56).** A shared cross-process exclusion lock, reusing
+the kernel-`flock` pattern the OS publisher lock proved in Phase 0
+(P0-R19/P0-R22) — one primitive, two locks. New
+`src/core/file-lock.ts` exports `tryFlockFd(fd)` (spawnSync
+`flock -n 3` on the caller's own open fd; spawn errors fail
+closed) and a `FileLock` class (open `'a+'`, non-blocking acquire,
+close to release; the file is created once and never unlinked, so
+every process contends on the same stable inode). The OS publisher
+lock now calls `tryFlockFd` too; its behaviour is unchanged
+(existing os-lock tests pass unmodified).
+
+The lock file is `backup-purge.lock` beside the database (the data
+dir — the same path for the bot's backup and the purge service,
+which takes it from the tombstone store's dir). The bot's own
+`runBackup` holds it from before `VACUUM INTO` through the final
+rename, then releases it before rotation (rotation only deletes
+already-finalized files, and a purge snapshotting after the
+release either sees the new file or sees it gone — both correct).
+A purge holds the same lock from before its entry is written
+through its completion snapshot. Whoever takes it first wins; the
+other defers or fails closed:
+
+- Backup finds the lock held → re-reads the ledger for the
+  specific reason (`purge-in-progress` / `tombstone-unreadable`,
+  else new reason code `backup-in-progress`) and defers as a
+  failure outcome, so the operator's scheduler retries it.
+- Purge finds the lock held → returns a failed `PurgeResult`
+  with error `backup-in-progress`, having deleted nothing and
+  written no entry; the next run retries and snapshots whatever
+  landed meanwhile.
+
+Why the lock closes the race the ledger check cannot: a backup
+snapshotting pre-purge rows either lands before the purge's lock
+(the file is in the purge's snapshot) or after it (post-purge
+data, no identifier). The ledger check stays as a cheap early
+deferral with a specific reason — it is explicitly documented as
+NOT the serialization.
+
+External backups are covered by the same kernel lock, not by
+trust: the runbook (`docs/backup-and-restore.md`) now documents
+the protocol — any live-database reader (volume snapshot, direct
+`VACUUM INTO`, `sqlite3` backup) must run inside
+`flock -x <data-dir>/backup-purge.lock -c '<command>'`. Copying
+already-finalized files out of `/backups` needs no lock (a file is
+immutable after its rename). The lock is advisory, so a process
+that ignores the protocol can still read the database — the
+runbook says so plainly.
+
+### R23 — predicted date vs verified expiry
+
+**Finding.** `computeAgeOut` returned `assured = fresh &&
+jobHealthy` for a nonempty inventory, conflating a prediction
+with verification.
+
+**Fix (D-P1-57).** The fields are split and renamed:
+`AgeOutInfo.assured` → `predictionAssured`, and the tombstone
+entry's `ageOutAssured` → `predictionAssured` (old files still
+validate — the field is now an ignored extra under the
+forward-compat rule). `predictionAssured` means only "the
+prediction is well-founded" (newest backup fresh, job healthy).
+The verified state comes only from `verifyBackupExpiry` against
+the recorded pre-purge snapshot, unchanged. Every reply and doc
+now says "predicted age-out date": `formatAgeOut` always uses
+"predicted", including the assured branch ("That is a prediction,
+not a verification — the monthly check confirms the recorded
+files are actually gone"), and `docs/privacy.md` and the runbook
+use the same wording.
+
+### R21 — ambiguous tombstone persistence failures
+
+**Finding.** A save can fail at readback/sentinel creation AFTER
+the rename, while the old cache/fileState remains publishable —
+but the disk is NOT necessarily unchanged, as the error claimed.
+The sentinel's directory was never fsynced, and a pre-sentinel
+ledger (file exists, so `ledgerEstablished` is true) skipped
+sentinel creation entirely.
+
+**Fix (D-P1-58).** A degraded latch on `TombstoneStore`:
+
+- `save()` now distinguishes failure steps. A failure BEFORE the
+  rename leaves the live file untouched, so the error may honestly
+  say the previous ledger is unchanged and the store does NOT
+  latch. A failure AT readback or sentinel creation happens after
+  the rename, so the error no longer claims the ledger is
+  unchanged: the store latches degraded, refuses further writes
+  (`assertWritable`) and publishing (`canPublish`), and waits for
+  verified recovery.
+- `attemptRecovery()` re-reads the file from disk and validates
+  it. It succeeds only when the disk matches the intended write
+  (`lastIntended` — the write landed, only the verification
+  failed) or the in-memory cache (the write did not land — the
+  pre-save state is intact, including a `missing` disk against an
+  empty cache for a first write that never landed). Any third
+  state stays degraded. On success it adopts the disk state,
+  ensures the sentinel when a ledger exists, and clears the
+  latch. A restart is itself a verified recovery: the constructor
+  re-reads and adopts a valid file, and a corrupt one stays
+  corrupt.
+- The sentinel's directory is fsynced strictly
+  (`ensureSentinel` → `fsyncDir`, throwing on failure): the
+  sentinel's durability is the directory entry, not just the file
+  bytes. The tombstone file's own directory fsync stays
+  best-effort, as before.
+- Sentinel migration: the constructor creates the sentinel after
+  a verified load when it is missing (pre-sentinel deployments);
+  a failed migration latches degraded instead of running without
+  one. `save()` calls the same `ensureSentinel()` unconditionally
+  after a verified write.
+- The dispatcher attempts recovery inside `ensurePublishable`'s
+  existing one-minute throttle, before the resume attempt — a
+  transiently ambiguous save recovers on the next cycle with no
+  operator action and no restart.
+- `/status` gains a `degraded` field, rendered as `DEGRADED —
+tombstone persistence unverified, publishing refused until the
+ledger is verified`.
+
+### R24 — authorization recheck inside the executor
+
+**Finding.** `executeGuild` checks the gate and consumes the code
+BEFORE waiting for the executor, but `executeGuildInternal` did
+not recheck the gate — the gate can close while the command
+waits.
+
+**Fix (D-P1-59).** `executeGuildInternal` rechecks
+`isGuildPurgeEnabled()` at its start, inside the command's
+exclusive executor turn; a gate that closed while waiting refuses
+the purge with nothing deleted (the already-consumed code is
+spent; the owner re-previews). The system paths are now an
+explicit recovery entry point, `executeGuildRecovery()`: it
+records a `recovery-bypass` step on the tombstone entry (when one
+exists) and logs the bypass, then runs the same core with the gate
+skipped — never an implicit skip. No `audit_log` row is written
+for the bypass (the guild purge deletes audit rows, and
+`verifyGuildCompletion` requires exactly one audit row, the
+anonymous completion record). `resumeUnfinished` and
+`reapplyAfterRestore` call `executeGuildRecovery()`.
+
+### R20 — fail-closed key loss (owner decision D-P1-55)
+
+Rune's remaining R20 point — acknowledged loss still permitted
+publishing with unverifiable completed entries, with no explicit
+owner approval for that deviation — was put to the Product Owner,
+who decided (Dec 2, 2026): **KEEP PUBLISHING REFUSED if all
+tombstone keys are lost.** Recorded as D-P1-55. `canPublish()`
+now returns false for the `lost-acknowledged` key state; the
+`DELETION_TOMBSTONE_KEYS_LOST=acknowledged` env var is only a
+marker the owner set (visible in /status as acknowledged), and
+publishing stays refused while any entry is unverifiable. The
+runbook documents recovery honestly: publishing resumes only when
+the keys are recovered (e.g. from the owner's secure copy of the
+deployment env); if the keys are truly unrecoverable, the only way
+back is a deliberate, documented owner reset procedure that
+destroys the deletion record — stated plainly, never silent or
+automatic. This supersedes the Slice 5 D-P1-36 behaviour where
+acknowledgement re-opened publishing; the D-P1-36 and D-P1-47
+decision entries and the P1-R20 paragraph above carry
+supersession notes. The fail-closed parts that needed no owner
+decision (missing/unverifiable key never completes an entry,
+restore marker stands, resume fails closed) were already in the
+first Issue #12 corrective and still hold. Regression tests:
+acknowledged loss still refuses publishing; /status shows the
+acknowledged state; purge still fails closed.
+
+### Decisions (D-P1-55 – D-P1-59)
+
+- **D-P1-55 (owner, Dec 2, 2026) — keep publishing refused on
+  key loss.** Acknowledgement is a marker only; publishing
+  resumes only on key recovery, otherwise only via the documented
+  owner reset that destroys the deletion record. Supersedes
+  D-P1-36.
+- **D-P1-56 — cross-process backup/purge exclusion.** One shared
+  kernel-flock lock file beside the database, held across the
+  backup snapshot-through-rename window and the purge
+  entry-through-completion-snapshot window; external backups take
+  the same lock per the runbook. The ledger check is an early
+  deferral, not the serialization.
+- **D-P1-57 — predicted vs verified expiry.** `assured` is
+  renamed `predictionAssured` (prediction well-founded, not data
+  gone); verified expiry comes only from `verifyBackupExpiry`
+  against the recorded snapshot; replies always say "predicted".
+- **D-P1-58 — degraded latch + verified recovery.** An ambiguous
+  persistence failure latches the store degraded (no writes, no
+  publishing) until `attemptRecovery()` proves the disk matches
+  the intended or the pre-save state; sentinel directory fsync is
+  strict; pre-sentinel ledgers get their sentinel on load.
+- **D-P1-59 — guild-purge gate recheck + explicit recovery
+  bypass.** The gate is rechecked inside the executor turn; system
+  resume/reapply use the explicit, step-recorded
+  `executeGuildRecovery()` path.
+
+### Tests (Issue #12 follow-up; mocked/fake only, no live Discord)
+
+- `test/unit/file-lock.test.ts` (new, 6 tests): acquire/release
+  with the file surviving, same-process contention, re-entrant
+  acquire, release-without-acquire, a second PROCESS holding the
+  lock (child `flock`, killed as a process group — killing only
+  the `flock` parent leaves its `sleep` child holding the
+  inherited fd), `tryFlockFd` held/free.
+- `test/unit/tombstones.test.ts` (+5, and two extended):
+  pre-rename failure does NOT latch; lying-disk readback failure
+  latches degraded and refuses further writes; sentinel failure
+  latches and recovery adopts the intended write; a silently
+  no-op rename latches and recovery adopts the pre-save state;
+  recovery stays degraded on a third disk state; pre-sentinel
+  ledger migration on load (and a later loss reads as loss, not
+  emptiness); failed sentinel migration on load latches degraded.
+  The lying-disk fake was fixed in passing: it referenced an
+  unimported `nodeWriteFileSync`, so the original test was
+  accidentally exercising the pre-rename path, not the readback
+  path — it now genuinely writes `'{}'` to the temp file.
+- `test/integration/backup.test.ts` (+3): a child holding the
+  exclusion lock with a clean ledger defers the backup with
+  `backup-in-progress` and no file, then the same run succeeds
+  after release; sequential backups succeed and the lock file
+  stays; a failed run (integrity) releases the lock.
+- `test/unit/purge-service.test.ts` (+4): backup-first
+  interleaving — a child-held lock refuses the person purge with
+  `backup-in-progress`, nothing deleted, no entry written, and
+  the retry's completion snapshot includes a backup file that
+  landed during the refused window; purge-first interleaving — a
+  guild purge paused at the async dashboard delete holds the
+  lock (a fresh `FileLock` cannot acquire it) and releases it on
+  completion; gate closes while the command waits → refused with
+  nothing deleted and no entry; recovery path with the gate off
+  completes and records the `recovery-bypass` step.
+- `test/integration/dashboard-dispatcher.test.ts` (+1): a
+  latched-degraded store recovers inside `ensurePublishable`'s
+  throttle and the pending job dispatches in the same cycle.
+- `test/unit/discord-client.test.ts` (+1): `/status` renders the
+  DEGRADED line.
+- `test/integration/admin-commands.test.ts` (+1): the purge
+  completion reply states the backup age-out as a prediction
+  ("predicted to age out on …", "That is a prediction, not a
+  verification").
+
+### Gates after the follow-up commit
+
+- `npm test`: **29 files, 523 tests, all passing** (was 28 files /
+  502 tests; +21).
+- `npx tsc --noEmit`, `npx eslint src test`, `npx prettier
+--check .`, `npm run build`: all clean. Three consecutive green
+  full-suite runs after the final edits.
+- **Correction to the flake note below (parent review):** the
+  single-test failure the agent recorded as unreproduced (1 failed /
+  522 passed) was reproduced on the parent's first full-suite run
+  and identified: the dispatcher `stop()` drain test in
+  `test/integration/dashboard-dispatcher.test.ts`. The edit was
+  delayed with a fixed 50 ms sleep while the test asserted stop()
+  had not resolved after two fixed sleeps (10 ms + 20 ms) — a
+  wall-clock assumption. Under full-suite load the test's sleeps
+  consumed more wall time than the edit's 50 ms, so the edit
+  finished and stop() resolved before the assertion. The test is now
+  gate-based (the edit waits on a gate the test controls; stop()
+  cannot resolve until the gate resolves), the same pattern as the
+  Issue #11 executor drain fix. No executor or dispatcher behaviour
+  changed. The three green runs above are after this fix. (The
+  agent did not capture which test failed in its run, so identity
+  with that run is inferred from the identical 1/522 signature, not
+  proven — but the mechanism and the fix are established by the
+  reproduction.)
+- Migration 001 and `docs/schema.md` untouched; no schema change,
+  no Phase 2 work, no production deployment.
+
+### Files changed (Issue #12 follow-up)
+
+- `src/core/file-lock.ts` (new) — shared `tryFlockFd` +
+  `FileLock` + `BACKUP_PURGE_LOCK_FILENAME`.
+- `src/core/os-lock.ts` — `acquire()` uses `tryFlockFd`
+  (behaviour unchanged).
+- `src/core/tombstones.ts` — degraded latch, `attemptRecovery()`,
+  `ensureSentinel()` + strict directory fsync, sentinel migration
+  on load, `canPublish()` refuses degraded, `ageOutAssured` →
+  `predictionAssured`.
+- `src/core/backup.ts` — exclusion lock across
+  snapshot-through-rename, `backup-in-progress` reason, release
+  before rotation + on every failure path.
+- `src/modules/privacy/purge-service.ts` — exclusion lock in
+  both purge cores, `AgeOutInfo.assured` →
+  `predictionAssured`, guild gate recheck +
+  `executeGuildRecovery()`, both purge bodies split into
+  lock-acquiring wrappers + locked work methods (the moved bodies
+  keep their indentation so the diff stays reviewable).
+- `src/modules/admin/purge-commands.ts` — `formatAgeOut` always
+  says "predicted".
+- `src/modules/dashboard/dispatcher.ts` — verified recovery
+  attempt inside `ensurePublishable`'s throttle.
+- `src/discord/client.ts`, `src/index.ts` — `/status`
+  `degraded` field.
+- `docs/phase-1-slice-5.md` — this section; D-P1-55 recorded in
+  the key-scheme bullet, D-P1-36, D-P1-47, and the P1-R20
+  paragraph above (supersession notes).
+- `docs/backup-and-restore.md` — lock protocol for external
+  backups; D-P1-55 recovery + owner reset procedure.
+- `docs/privacy.md` — key-loss paragraph (D-P1-55); age-out
+  wording is now "predicted".
+- `.env.example` — acknowledgement comment (D-P1-55).
+- Tests: `test/helpers.ts` (`holdLockFromChild` /
+  `waitUntilLockHeld` / `releaseLockChild`), plus the seven test
+  files listed above.

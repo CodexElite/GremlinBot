@@ -99,20 +99,20 @@ What deletion covers:
   still shows the pre-purge text; a purge is never reported as
   complete on the strength of the dashboard having updated.
 - **Backups** — a deleted identifier can still exist in a backup taken
-  before the purge. Backups age out within **7 days** of the newest
-  backup that could contain the data, and the purge reply states the
-  exact age-out date. That date is only promised when the bot can
-  actually read the backup inventory and backups are running
-  normally: if the inventory cannot be read, no age-out date is
-  promised at all, and the reply says so. The bot also records which
-  backups existed at purge time, and the monthly check confirms those
-  exact files are really gone — the date alone is not taken as proof.
-  A deletion marker is kept until then so that if a backup is ever
-  restored, the deletion is re-applied before the bot publishes
-  anything again. If the deletion marker cannot be verified — for
-  example, if the bot's deletion key was lost — the restore is not
-  cleared, publishing stays refused, and the deletion is never
-  reported complete on that basis.
+  before the purge. Backups are predicted to age out within **7 days**
+  of the newest backup that could contain the data, and the purge reply
+  states the predicted age-out date. That date is a prediction, not a
+  verification: it is only stated when the bot can actually read the
+  backup inventory and backups are running normally; if the inventory
+  cannot be read, no predicted date is promised at all, and the reply
+  says so. The bot also records which backups existed at purge time,
+  and the monthly check confirms those exact files are really gone —
+  the predicted date alone is not taken as proof. A deletion marker is
+  kept until then so that if a backup is ever restored, the deletion
+  is re-applied before the bot publishes anything again. If the
+  deletion marker cannot be verified — for example, if the bot's
+  deletion key was lost — the restore is not cleared, publishing stays
+  refused, and the deletion is never reported complete on that basis.
 - **The deletion marker itself** — it carries only a hash of the
   identifier, never the identifier, and only the server owner can
   read it. After a guild purge, exactly one anonymous completion
@@ -135,18 +135,21 @@ pretend otherwise:
   bot's own 7-backup rotation. They are never promised as deleted by
   the bot.
 
-If a purge reply says the age-out date is not yet assured — for
-example, if no successful backup has run in over 48 hours — that means
-exactly what it says: the date cannot be guaranteed until backups are
-running normally again. If it says the age-out date is unknown, the
-backup inventory could not be read at all, and no date is promised
-until that is fixed.
+If a purge reply says the predicted age-out date is not yet assured —
+for example, if no successful backup has run in over 48 hours — that
+means exactly what it says: the prediction cannot be relied on until
+backups are running normally again. If it says the predicted age-out
+date is unknown, the backup inventory could not be read at all, and
+no date is promised until that is fixed.
 
 If the bot's deletion key is ever lost, a deletion recorded under that
 key cannot be finished until the owner restores the key. The bot will
 not report such a deletion complete, and will not publish while it
-stands — an acknowledged loss lets the bot run again, but it never
-completes a deletion it cannot verify.
+stands — an acknowledged loss only records that the owner knows the
+key is gone; it never lets the bot publish again. Publishing resumes
+only when the keys are recovered. If they are truly unrecoverable, the
+only way back is a deliberate owner reset that destroys the deletion
+record (see the runbook) — it is never done silently or automatically.
 
 ## Questions
 

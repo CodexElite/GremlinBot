@@ -214,6 +214,7 @@ async function main(): Promise<void> {
         unfinished: tombstoneStore.countUnfinished(),
         unverifiable: tombstoneStore.listUnverifiable().length,
         restorePending: tombstoneStore.restoreMarkerPresent(),
+        degraded: tombstoneStore.isDegraded(),
       },
     });
 

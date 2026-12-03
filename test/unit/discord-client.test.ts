@@ -33,6 +33,7 @@ const STATUS: BotStatus = {
     unfinished: 0,
     unverifiable: 0,
     restorePending: false,
+    degraded: false,
   },
 };
 
@@ -315,7 +316,7 @@ describe('formatStatus — tombstone state (Slice 5, P1-12)', () => {
       tombstones: { ...STATUS.tombstones, keyState: 'lost-acknowledged', unverifiable: 2 },
     });
     expect(acknowledged).toContain(
-      'Tombstone key: loss acknowledged — old tombstones unverifiable',
+      'Tombstone key: loss acknowledged — old tombstones unverifiable, publishing refused',
     );
   });
 
@@ -328,11 +329,22 @@ describe('formatStatus — tombstone state (Slice 5, P1-12)', () => {
         unfinished: 1,
         unverifiable: 0,
         restorePending: true,
+        degraded: false,
       },
     });
     expect(text).toContain(
       'Tombstone file: CORRUPT — purge and publishing refused · 1 unfinished purge(s)',
     );
     expect(text).toContain('RESTORE PENDING — publishing refused until tombstones are re-applied');
+  });
+
+  it('reports a latched-degraded ledger distinctly (P1-R21 follow-up, D-P1-58)', () => {
+    const text = formatStatus({
+      ...STATUS,
+      tombstones: { ...STATUS.tombstones, degraded: true },
+    });
+    expect(text).toContain(
+      'DEGRADED — tombstone persistence unverified, publishing refused until the ledger is verified',
+    );
   });
 });

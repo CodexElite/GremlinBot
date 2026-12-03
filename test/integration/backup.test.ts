@@ -25,7 +25,8 @@ import {
   type BackupOutcome,
 } from '../../src/core/backup.js';
 import { formatStatus, type BotStatus } from '../../src/discord/client.js';
-import { testLogger } from '../helpers.js';
+import { holdLockFromChild, releaseLockChild, testLogger, waitUntilLockHeld } from '../helpers.js';
+import { BACKUP_PURGE_LOCK_FILENAME } from '../../src/core/file-lock.js';
 import { loadTombstoneKeys, TombstoneStore } from '../../src/core/tombstones.js';
 
 function tempDir(): string {
@@ -81,6 +82,7 @@ const BASE_STATUS: BotStatus = {
     unfinished: 0,
     unverifiable: 0,
     restorePending: false,
+    degraded: false,
   },
 };
 
@@ -527,5 +529,62 @@ describe('backup/purge coordination (P1-R23, D-P1-53)', () => {
     expect(lost.reason).toBe('tombstone-unreadable');
     expect(lost.backupFile).toBeNull();
     expect(listBackupFiles(backupDir)).toEqual([]);
+  });
+});
+
+describe('backup/purge exclusion lock (P1-R23 follow-up, D-P1-56)', () => {
+  it('defers when another process holds the exclusion lock, and succeeds once it is released', async () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    // Clean ledger: no tombstone file, no sentinel — the ledger
+    // check passes, so the LOCK is what must defer the run. The
+    // child stands in for a purge (or an external backup) inside
+    // its window.
+    const lockPath = join(dir, BACKUP_PURGE_LOCK_FILENAME);
+    writeFileSync(lockPath, '');
+    const child = holdLockFromChild(lockPath);
+    try {
+      await waitUntilLockHeld(lockPath);
+      const deferred = runBackup(dbPath, backupDir, testLogger);
+      expect(deferred.outcome).toBe('failure');
+      expect(deferred.reason).toBe('backup-in-progress');
+      expect(deferred.backupFile).toBeNull();
+      expect(listBackupFiles(backupDir)).toEqual([]);
+    } finally {
+      await releaseLockChild(child);
+    }
+    // The lock is released: the same run now succeeds.
+    const after = runBackup(dbPath, backupDir, testLogger);
+    expect(after.outcome).toBe('success');
+    expect(after.backupFile).not.toBeNull();
+    expect(listBackupFiles(backupDir)).toHaveLength(1);
+  });
+
+  it('releases the lock on every run: sequential backups succeed and the lock file stays', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    const first = runBackup(dbPath, backupDir, testLogger);
+    expect(first.outcome).toBe('success');
+    const second = runBackup(dbPath, backupDir, testLogger);
+    expect(second.outcome).toBe('success');
+    // The lock file is never unlinked: both runs contended on the
+    // same inode, and so will a purge or an external backup.
+    expect(existsSync(join(dir, BACKUP_PURGE_LOCK_FILENAME))).toBe(true);
+  });
+
+  it('releases the lock on a failed run: an integrity failure does not block the next backup', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    const failing = runBackup(dbPath, backupDir, testLogger, { verify: () => false });
+    expect(failing.outcome).toBe('failure');
+    expect(failing.reason).toBe('integrity-check-failed');
+    const after = runBackup(dbPath, backupDir, testLogger);
+    expect(after.outcome).toBe('success');
   });
 });

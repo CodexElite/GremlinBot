@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, ftruncateSync, openSync, writeSync } from 'node:fs';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { tryFlockFd } from './file-lock.js';
 
 /**
  * OS-level exclusive publisher lock — final-review acceptance criterion
@@ -129,24 +130,19 @@ export class OsPublisherLock {
     if (this.isHeld) return false;
     mkdirSync(dirname(this.lockPath), { recursive: true });
     const fd = openSync(this.lockPath, 'a+');
-    // Bind the flock to this fd: pass it to the child as fd 3 and run
-    // `flock -n 3` in fd mode. The child locks the shared open file
+    // Bind the flock to this fd via the shared primitive
+    // (src/core/file-lock.ts): the child locks the shared open file
     // description and exits without unlocking; this process retains
-    // the lock via its own fd until it closes it or dies.
-    const result = spawnSync('flock', ['-n', '3'], {
-      stdio: ['ignore', 'ignore', 'ignore', fd],
-    });
-    if (result.error !== undefined) {
+    // the lock via its own fd until it closes it or dies. A spawn
+    // failure throws — fail closed, the bot refuses to start.
+    let acquired: boolean;
+    try {
+      acquired = tryFlockFd(fd);
+    } catch (error) {
       closeSync(fd);
-      const code = (result.error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        throw new Error(
-          'flock command not found: the OS publisher lock requires Linux with flock (util-linux). Refusing to start (fail closed).',
-        );
-      }
-      throw new Error(`failed to run flock: ${result.error.message}`);
+      throw error;
     }
-    if (result.status !== 0) {
+    if (!acquired) {
       // Lock held by another process (flock -n fails immediately).
       closeSync(fd);
       return false;

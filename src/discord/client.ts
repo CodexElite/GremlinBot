@@ -54,6 +54,8 @@ export interface BotStatus {
     unfinished: number;
     unverifiable: number;
     restorePending: boolean;
+    /** Latched degraded after an ambiguous persistence failure (P1-R21 follow-up, D-P1-58): publishing refused until verified recovery. */
+    degraded: boolean;
   };
 }
 
@@ -101,7 +103,7 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
           ? 'INVALID — purge and publishing refused'
           : status.tombstones.keyState === 'lost'
             ? 'LOST — old tombstones unverifiable, publishing refused'
-            : 'loss acknowledged — old tombstones unverifiable';
+            : 'loss acknowledged — old tombstones unverifiable, publishing refused';
   const tombstoneFile =
     status.tombstones.fileState === 'ok'
       ? 'ok'
@@ -120,7 +122,7 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     `Last event received: ${status.lastEventReceived === null ? 'none yet' : new Date(status.lastEventReceived).toISOString()}`,
     `Last backup: ${lastBackup}`,
     `Tombstone key: ${tombstoneKey}`,
-    `Tombstone file: ${tombstoneFile} · ${status.tombstones.unfinished} unfinished purge(s)${status.tombstones.unverifiable > 0 ? ` · ${status.tombstones.unverifiable} unverifiable` : ''}${status.tombstones.restorePending ? ' · RESTORE PENDING — publishing refused until tombstones are re-applied' : ''}`,
+    `Tombstone file: ${tombstoneFile} · ${status.tombstones.unfinished} unfinished purge(s)${status.tombstones.unverifiable > 0 ? ` · ${status.tombstones.unverifiable} unverifiable` : ''}${status.tombstones.restorePending ? ' · RESTORE PENDING — publishing refused until tombstones are re-applied' : ''}${status.tombstones.degraded ? ' · DEGRADED — tombstone persistence unverified, publishing refused until the ledger is verified' : ''}`,
   ];
   return lines.join('\n');
 }

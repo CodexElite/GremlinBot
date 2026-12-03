@@ -1,10 +1,12 @@
 import Database from 'better-sqlite3';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pino from 'pino';
 import { migrate } from '../src/db/migrations/index.js';
 import { loadTombstoneKeys, TombstoneStore } from '../src/core/tombstones.js';
+import { FileLock } from '../src/core/file-lock.js';
 
 /** Silent logger for tests. */
 export const testLogger = pino({ level: 'silent' });
@@ -47,4 +49,44 @@ export function makeTestTombstones(): { store: TombstoneStore; dir: string } {
     logger: testLogger,
   });
   return { store, dir };
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Hold a kernel flock on `lockPath` from a child process — the
+ * exclusion is genuinely cross-process, not in-process bookkeeping.
+ * `flock <file> sleep N` holds the lock for the command's
+ * duration. The child is spawned detached (its own process group),
+ * and releasing REQUIRES killing the group: `flock` forks to run
+ * `sleep`, and the `sleep` child inherits the lock fd, so killing
+ * only the `flock` parent leaves the lock held until `sleep`
+ * exits. Use `releaseLockChild` to kill the group and wait for it.
+ */
+export function holdLockFromChild(lockPath: string, seconds = 30): ChildProcess {
+  return spawn('flock', [lockPath, 'sleep', String(seconds)], {
+    stdio: 'ignore',
+    detached: true,
+  });
+}
+
+/** Wait until a fresh lock attempt fails — i.e. the child holds it. */
+export async function waitUntilLockHeld(lockPath: string): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const probe = new FileLock(lockPath);
+    if (!probe.tryAcquire()) return;
+    probe.release();
+    if (Date.now() > deadline) throw new Error('child never acquired the lock');
+    await sleep(10);
+  }
+}
+
+/** Kill a child started by `holdLockFromChild` (whole process group) and wait for it to exit. */
+export async function releaseLockChild(child: ChildProcess): Promise<void> {
+  if (child.pid !== undefined) process.kill(-child.pid, 'SIGTERM');
+  await new Promise<void>((resolve) => {
+    if (child.exitCode !== null) resolve();
+    else child.on('exit', () => resolve());
+  });
 }

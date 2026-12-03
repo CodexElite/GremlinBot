@@ -23,25 +23,38 @@ import type { AdminActor, AdminCommandContext } from './commands.js';
  * hash is the receipt they correlate with the audit log.
  */
 
+/**
+ * Describe the backup age-out for a purge reply. The date is
+ * always a PREDICTION (P1-R23 follow-up, D-P1-57): it says when
+ * the data SHOULD be gone if rotation runs normally from here.
+ * Verified expiry — the recorded files actually being gone — is
+ * a different fact, proven only by `verifyBackupExpiry` against
+ * the pre-purge snapshot and reported by the monthly check. The
+ * reply must never present the prediction as a guarantee.
+ */
 function formatAgeOut(ageOut: AgeOutInfo): string {
   if (ageOut.inventory === 'unknown') {
     return (
-      'The backup inventory could not be read, so the age-out date is UNKNOWN — ' +
+      'The backup inventory could not be read, so the predicted age-out date is UNKNOWN — ' +
       'the bot cannot prove which backups could contain this data. Fix backup access first; ' +
-      'no age-out date is promised until the inventory can be read.'
+      'no predicted age-out date is promised until the inventory can be read.'
     );
   }
   if (ageOut.ageOutAt === null) {
     return 'No local backups exist, so there is nothing local to age out.';
   }
   const date = new Date(ageOut.ageOutAt).toISOString().slice(0, 10);
-  if (ageOut.assured) {
-    return `Backups that could contain this data age out on ${date}.`;
+  if (ageOut.predictionAssured) {
+    return (
+      `Backups that could contain this data are predicted to age out on ${date}. ` +
+      'That is a prediction, not a verification — the monthly check confirms the recorded ' +
+      'files are actually gone.'
+    );
   }
   return (
-    `Backups that could contain this data would age out on ${date}, ` +
-    `but that date is NOT assured — no successful backup has run in over 48 hours, ` +
-    `so rotation may be stalled. Fix backups first; the age-out date holds only once they run normally again.`
+    `Backups that could contain this data are predicted to age out on ${date}, ` +
+    `but that prediction is NOT assured — no successful backup has run in over 48 hours, ` +
+    `so rotation may be stalled. Fix backups first; the predicted date holds only once they run normally again.`
   );
 }
 

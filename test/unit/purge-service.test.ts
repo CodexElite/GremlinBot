@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
+import { holdLockFromChild, releaseLockChild, waitUntilLockHeld } from '../helpers.js';
+import { BACKUP_PURGE_LOCK_FILENAME, FileLock } from '../../src/core/file-lock.js';
 import { AuditRepository } from '../../src/db/repositories/audit-repository.js';
 import { DashboardStateRepository } from '../../src/db/repositories/dashboard-state-repository.js';
 import { OutboxRepository } from '../../src/db/repositories/outbox-repository.js';
@@ -11,7 +13,7 @@ import { ScheduleSlotsRepository } from '../../src/db/repositories/schedule-slot
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { ANONYMIZED_ACTOR } from '../../src/core/constants.js';
-import { loadTombstoneKeys, TombstoneStore } from '../../src/core/tombstones.js';
+import { loadTombstoneKeys, TombstoneKeyError, TombstoneStore } from '../../src/core/tombstones.js';
 import { ConfirmationCodeStore } from '../../src/core/confirmation-codes.js';
 import {
   computeAgeOut,
@@ -42,7 +44,12 @@ const NOW = Date.UTC(2026, 11, 7, 17, 0);
 const TEST_KEY = 'test-only-tombstone-key-for-slice-5-tests';
 const OTHER_KEY = 'another-test-only-tombstone-key-for-tests';
 
-function buildPurgeHarness(opts: { guildPurgeEnabled?: boolean } = {}) {
+function buildPurgeHarness(
+  opts: {
+    guildPurgeEnabled?: boolean;
+    runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
+  } = {},
+) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
   const settingsRepo = new SettingsRepository(db);
@@ -65,7 +72,7 @@ function buildPurgeHarness(opts: { guildPurgeEnabled?: boolean } = {}) {
     clock: { now: () => NOW },
     backupDir: dir,
     guildId: GUILD_ID,
-    runExclusive: (fn) => fn(),
+    runExclusive: opts.runExclusive ?? ((fn) => fn()),
     isGuildPurgeEnabled: () => settings.get('guild_purge_enabled') === 'true',
   } satisfies PurgeServiceDeps);
   if (opts.guildPurgeEnabled === true) {
@@ -557,18 +564,18 @@ describe('backup age-out (P1-26)', () => {
     return dir;
   }
 
-  it('ages out 7 days after the newest backup, assured when backups are running', () => {
+  it('ages out 7 days after the newest backup, prediction assured when backups are running', () => {
     const dir = backupDirWith([NOW - 60 * 60 * 1000, NOW - 25 * 60 * 60 * 1000]);
     const ageOut = computeAgeOut(dir, NOW);
-    expect(ageOut.assured).toBe(true);
+    expect(ageOut.predictionAssured).toBe(true);
     expect(ageOut.ageOutAt).toBe(NOW - 60 * 60 * 1000 + 7 * 24 * 60 * 60 * 1000);
     expect(ageOut.backupCount).toBe(2);
   });
 
-  it('is not assured when the newest backup is over 48 h old', () => {
+  it('prediction is not assured when the newest backup is over 48 h old', () => {
     const dir = backupDirWith([NOW - 72 * 60 * 60 * 1000]);
     const ageOut = computeAgeOut(dir, NOW);
-    expect(ageOut.assured).toBe(false);
+    expect(ageOut.predictionAssured).toBe(false);
     expect(ageOut.ageOutAt).not.toBeNull();
   });
 
@@ -577,7 +584,7 @@ describe('backup age-out (P1-26)', () => {
     const ageOut = computeAgeOut(dir, NOW);
     expect(ageOut).toEqual({
       ageOutAt: null,
-      assured: true,
+      predictionAssured: true,
       newestBackupAt: null,
       backupCount: 0,
       inventory: 'empty',
@@ -723,7 +730,7 @@ describe('key rotation and loss (P1-R20, D-P1-47)', () => {
     expect(Object.values(purge2.verifyPerson(TARGET)).some((n) => n > 0)).toBe(true);
   });
 
-  it('acknowledging a loss re-opens publishing but never completes an unverifiable purge', async () => {
+  it('acknowledged loss still refuses publishing and never completes an unverifiable purge (D-P1-55)', async () => {
     const h = buildPurgeHarness();
     seedPersonData(h);
     const { hash, keyVersion } = h.tombstones.computeHash('person', TARGET);
@@ -738,17 +745,23 @@ describe('key rotation and loss (P1-R20, D-P1-47)', () => {
       updatedAt: NOW,
     });
     // The owner acknowledged the loss explicitly (env var +
-    // runbook): the bot may publish again, but the purge it cannot
-    // verify stays unfinished — acknowledgement is not proof.
+    // runbook): the state is reported as acknowledged, but the
+    // gate stays closed — acknowledgement records that the loss is
+    // known, it does not re-open publishing (D-P1-55), and the
+    // purge it cannot verify stays unfinished.
     const { store: acknowledged, purge: purge2 } = buildServiceWithKeys(
       h,
       keysWith(OTHER_KEY, [], true),
     );
     expect(acknowledged.keyState()).toBe('lost-acknowledged');
+    expect(acknowledged.canPublish()).toBe(false);
     const outcome = await purge2.resumeUnfinished();
     expect(outcome.completed).toBe(0);
     expect(outcome.failed).toEqual([{ hash, error: 'tombstone-key-unavailable' }]);
     expect(acknowledged.getEntry(hash)?.status).toBe('in-progress');
+    // A purge attempt fails closed too: the unverifiable unfinished
+    // entry blocks any new purge for the identifier.
+    expect(() => purge2.executePersonInternal(TARGET, OWNER.id)).toThrow(TombstoneKeyError);
   });
 });
 
@@ -882,17 +895,17 @@ describe('guild manual-delete durability (P1-R22, D-P1-52)', () => {
 });
 
 describe('backup expiration (P1-R23, D-P1-53)', () => {
-  it('distinguishes unknown inventory from empty: never assured on unknown', () => {
+  it('distinguishes unknown inventory from empty: prediction never assured on unknown', () => {
     const { dir } = makeTestTombstones();
     const notADirectory = join(dir, 'not-a-directory');
     writeFileSync(notADirectory, 'x');
     const unknown = computeAgeOut(notADirectory, NOW);
     expect(unknown.inventory).toBe('unknown');
-    expect(unknown.assured).toBe(false);
+    expect(unknown.predictionAssured).toBe(false);
     expect(unknown.ageOutAt).toBeNull();
     const empty = computeAgeOut(dir, NOW);
     expect(empty.inventory).toBe('empty');
-    expect(empty.assured).toBe(true);
+    expect(empty.predictionAssured).toBe(true);
     expect(empty.ageOutAt).toBeNull();
   });
 
@@ -990,5 +1003,149 @@ describe('repeated guild purge and restore (P1-R24)', () => {
         )
         .get(),
     ).toEqual({ n: 1 });
+  });
+});
+
+describe('backup/purge exclusion lock (P1-R23 follow-up, D-P1-56)', () => {
+  it('a backup holding the lock refuses the person purge with nothing deleted; the retry snapshots the landed backup', async () => {
+    const h = buildPurgeHarness();
+    seedPersonData(h);
+    const preCounts = h.purge.verifyPerson(TARGET);
+    expect(h.purge.personTotal(preCounts)).toBeGreaterThan(0);
+    // The child stands in for a backup inside its
+    // snapshot-through-rename window.
+    const lockPath = join(h.dir, BACKUP_PURGE_LOCK_FILENAME);
+    writeFileSync(lockPath, '');
+    const child = holdLockFromChild(lockPath);
+    try {
+      await waitUntilLockHeld(lockPath);
+      const preview = h.purge.previewPerson(TARGET);
+      const refused = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+      expect(refused.completed).toBe(false);
+      expect(refused.error).toBe('backup-in-progress');
+      // Nothing was deleted and no tombstone was written.
+      expect(h.purge.verifyPerson(TARGET)).toEqual(preCounts);
+      expect(h.tombstones.listEntries()).toHaveLength(0);
+      // While the purge was refused, the backup's rename lands.
+      const landed = join(h.dir, 'saber-lounge-2026-12-07.db');
+      writeFileSync(landed, 'x');
+      const at = new Date(NOW - 60 * 60 * 1000);
+      utimesSync(landed, at, at);
+    } finally {
+      await releaseLockChild(child);
+    }
+    // The retry succeeds — and its completion snapshot includes
+    // the backup that landed during the refused window, so the
+    // file is in the expiry-verification set instead of missed.
+    const retry = h.purge.previewPerson(TARGET);
+    const done = await h.purge.executePerson(TARGET, retry.confirmCode, OWNER.id);
+    expect(done.completed).toBe(true);
+    const entry = h.tombstones.getEntry(done.hash);
+    expect(entry?.status).toBe('completed');
+    expect(
+      entry?.backupsAtPurge?.some((snapshot) => snapshot.name === 'saber-lounge-2026-12-07.db'),
+    ).toBe(true);
+  });
+
+  it('a guild purge holds the lock across its run, including the async dashboard delete', async () => {
+    const h = buildPurgeHarness({ guildPurgeEnabled: true });
+    seedGuildData(h, new FakeDashboardGateway(BOT_ID));
+    // Gate the live-message delete: the purge pauses there, holding
+    // the exclusion lock, until the test releases it.
+    let releaseDelete!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    const gated = new PurgeService({
+      db: h.db,
+      audit: h.audit,
+      settings: h.settingsRepo,
+      instances: h.instances,
+      outbox: h.outbox,
+      dashboardState: h.dashboardState,
+      tombstones: h.tombstones,
+      slots: new ScheduleSlotsRepository(h.db),
+      codes: new ConfirmationCodeStore({ dir: h.dir }),
+      logger: testLogger,
+      clock: { now: () => NOW },
+      backupDir: h.dir,
+      guildId: GUILD_ID,
+      runExclusive: (fn) => fn(),
+      isGuildPurgeEnabled: () => h.settings.get('guild_purge_enabled') === 'true',
+      deleteDashboardMessage: async () => {
+        await deleteGate;
+        return true;
+      },
+    });
+    const preview = gated.previewGuild();
+    const pending = gated.executeGuild(preview.confirmCode, OWNER.id);
+    // Wait until the purge is inside its window (the entry is
+    // written and the lock is held) — the probe fails exactly then.
+    await waitUntilLockHeld(join(h.dir, BACKUP_PURGE_LOCK_FILENAME));
+    expect(h.tombstones.listUnfinished()).toHaveLength(1);
+    const probe = new FileLock(join(h.dir, BACKUP_PURGE_LOCK_FILENAME));
+    expect(probe.tryAcquire()).toBe(false);
+    releaseDelete();
+    const done = await pending;
+    expect(done.completed).toBe(true);
+    // The lock is released when the purge completes.
+    expect(probe.tryAcquire()).toBe(true);
+    probe.release();
+  });
+});
+
+describe('guild-purge gate recheck inside the executor (P1-R24 follow-up, D-P1-59)', () => {
+  it('refuses when the gate closes while the command waits for its executor turn', async () => {
+    let releaseExecutor!: () => void;
+    const executorGate = new Promise<void>((resolve) => {
+      releaseExecutor = resolve;
+    });
+    const h = buildPurgeHarness({
+      guildPurgeEnabled: true,
+      runExclusive: (fn) => executorGate.then(() => fn()),
+    });
+    seedGuildData(h, new FakeDashboardGateway(BOT_ID));
+    const preview = h.purge.previewGuild();
+    expect(preview.enabled).toBe(true);
+    const pending = h.purge.executeGuild(preview.confirmCode, OWNER.id);
+    // The command checked the gate (on) and consumed the code, and
+    // is now waiting for its turn. Disable the purge meanwhile.
+    h.settings.set('guild_purge_enabled', 'false', OWNER);
+    const rowsBefore = h.purge.countGuildRows();
+    expect(h.purge.guildTotal(rowsBefore)).toBeGreaterThan(0);
+    releaseExecutor();
+    await expect(pending).rejects.toThrow('Guild purge is disabled');
+    // The recheck fired before any row was touched: nothing was
+    // deleted and no tombstone was written.
+    expect(h.purge.countGuildRows()).toEqual(rowsBefore);
+    expect(h.tombstones.listEntries()).toHaveLength(0);
+  });
+
+  it('the recovery path bypasses the gate explicitly and records the bypass on the entry', async () => {
+    const h = buildPurgeHarness(); // gate off from the start
+    seedGuildData(h, new FakeDashboardGateway(BOT_ID));
+    // An unfinished guild entry from an earlier attempt: the purge
+    // already deleted the gate setting itself, so the gate is off.
+    const { hash, keyVersion } = h.tombstones.computeHash('guild', GUILD_ID);
+    h.tombstones.writeEntry({
+      hash,
+      kind: 'guild',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const result = await h.purge.executeGuildRecovery();
+    expect(result.completed).toBe(true);
+    const remaining = h.purge.countGuildRows();
+    expect(remaining['audit_log']).toBe(1);
+    for (const [table, count] of Object.entries(remaining)) {
+      if (table !== 'audit_log') expect(count).toBe(0);
+    }
+    const entry = h.tombstones.getEntry(hash);
+    expect(entry?.status).toBe('completed');
+    expect(entry?.steps.some((step) => step.name === 'recovery-bypass')).toBe(true);
   });
 });

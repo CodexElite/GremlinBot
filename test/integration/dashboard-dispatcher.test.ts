@@ -1,6 +1,12 @@
+import { mkdtempSync } from 'node:fs';
+import { renameSync as nodeRenameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
+import { loadTombstoneKeys, nodeTombstoneFs, TombstoneStore } from '../../src/core/tombstones.js';
+import type { TombstoneFs } from '../../src/core/tombstones.js';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
 import { AuditRepository } from '../../src/db/repositories/audit-repository.js';
@@ -12,7 +18,6 @@ import { ScheduleService } from '../../src/modules/schedule/schedule-service.js'
 import { DashboardDispatcher } from '../../src/modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
 import { FakeDashboardGateway } from '../fakes/dashboard-gateway.js';
-import type { TombstoneStore } from '../../src/core/tombstones.js';
 
 /**
  * Dashboard dispatcher integration tests (Slice 3; plan P1-08, P1-09,
@@ -385,20 +390,43 @@ describe('dashboard dispatcher — Issue #9 corrective (P1-R10, P1-R11, P1-R14)'
     await dispatcher.poll();
     schedule.addInstance({ startUtcMs: Date.UTC(2026, 11, 10, 0, 0), title: 'Extra' }, owner);
     const originalEdit = gateway.editMessage.bind(gateway);
+    // Deterministic (Issue #12 follow-up): the old version delayed
+    // the edit with a fixed 50 ms sleep and asserted stop() had not
+    // resolved after two fixed sleeps (10 ms + 20 ms) — a wall-clock
+    // assumption. Under full-suite load the test's sleeps can consume
+    // more wall time than the edit's 50 ms, so the edit finished and
+    // stop() resolved before the assertion, failing the test. The
+    // edit now waits on a gate the test controls, so "stop() has not
+    // resolved yet" is provable without any sleep: the gate is still
+    // pending, and stop() can only resolve once the operation
+    // finishes, which requires the gate.
+    let resolveEditGate!: () => void;
+    let editStarted!: () => void;
+    const editStartedPromise = new Promise<void>((resolve) => {
+      editStarted = resolve;
+    });
+    const editGate = new Promise<void>((resolve) => {
+      resolveEditGate = resolve;
+    });
     gateway.editMessage = async (channelId, messageId, body) => {
-      await sleep(50);
+      editStarted();
+      await editGate;
       await originalEdit(channelId, messageId, body);
     };
     const pollPromise = dispatcher.poll();
-    await sleep(10); // the edit is in flight
+    await editStartedPromise; // the edit is in flight
     let stopResolved = false;
     const stopPromise = dispatcher.stop();
     void stopPromise.then(() => {
       stopResolved = true;
     });
-    await sleep(20);
-    // The edit (50 ms) has not finished — stop() must still be waiting.
+    // Let stop's drain registration run; nothing on this path is
+    // time-based, so a few microtask flushes are enough.
+    await Promise.resolve();
+    await Promise.resolve();
+    // The edit gate is still pending — stop() must still be waiting.
     expect(stopResolved).toBe(false);
+    resolveEditGate();
     await pollPromise;
     await stopPromise;
     expect(stopResolved).toBe(true);
@@ -585,6 +613,59 @@ describe('dashboard dispatcher — tombstone publish gate (Slice 5, P1-24/F-5)',
     });
     await dispatcher.tick();
     expect(gateway.callsOf('send')).toHaveLength(0);
+  });
+
+  it('a latched-degraded store recovers on the next cycle and the pending job dispatches', async () => {
+    // Latch the store degraded with a rename that silently does
+    // nothing: the first write never lands, so the disk (missing
+    // file, empty cache) IS the pre-save state.
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    let failRenameOnce = true;
+    const noRenameFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      renameSync: (oldPath, newPath) => {
+        if (failRenameOnce) {
+          failRenameOnce = false;
+          return;
+        }
+        nodeRenameSync(oldPath, newPath);
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: loadTombstoneKeys({
+        ...process.env,
+        DELETION_TOMBSTONE_KEY: 'test-only-tombstone-key-for-slice-5-tests',
+      }),
+      logger: testLogger,
+      fs: noRenameFs,
+    });
+    const { hash, keyVersion } = store.computeHash('person', FIXTURES.memberId);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+    ).toThrow();
+    expect(store.isDegraded()).toBe(true);
+    const { dispatcher, outbox, gateway } = buildHarness({ tombstones: store });
+    const job = outbox.getPendingDashboardEdit();
+    expect(job).toBeDefined();
+    dispatcher.start();
+    await dispatcher.poll();
+    // ensurePublishable attempted the verified recovery inside its
+    // throttled window: the latch cleared and the job dispatched
+    // in the same cycle — no operator action, no restart.
+    expect(store.isDegraded()).toBe(false);
+    expect(store.canPublish()).toBe(true);
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(outbox.getById(job!.id)?.state).toBe('delivered');
   });
 
   it('runExclusive serializes a purge with dispatch: no send lands while the purge holds the executor', async () => {
