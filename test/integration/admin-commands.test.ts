@@ -135,6 +135,8 @@ function fakeInteraction(opts: {
   options?: FakeOptions;
   /** Every option getter throws — a malformed interaction (P1-R17). */
   brokenOptions?: boolean;
+  /** The interaction carries no member object (Issue #11 follow-up). */
+  memberNull?: boolean;
 }): {
   interaction: ChatInputCommandInteraction;
   reply: Mock;
@@ -161,15 +163,17 @@ function fakeInteraction(opts: {
     guildId,
     guild: guildId !== null ? { id: guildId, ownerId: opts.guildOwnerId ?? null } : null,
     member:
-      guildId !== null
-        ? {
-            roles: {
-              cache: new Map(
-                (opts.roleIds ?? []).map((id) => [id, { id }] as [string, { id: string }]),
-              ),
-            },
-          }
-        : null,
+      opts.memberNull === true
+        ? null
+        : guildId !== null
+          ? {
+              roles: {
+                cache: new Map(
+                  (opts.roleIds ?? []).map((id) => [id, { id }] as [string, { id: string }]),
+                ),
+              },
+            }
+          : null,
     options: {
       getSubcommand: (required?: boolean) => {
         if (opts.brokenOptions === true) throwBroken();
@@ -1139,21 +1143,68 @@ describe('admin commands — interaction deferral (P1-R15)', () => {
     expect(denialRows(harness.db)).toHaveLength(1);
   });
 
-  it('a failed deferral falls back to a single direct reply', async () => {
+  it('a failed defer aborts before dispatch: no mutation, no further Discord calls', async () => {
+    // Issue #11 follow-up: the old fallback answered directly after
+    // a failed defer, so an expired/ambiguous acknowledgement could
+    // still execute a destructive operation with no valid response.
+    // A failed defer now aborts — the rebuild never runs.
+    const harness = buildHarness();
+    await postDashboard(harness);
+    const deletesBefore = harness.gateway.callsOf('delete').length;
+    const sendsBefore = harness.gateway.callsOf('send').length;
+    const { interaction, reply, deferReply, editReply } = fakeInteraction({
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'rebuild' },
+    });
+    deferReply.mockRejectedValueOnce(new Error('defer boom'));
+    await handleAdminCommand(interaction, harness.ctx);
+    expect(deferReply).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+    expect(editReply).not.toHaveBeenCalled();
+    expect(harness.gateway.callsOf('delete')).toHaveLength(deletesBefore);
+    expect(harness.gateway.callsOf('send')).toHaveLength(sendsBefore);
+    expect(harness.dashboardState.get(GUILD_ID)?.message_id).toBe('1000');
+  });
+
+  it('a failing reply is a transport failure: exactly one attempt, no crash, no second reply', async () => {
+    // Issue #11 follow-up: execution errors and response-transport
+    // errors are distinct. The list itself succeeds; only the reply
+    // fails, so there is exactly one attempt and no error reply
+    // pretending the operation failed.
+    const harness = buildHarness();
+    const { interaction, reply, deferReply, editReply } = fakeInteraction({
+      ...MODERATOR_CALL,
+      commandName: 'schedule',
+      options: { subcommand: 'list' },
+    });
+    reply.mockRejectedValueOnce(new Error('reply boom'));
+    await handleAdminCommand(interaction, harness.ctx);
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(deferReply).not.toHaveBeenCalled();
+    expect(editReply).not.toHaveBeenCalled();
+  });
+
+  it('a failing editReply after a committed rebuild is logged, not re-reported', async () => {
+    // Issue #11 follow-up: the rebuild commits (old message deleted,
+    // new one posted) and only the editReply fails. The router must
+    // not attempt a second reply and must not report the committed
+    // operation as failed.
     const harness = buildHarness();
     await postDashboard(harness);
     const { interaction, reply, deferReply, editReply } = fakeInteraction({
       ...MODERATOR_CALL,
       commandName: 'dashboard',
-      options: { subcommand: 'refresh' },
+      options: { subcommand: 'rebuild' },
     });
-    deferReply.mockRejectedValueOnce(new Error('defer boom'));
+    editReply.mockRejectedValueOnce(new Error('edit boom'));
     await handleAdminCommand(interaction, harness.ctx);
     expect(deferReply).toHaveBeenCalledTimes(1);
-    expect(reply).toHaveBeenCalledTimes(1);
-    expect(editReply).not.toHaveBeenCalled();
-    const call = reply.mock.calls[0]?.[0] as { content: string } | undefined;
-    expect(call?.content).toBe('Dashboard is already up to date.');
+    expect(editReply).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+    expect(harness.gateway.callsOf('delete')).toHaveLength(1);
+    expect(harness.gateway.callsOf('send')).toHaveLength(2);
+    expect(harness.dashboardState.get(GUILD_ID)?.message_id).toBe('1001');
   });
 });
 
@@ -1225,6 +1276,52 @@ describe('admin commands — reply bounds (P1-R16)', () => {
       /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(content),
     ).toBe(false);
   });
+
+  it('/schedule list lands exactly on the 2000-unit limit with the header budgeted', async () => {
+    // Issue #11 follow-up: the line budget is 2000 minus the header,
+    // so the omission count accounts for the header and respond()
+    // never cuts content. The arithmetic is exact: the header
+    // `Upcoming (7 days):\n` is 19 units; the template line is 36
+    // (the locale renders the date as `Mon, Dec 7`); ids 5–9 are 125
+    // each (100-char title), ids 10–18 are 126 each, id 19 is tuned
+    // to 136 with a 7-char category, and id 20 is 126. All 17 lines
+    // would be 2092; dropping the last line leaves 16 kept + 1
+    // omitted + the 35-unit indicator = 2000.
+    const harness = buildHarness();
+    const title = 'x'.repeat(100);
+    for (let i = 0; i < 16; i += 1) {
+      await invoke(harness, {
+        ...MODERATOR_CALL,
+        commandName: 'schedule',
+        options: {
+          subcommand: 'add',
+          strings: {
+            date: '2026-12-08',
+            time: `${String(i).padStart(2, '0')}:00`,
+            title,
+            ...(i === 14 ? { category: 'y'.repeat(7) } : {}),
+          },
+        },
+      });
+    }
+    const { content } = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'schedule',
+      options: { subcommand: 'list' },
+    });
+    expect(content.length).toBe(2000);
+    const match = /… and (\d+) more broadcasts not shown\./.exec(content);
+    expect(match).not.toBeNull();
+    expect(Number(match?.[1])).toBe(1);
+    const kept = content.split('\n').length - 2; // header + indicator lines
+    expect(kept).toBe(16);
+    const total = harness.schedule.listUpcoming(
+      Date.UTC(2026, 11, 7, 5, 0),
+      Date.UTC(2026, 11, 14, 5, 0),
+    ).length;
+    expect(total).toBe(17);
+    expect(kept + 1).toBe(total);
+  });
 });
 
 describe('admin commands — guild checks and malformed options (P1-R17)', () => {
@@ -1260,6 +1357,24 @@ describe('admin commands — guild checks and malformed options (P1-R17)', () =>
     const rows = denialRows(harness.db);
     expect(rows).toHaveLength(1);
     expect(JSON.parse(rows[0]?.detail ?? '{}').reason).toBe('insufficient-tier');
+  });
+
+  it('an absent member is denied even when the user ID matches the guild owner', async () => {
+    // Issue #11 follow-up: the interaction carries a guild whose
+    // ownerId is the caller's user ID, but no member object — the
+    // caller cannot prove they ARE the guild owner.
+    const harness = buildHarness();
+    const { reply } = await invoke(harness, {
+      ...OWNER_CALL,
+      memberNull: true,
+      commandName: 'schedule',
+      options: { subcommand: 'list' },
+    });
+    expect(expectEphemeral(reply)).toBe('You are not authorized to use this command.');
+    const rows = denialRows(harness.db);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]?.detail ?? '{}').reason).toBe('insufficient-tier');
+    expect(harness.schedule.listSlots()).toHaveLength(1);
   });
 
   it('malformed options do not bypass the denial audit', async () => {

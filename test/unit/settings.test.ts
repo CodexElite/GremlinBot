@@ -232,3 +232,47 @@ describe('settings service — atomic set + audit + enqueue (D-P1-26)', () => {
     });
   });
 });
+
+describe('settings service — value type guard (Issue #11 follow-up)', () => {
+  it('set rejects null and non-string values as a clean ValidationError, never a TypeError', () => {
+    const { db, service } = makeService();
+    const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
+    // The strict validators assume a string (branding_color calls
+    // value.trim(), the timezone validator dereferences its input),
+    // so the type guard must run first: a null must fail here as a
+    // ValidationError, not as a TypeError from inside a validator.
+    for (const bad of [null, 42, {}, [], true] as unknown[]) {
+      expect(() => service.set('branding_color', bad as unknown as string, owner)).toThrow(
+        ValidationError,
+      );
+      expect(() => service.set('timezone', bad as unknown as string, owner)).toThrow(
+        ValidationError,
+      );
+    }
+    expect(service.get('branding_color')).toBeUndefined();
+    expect(service.get('timezone')).toBeUndefined();
+    expect(db.prepare('SELECT COUNT(*) AS n FROM audit_log').get() as { n: number }).toEqual({
+      n: 0,
+    });
+  });
+
+  it('setWithRenderEnqueue rejects a non-string value before running the step', () => {
+    const { db, service } = makeService();
+    let stepped = false;
+    expect(() =>
+      service.setWithRenderEnqueue(
+        'branding_name',
+        null as unknown as string,
+        { id: FIXTURES.ownerId, tier: 'owner' },
+        () => {
+          stepped = true;
+        },
+      ),
+    ).toThrow(ValidationError);
+    expect(stepped).toBe(false);
+    expect(service.get('branding_name')).toBeUndefined();
+    expect(db.prepare('SELECT COUNT(*) AS n FROM audit_log').get() as { n: number }).toEqual({
+      n: 0,
+    });
+  });
+});

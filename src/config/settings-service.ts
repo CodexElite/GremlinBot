@@ -81,15 +81,20 @@ export class SettingsService {
    * Authorize a write and validate its value, before anything is
    * written. Order matters (P1-R18): the policy check comes first,
    * so an unauthorized caller gets a denial and nothing else — no
-   * validation signal, no write. Returns the setting definition for
-   * the write itself.
+   * validation signal, no write. The value's type is guarded next
+   * (Issue #11 follow-up): `value` is `unknown` here because a
+   * direct caller can pass null or a non-string, and the strict
+   * validators below assume a string — without this guard a null
+   * would throw a bare TypeError (`value.trim()`) instead of a clean
+   * ValidationError. Returns the setting definition for the write
+   * itself.
    *
    * @throws {NotAuthorizedError} When the actor is malformed or its tier may not write this key.
-   * @throws {ValidationError} For an unregistered key or a value that breaks the shape or strict per-key rules.
+   * @throws {ValidationError} For an unregistered key, a non-string value, or a value that breaks the shape or strict per-key rules.
    */
   private authorizeAndValidate(
     key: string,
-    value: string,
+    value: unknown,
     actor: unknown,
   ): { id: string; tier: ActorTier } {
     this.requireWriter(actor, key);
@@ -119,12 +124,18 @@ export class SettingsService {
         `Setting "${key}" is owner-only and cannot be changed by a ${actor.tier}.`,
       );
     }
+    // Type first, validation second: every rule below assumes a
+    // string, so a null/number/object must fail here as a clean
+    // ValidationError, never as a TypeError from inside a validator.
+    if (typeof value !== 'string') {
+      throw new ValidationError(`Setting "${key}" must be a string.`);
+    }
     // The strict per-key rules run before the generic shape checks:
     // they are the more specific error (an empty branding name is
     // "1–100 characters", not "non-empty"), and the shape checks
     // still guard every key the strict rules do not bound.
     validateSettingValue(key, value);
-    if (typeof value !== 'string' || value.length === 0 || value.length > 4000) {
+    if (value.length === 0 || value.length > 4000) {
       throw new ValidationError(
         `Setting "${key}" must be a non-empty string of at most 4000 characters.`,
       );
@@ -187,6 +198,20 @@ export class SettingsService {
    * the setting and its audit entry back with it. (better-sqlite3
    * nests a transaction inside this one as a savepoint, so an
    * enqueue step that opens its own transaction still holds.)
+   *
+   * Callback contract (Issue #11 follow-up): `enqueue` MUST be
+   * synchronous and MUST write through the same database connection
+   * this service was constructed with. An async callback cannot be
+   * awaited inside a synchronous better-sqlite3 transaction — its
+   * writes would land after the commit, outside the atomicity this
+   * method promises. A callback writing to a different connection
+   * (another Database instance, another process) is likewise outside
+   * the transaction and will NOT roll back with it. Both violations
+   * silently break D-P1-26, so the contract is stated here rather
+   * than enforced at runtime: there is no cheap runtime check for
+   * "same connection", and the only caller is the admin handler,
+   * whose step is a synchronous `OutboxRepository` call on the
+   * shared `db`.
    *
    * The caller wakes the dispatcher AFTER this returns, never
    * inside the transaction — the job is only visible once committed.

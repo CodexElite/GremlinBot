@@ -30,11 +30,15 @@ import type { ActorTier } from '../../config/settings.js';
  * Minimal actor identity extracted from a Discord interaction, in a
  * form the pure resolver can consume without discord.js. A null
  * `guildOwnerId` means the interaction is not in a guild.
+ * `memberPresent` is false when `interaction.member` is null: the
+ * interaction arrived with no guild member behind it, so no
+ * membership — including the guild owner's — can be proven from it.
  */
 export interface InteractionActor {
   userId: string;
   guildOwnerId: string | null;
   roleIds: string[];
+  memberPresent: boolean;
 }
 
 /**
@@ -45,10 +49,14 @@ export interface InteractionActor {
  * or a member object with no guild behind it): it resolves to
  * `member` BEFORE any role is consulted (P1-R17) — roles without a
  * guild prove nothing, so a matching role ID must never promote a
- * non-guild caller.
+ * non-guild caller. An absent member is rejected the same way
+ * (Issue #11 follow-up): `memberPresent === false` resolves to
+ * `member` even when `userId` equals the guild owner — without a
+ * member object, the caller cannot prove they ARE the guild owner,
+ * only that their user ID matches the guild's recorded ownerId.
  */
 export function resolveActorTier(actor: InteractionActor, settings: SettingsService): ActorTier {
-  if (actor.guildOwnerId === null) return 'member';
+  if (!actor.memberPresent || actor.guildOwnerId === null) return 'member';
   if (actor.userId === actor.guildOwnerId) {
     return 'owner';
   }
@@ -97,6 +105,10 @@ export function actorFromInteraction(interaction: ChatInputCommandInteraction): 
     userId: interaction.user.id,
     guildOwnerId: interaction.guild?.ownerId ?? null,
     roleIds: memberRoleIds(interaction),
+    // A null member means the interaction carries no membership to
+    // prove — resolveActorTier treats that as member, even for the
+    // guild owner's user ID (Issue #11 follow-up).
+    memberPresent: interaction.member !== null,
   };
 }
 

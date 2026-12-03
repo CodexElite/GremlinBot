@@ -257,3 +257,26 @@ export function validateSettingsRegistry(
 export function findSetting(key: string): SettingDefinition | undefined {
   return SETTINGS_REGISTRY.find((entry) => entry.key === key);
 }
+
+/**
+ * Keys whose value changes what the dashboard renders (P1-03). This
+ * lives in the shared settings layer (Issue #11 follow-up), not in
+ * any one command handler: the classification is a property of the
+ * keys, so every writer that must enqueue a dashboard-edit job
+ * after changing one consults the same set. A render-affecting set
+ * writes value + audit + enqueue in one transaction (D-P1-26).
+ */
+export const RENDER_AFFECTING_KEYS: ReadonlySet<string> = new Set([
+  'branding_name',
+  'branding_color',
+  'branding_footer_text',
+  'weekly_focus_text',
+  'timezone',
+  'twitch_channel_url',
+  'dashboard_show_support_slot',
+]);
+
+/** True when changing this key changes what the dashboard renders. */
+export function isRenderAffecting(key: string): boolean {
+  return RENDER_AFFECTING_KEYS.has(key);
+}

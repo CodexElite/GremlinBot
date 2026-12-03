@@ -19,6 +19,13 @@
  * within 3 s, and a dashboard operation can await a 1000-message
  * search and the serialized executor. The router then answers with
  * exactly one `editReply`. Fast commands answer with one `reply`.
+ * A failed defer ABORTS before dispatch (Issue #11 follow-up) — an
+ * expired or ambiguous acknowledgement must not run (possibly
+ * destructive) work with no valid response channel. And a failed
+ * reply/editReply after dispatch is a transport failure, not an
+ * operation failure: it is logged, never retried, and never
+ * reported as a failure, because the mutation may already have
+ * committed.
  * Every reply — success, denial, or error, deferred or not — is
  * bounded to Discord's 2000 UTF-16-unit content limit (P1-R16,
  * D-P1-29), so a committed mutation can never report a false
@@ -36,7 +43,12 @@ import { MessageFlags, type ChatInputCommandInteraction } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AuditRepository } from '../../db/repositories/audit-repository.js';
 import type { OutboxRepository } from '../../db/repositories/outbox-repository.js';
-import { SETTINGS_REGISTRY, findSetting, type ActorTier } from '../../config/settings.js';
+import {
+  SETTINGS_REGISTRY,
+  findSetting,
+  isRenderAffecting,
+  type ActorTier,
+} from '../../config/settings.js';
 import type { SettingsService } from '../../config/settings-service.js';
 import { LockLostError, NotAuthorizedError, ValidationError } from '../../core/errors.js';
 import type { Clock } from '../../core/clock.js';
@@ -71,17 +83,6 @@ export interface AdminActor {
   tier: ActorTier;
 }
 
-/** Keys whose value changes what the dashboard renders (P1-03). */
-const RENDER_AFFECTING_KEYS: ReadonlySet<string> = new Set([
-  'branding_name',
-  'branding_color',
-  'branding_footer_text',
-  'weekly_focus_text',
-  'timezone',
-  'twitch_channel_url',
-  'dashboard_show_support_slot',
-]);
-
 /** Discord's message content limit, in UTF-16 units (P1-R16, D-P1-29):
  * no reply — success, denial, or error — may exceed it. */
 const MAX_REPLY_LENGTH = 2000;
@@ -101,23 +102,30 @@ const MAX_LIST_LINES = 50;
 /**
  * Bound a list reply to the Discord content limit while keeping the
  * omission count exact (P1-R16): kept lines + omitted count always
- * equals the total. Whole lines are dropped from the end first; only
+ * equals the total. The header is part of the budget (Issue #11
+ * follow-up): the line budget is 2000 minus the header's length, so
+ * the omission count accounts for the header and `respond()` never
+ * needs to cut content — previously the lines alone were budgeted
+ * to 2000 and the header pushed the reply over, so `respond()`
+ * truncated the tail and the indicator's count no longer matched
+ * what was shown. Whole lines are dropped from the end first; only
  * when a single line alone is too long is that line itself truncated
  * (code-point safe, never splitting a surrogate pair). The count in
  * the indicator is therefore a count of broadcasts/settings, not of
  * lines lost to a character budget.
  */
-function truncateLines(lines: string[], noun: string): string {
-  if (lines.length === 0) return '';
+function truncateLines(header: string, lines: string[], noun: string): string {
+  if (lines.length === 0) return truncateText(header, MAX_REPLY_LENGTH);
   const total = lines.length;
   let kept = lines.slice(0, MAX_LIST_LINES);
   let omitted = total - kept.length;
   for (;;) {
     const suffix = omitted > 0 ? `\n… and ${omitted} more ${noun} not shown.` : '';
-    const text = `${kept.join('\n')}${suffix}`;
+    const text = `${header}${kept.join('\n')}${suffix}`;
     if (text.length <= MAX_REPLY_LENGTH) return text;
     if (kept.length === 1) {
-      return `${truncateText(kept[0] ?? '', MAX_REPLY_LENGTH - suffix.length)}${suffix}`;
+      const room = MAX_REPLY_LENGTH - header.length - suffix.length;
+      return `${header}${truncateText(kept[0] ?? '', Math.max(0, room))}${suffix}`;
     }
     kept = kept.slice(0, -1);
     omitted = total - kept.length;
@@ -256,7 +264,7 @@ function handleScheduleTemplateList(ctx: AdminCommandContext): string {
     (slot) =>
       `#${slot.id} · ${weekdayShort(slot.weekday)} ${slot.local_time} — ${slot.title}${slot.category ? ` · ${slot.category}` : ''}${slot.active ? '' : ' (disabled)'}`,
   );
-  return `Templates (${slots.length}):\n${truncateLines(lines, 'templates')}`;
+  return truncateLines(`Templates (${slots.length}):\n`, lines, 'templates');
 }
 
 function handleScheduleTemplateDisable(
@@ -385,7 +393,7 @@ function handleScheduleList(
           : '';
     return `#${instance.id} · ${formatLocalDateTime(instance.scheduled_start_utc, timezone)} — ${instance.title}${instance.category ? ` · ${instance.category}` : ''}${marker}`;
   });
-  return `Upcoming (${days} day${days === 1 ? '' : 's'}):\n${truncateLines(lines, 'broadcasts')}`;
+  return truncateLines(`Upcoming (${days} day${days === 1 ? '' : 's'}):\n`, lines, 'broadcasts');
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +442,7 @@ function handleConfigView(
       value === undefined ? '(not set)' : truncateText(value, MAX_CONFIG_VIEW_VALUE_LENGTH);
     return `${def.key}: ${shown}`;
   });
-  return `Settings (${SETTINGS_REGISTRY.length}):\n${truncateLines(lines, 'settings')}`;
+  return truncateLines(`Settings (${SETTINGS_REGISTRY.length}):\n`, lines, 'settings');
 }
 
 async function handleConfigSet(
@@ -457,7 +465,7 @@ async function handleConfigSet(
   // the handler no longer validates first. Render-affecting keys
   // write value + audit + enqueue in ONE transaction (D-P1-26);
   // the dispatcher is woken only after that transaction commits.
-  if (RENDER_AFFECTING_KEYS.has(key)) {
+  if (isRenderAffecting(key)) {
     ctx.settings.setWithRenderEnqueue(key, value, actor, (now) =>
       ctx.outbox.enqueueDashboardEdit(ctx.guildId, `config:${key}`, now),
     );
@@ -591,6 +599,33 @@ async function respond(
   }
 }
 
+/**
+ * Send one response, swallowing transport failures (Issue #11
+ * follow-up). Execution errors and response-transport errors are
+ * distinct: if `reply`/`editReply` itself rejects — Discord
+ * unreachable, the interaction expired after dispatch — the
+ * operation may already have committed, so a second attempt would
+ * double-reply and a "something went wrong" would be a false
+ * failure report. Log the transport failure and stop; the caller
+ * never retries and never reports the operation as failed.
+ */
+async function respondOnce(
+  interaction: ChatInputCommandInteraction,
+  ctx: AdminCommandContext,
+  command: string,
+  deferred: boolean,
+  content: string,
+): Promise<void> {
+  try {
+    await respond(interaction, deferred, content);
+  } catch (error) {
+    ctx.logger.error(
+      { command, deferred, err: error },
+      'admin command response transport failed; not retrying',
+    );
+  }
+}
+
 async function deny(
   interaction: ChatInputCommandInteraction,
   ctx: AdminCommandContext,
@@ -604,7 +639,13 @@ async function deny(
   });
   ctx.logger.warn({ actorId: interaction.user.id, command, reason }, 'admin command denied');
   // Denials are fast — the interaction is never deferred first.
-  await respond(interaction, false, 'You are not authorized to use this command.');
+  await respondOnce(
+    interaction,
+    ctx,
+    command,
+    false,
+    'You are not authorized to use this command.',
+  );
 }
 
 /**
@@ -612,8 +653,17 @@ async function deny(
  * (slow commands only), dispatch, single ephemeral reply. The router
  * never lets an error escape to the caller — an unhandled rejection
  * would surface as a Discord "interaction failed" with no explanation
- * to the moderator. A failure after defer is answered with exactly
- * one editReply; a failure before defer with exactly one reply.
+ * to the moderator.
+ *
+ * Two error kinds stay separate (Issue #11 follow-up). A failed
+ * defer ABORTS before dispatch: an expired or ambiguous
+ * acknowledgement must not execute (possibly destructive) work with
+ * no valid response channel. A failed response AFTER dispatch is a
+ * transport failure, not an operation failure — `respondOnce` logs
+ * it and stops, never retrying and never reporting the committed
+ * operation as failed. Dispatch errors and transport errors are
+ * caught in different places so one can never be mistaken for the
+ * other.
  */
 export async function handleAdminCommand(
   interaction: ChatInputCommandInteraction,
@@ -621,6 +671,7 @@ export async function handleAdminCommand(
 ): Promise<void> {
   const command = describeCommand(interaction);
   let deferred = false;
+  let actor: AdminActor;
   try {
     // P1-R17: the guild check runs before anything else. A DM
     // (guildId null) or an interaction from any other guild is
@@ -636,24 +687,36 @@ export async function handleAdminCommand(
       await deny(interaction, ctx, command, 'insufficient-tier');
       return;
     }
-    const actor: AdminActor = { id: interaction.user.id, tier };
+    actor = { id: interaction.user.id, tier };
     if (needsDefer(interaction)) {
       try {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         deferred = true;
       } catch (error) {
-        // A failed defer must not lose the command: answer
-        // directly instead. The reply below may still fail (an
-        // expired interaction), and then the client-level catch
-        // logs it — the moderator sees one failure, not two.
-        ctx.logger.warn({ command, err: error }, 'admin command defer failed; answering directly');
+        // A failed defer aborts: dispatching now could run a
+        // destructive operation with no valid response channel
+        // (the acknowledgement is expired or ambiguous), and the
+        // moderator would never learn what happened. Log and stop.
+        ctx.logger.warn({ command, err: error }, 'admin command defer failed; aborting');
+        return;
       }
     }
-    const content = await dispatchCommand(interaction, ctx, actor);
-    await respond(interaction, deferred, content);
   } catch (error) {
     await replyWithError(interaction, ctx, command, error, deferred);
+    return;
   }
+  // Dispatch and response are separate try blocks: an execution
+  // error gets exactly one error reply, while a transport failure
+  // in the response itself is logged by respondOnce, never retried,
+  // and never reported as an operation failure.
+  let content: string;
+  try {
+    content = await dispatchCommand(interaction, ctx, actor);
+  } catch (error) {
+    await replyWithError(interaction, ctx, command, error, deferred);
+    return;
+  }
+  await respondOnce(interaction, ctx, command, deferred, content);
 }
 
 async function dispatchCommand(
@@ -739,22 +802,30 @@ async function replyWithError(
 ): Promise<void> {
   if (error instanceof NotAuthorizedError) {
     // The service already audited its own denial; just answer.
-    await respond(interaction, deferred, 'You are not authorized to use this command.');
+    await respondOnce(
+      interaction,
+      ctx,
+      command,
+      deferred,
+      'You are not authorized to use this command.',
+    );
     return;
   }
   if (error instanceof ValidationError) {
-    await respond(interaction, deferred, error.message);
+    await respondOnce(interaction, ctx, command, deferred, error.message);
     return;
   }
   if (error instanceof LockLostError) {
     ctx.logger.error({ command }, 'admin command failed: dashboard ownership lost');
-    await respond(
+    await respondOnce(
       interaction,
+      ctx,
+      command,
       deferred,
       'The dashboard is unavailable right now — the bot lost ownership and is restarting.',
     );
     return;
   }
   ctx.logger.error({ command, err: error }, 'admin command failed unexpectedly');
-  await respond(interaction, deferred, 'Something went wrong. Try again.');
+  await respondOnce(interaction, ctx, command, deferred, 'Something went wrong. Try again.');
 }

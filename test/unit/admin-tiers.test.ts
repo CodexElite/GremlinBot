@@ -72,7 +72,10 @@ describe('resolveActorTier (D-P1-15)', () => {
   it('the guild owner is the owner tier', () => {
     const settings = buildSettings();
     expect(
-      resolveActorTier({ userId: OWNER_ID, guildOwnerId: OWNER_ID, roleIds: [] }, settings),
+      resolveActorTier(
+        { userId: OWNER_ID, guildOwnerId: OWNER_ID, roleIds: [], memberPresent: true },
+        settings,
+      ),
     ).toBe('owner');
   });
 
@@ -80,7 +83,12 @@ describe('resolveActorTier (D-P1-15)', () => {
     const settings = buildSettings();
     expect(
       resolveActorTier(
-        { userId: MODERATOR_ID, guildOwnerId: OWNER_ID, roleIds: [MOD_ROLE_ID] },
+        {
+          userId: MODERATOR_ID,
+          guildOwnerId: OWNER_ID,
+          roleIds: [MOD_ROLE_ID],
+          memberPresent: true,
+        },
         settings,
       ),
     ).toBe('moderator');
@@ -93,7 +101,12 @@ describe('resolveActorTier (D-P1-15)', () => {
     const settings = buildSettings();
     expect(
       resolveActorTier(
-        { userId: MODERATOR_ID, guildOwnerId: OWNER_ID, roleIds: [ADMIN_ROLE_ID] },
+        {
+          userId: MODERATOR_ID,
+          guildOwnerId: OWNER_ID,
+          roleIds: [ADMIN_ROLE_ID],
+          memberPresent: true,
+        },
         settings,
       ),
     ).toBe('moderator');
@@ -102,7 +115,10 @@ describe('resolveActorTier (D-P1-15)', () => {
   it('a member with no configured role is the member tier', () => {
     const settings = buildSettings();
     expect(
-      resolveActorTier({ userId: MEMBER_ID, guildOwnerId: OWNER_ID, roleIds: [] }, settings),
+      resolveActorTier(
+        { userId: MEMBER_ID, guildOwnerId: OWNER_ID, roleIds: [], memberPresent: true },
+        settings,
+      ),
     ).toBe('member');
   });
 
@@ -116,7 +132,12 @@ describe('resolveActorTier (D-P1-15)', () => {
     );
     expect(
       resolveActorTier(
-        { userId: MODERATOR_ID, guildOwnerId: OWNER_ID, roleIds: [MOD_ROLE_ID] },
+        {
+          userId: MODERATOR_ID,
+          guildOwnerId: OWNER_ID,
+          roleIds: [MOD_ROLE_ID],
+          memberPresent: true,
+        },
         settings,
       ),
     ).toBe('member');
@@ -124,9 +145,12 @@ describe('resolveActorTier (D-P1-15)', () => {
 
   it('a non-guild interaction resolves to member', () => {
     const settings = buildSettings();
-    expect(resolveActorTier({ userId: MEMBER_ID, guildOwnerId: null, roleIds: [] }, settings)).toBe(
-      'member',
-    );
+    expect(
+      resolveActorTier(
+        { userId: MEMBER_ID, guildOwnerId: null, roleIds: [], memberPresent: true },
+        settings,
+      ),
+    ).toBe('member');
   });
 
   it('a null guild owner with matching roles is still member (P1-R17)', () => {
@@ -136,7 +160,22 @@ describe('resolveActorTier (D-P1-15)', () => {
     // no guild owner to compare against.
     expect(
       resolveActorTier(
-        { userId: MODERATOR_ID, guildOwnerId: null, roleIds: [MOD_ROLE_ID, ADMIN_ROLE_ID] },
+        {
+          userId: MODERATOR_ID,
+          guildOwnerId: null,
+          roleIds: [MOD_ROLE_ID, ADMIN_ROLE_ID],
+          memberPresent: true,
+        },
+        settings,
+      ),
+    ).toBe('member');
+  });
+
+  it('an absent member resolves to member even when the user ID matches the guild owner (Issue #11 follow-up)', () => {
+    const settings = buildSettings();
+    expect(
+      resolveActorTier(
+        { userId: OWNER_ID, guildOwnerId: OWNER_ID, roleIds: [], memberPresent: false },
         settings,
       ),
     ).toBe('member');
@@ -184,6 +223,7 @@ describe('actorFromInteraction', () => {
       userId: MODERATOR_ID,
       guildOwnerId: OWNER_ID,
       roleIds: [MOD_ROLE_ID],
+      memberPresent: true,
     });
   });
 
@@ -197,7 +237,23 @@ describe('actorFromInteraction', () => {
       userId: MEMBER_ID,
       guildOwnerId: null,
       roleIds: [],
+      memberPresent: false,
     });
+  });
+
+  it('an absent member is explicit even when the user ID matches the guild owner (Issue #11 follow-up)', () => {
+    // The interaction carries a guild whose ownerId is the caller's
+    // user ID, but no member object — so the caller cannot prove
+    // they ARE the guild owner, only that the IDs match.
+    const interaction = fakeInteraction({
+      userId: OWNER_ID,
+      guildOwnerId: OWNER_ID,
+      roleIds: null,
+    });
+    const actor = actorFromInteraction(interaction);
+    expect(actor.memberPresent).toBe(false);
+    const settings = buildSettings();
+    expect(resolveActorTier(actor, settings)).toBe('member');
   });
 });
 

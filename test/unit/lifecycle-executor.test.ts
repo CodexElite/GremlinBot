@@ -53,25 +53,41 @@ describe('lifecycle executor — serialization (P1-R10)', () => {
 
 describe('lifecycle executor — shutdown drain (P1-R10)', () => {
   it('stop() waits for the in-flight operation to finish', async () => {
+    // Deterministic (Issue #11 follow-up): the old version used
+    // fixed 5/10/30 ms sleeps and flaked once under full-suite load
+    // — a wall-clock assumption, not a behaviour bug. The operation
+    // now waits on a gate the test controls, so "stop() has not
+    // resolved yet" is provable without any sleep: the gate is still
+    // pending, and stop() can only resolve once the operation
+    // finishes, which requires the gate. A few microtask flushes let
+    // already-scheduled continuations run; nothing on this path is
+    // time-based.
     const executor = new LifecycleExecutor();
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
     let finished = false;
     const op = executor.run(async () => {
-      await sleep(30);
+      await gate;
       finished = true;
     });
-    // Let the operation start.
-    await sleep(5);
-    const stop = executor.stop();
-    // stop() must not resolve before the operation finishes.
+    // Let the operation start (it runs synchronously to its first
+    // await inside run(), so this flush is belt-and-braces).
+    await Promise.resolve();
     let stopResolved = false;
+    const stop = executor.stop();
     void stop.then(() => {
       stopResolved = true;
     });
-    await sleep(10);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(finished).toBe(false);
     expect(stopResolved).toBe(false);
+    resolveGate();
     await stop;
     expect(finished).toBe(true);
+    expect(stopResolved).toBe(true);
     await op;
   });
 

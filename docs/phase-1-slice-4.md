@@ -361,14 +361,19 @@ command still answers with a single direct reply. The deferral is
 deliberate in its placement: authorizing first keeps a denial a
 single ephemeral reply (no deferral spent on a caller who was never
 allowed in), and deferring before dispatch keeps the 3 s budget
-independent of how slow the dashboard work is. A failed deferral
-logs a warning and falls back to a direct reply — Discord will
-reject the second attempt if the deferral actually landed, so the
-fallback is best-effort by design and the log is the audit trail.
-Tests assert the deferral's invocation order precedes the first
+independent of how slow the dashboard work is. Tests assert the deferral's invocation order precedes the first
 Discord call, that a failure after defer surfaces via exactly one
-`editReply`, that a failure before defer is a single reply, and
-that a throwing deferral falls back to a single direct reply.
+`editReply`, and that a failure before defer is a single reply.
+
+> **Correction (Issue #11 follow-up, Rune comment 7365522943):** the
+> original text here said a failed deferral fell back to a direct
+> reply. That was wrong for an expired/ambiguous acknowledgement —
+> dispatching after it could run a destructive operation with no
+> valid response. A failed defer now **aborts before dispatch** (no
+> mutation, no further Discord calls), and a failed reply/editReply
+> after dispatch is a **transport failure** (logged, never retried,
+> never reported as an operation failure). See the follow-up section
+> below.
 
 ### P1-R16 — Bound all replies to 2000 UTF-16 units (D-P1-29)
 
@@ -524,7 +529,9 @@ uniformity with the admin suite.
 - `test/integration/admin-commands.test.ts` — 16 new tests: deferral
   order (rebuild before first send, refresh before edit), failure
   after defer (one `editReply`), failure before defer (single
-  reply), failed deferral fallback; 4000-char view bound with the
+  reply), failed deferral fallback — **superseded by the follow-up
+  below: the fallback is removed; a failed defer aborts, and
+  transport failures are logged, never retried**; 4000-char view bound with the
   setting intact; emoji list bound with exact omission count and no
   split surrogates; foreign guild denied + audited
   (`foreign-guild`); null guild owner denied; malformed options for
@@ -561,14 +568,174 @@ uniformity with the admin suite.
 - Migration 001 and `docs/schema.md` untouched (verified with
   `git status` / `git diff` before reporting).
 
+### Corrective follow-up — Issue #11 (Rune comment 7365522943)
+
+Rune reviewed `cbcc8d1` (CI run #31 green) and accepted the D-P1-26
+atomic transaction, the refresh adminRetry removal, and the
+partial-move reporting. Five items remained; all five are addressed
+here. Slice 5 remains on hold, and no schema change, Phase 2 work,
+or production deployment is included.
+
+#### R15 — A failed defer aborts; transport failures are not operation failures (D-P1-32)
+
+The Issue #11 deferral fell back to a direct reply when `deferReply`
+threw. That fallback is removed. An expired or ambiguous
+acknowledgement must not run (possibly destructive) work with no
+valid response channel, so a failed defer now **aborts before
+dispatch**: no mutation, no further Discord calls, only a warn log.
+The router is restructured so the two error kinds can never be
+confused: dispatch errors are caught in one place and answered with
+exactly one error reply, while the response itself goes through
+`respondOnce`, which catches a rejecting `reply`/`editReply`,
+logs it as a transport failure, and stops — never a second attempt,
+never a "something went wrong" for an operation that may already
+have committed. Denials use the same path, so a denial reply that
+fails transport cannot escape to the client-level catch and be
+retried there either.
+
+Tests replace the old fallback test with a no-mutation test (a
+`/dashboard rebuild` with a rejecting `deferReply`: no delete, no
+send, the stored dashboard still `1000`, no reply at all) and add
+transport-failure tests (a rejecting `reply` on a fast command and
+a rejecting `editReply` after a committed rebuild: exactly one
+attempt each, the rebuild's delete + send still land, no crash).
+
+#### R16 — The header is part of the line budget (D-P1-33)
+
+`truncateLines` budgeted the lines to 2000 and the caller then
+prepended a header, so `respond()` truncated the tail — and the
+omission indicator's count no longer matched what was shown. The
+function now takes the header and budgets `(2000 − header length)`:
+the omission count accounts for the header, and `respond()`'s
+truncate is a backstop that never fires for a list reply. All three
+callers (templates, upcoming, settings) pass their header in.
+
+Tests assert the exact boundary: 17 lines whose kept 16 + header +
+indicator land on **exactly 2000** UTF-16 units, with the omission
+count exactly 1 and kept + omitted = the window total. (The
+arithmetic in the test comment is exact — including that the
+locale renders the date as `Mon, Dec 7`, with the comma.)
+
+#### R17 — An absent member is explicitly rejected (D-P1-34)
+
+`actorFromInteraction` still granted owner when `member` was null
+but the user ID matched the guild owner: without a member object
+the caller cannot prove they ARE the guild owner, only that the
+IDs match. `InteractionActor` gains `memberPresent`, set from
+`interaction.member !== null`, and `resolveActorTier` returns
+`member` when it is false — before the guild-owner comparison and
+before any role check. (The existing null-`guildOwnerId` → member
+rule stays.)
+
+Tests: a resolver test (absent member + matching owner ID →
+member), an `actorFromInteraction` test (`memberPresent: false`),
+and a router test (owner-ID caller with no member is denied with
+`insufficient-tier` and audited).
+
+#### R18 — Type guard before validation; callback contract; shared render classification (D-P1-35)
+
+`validateSettingValue` ran before the runtime string guard, so a
+null/non-string value could throw a bare TypeError
+(`value.trim()`) instead of a clean rejection.
+`authorizeAndValidate` now takes `value: unknown` and guards its
+type **after authorization, before validation**: a non-string is a
+`ValidationError` ("must be a string"), never a TypeError. The
+strict rules still run before the generic shape checks, so the
+more specific error still wins for string values.
+
+`setWithRenderEnqueue`'s TSDoc now states its callback contract:
+the enqueue step MUST be synchronous and MUST write through the
+same database connection the service was constructed with — an
+async callback cannot be awaited inside a synchronous
+better-sqlite3 transaction, and a different connection's writes
+would not roll back with it. Both violations would silently break
+D-P1-26, so the contract is documented where the only caller can
+see it; there is no cheap runtime check for "same connection".
+
+The render-affecting classification moved out of the command
+handler into the shared settings layer (`RENDER_AFFECTING_KEYS` +
+`isRenderAffecting` in `src/config/settings.ts`): the set is a
+property of the keys, so every writer that must enqueue after
+changing one consults the same list. The handler now calls
+`isRenderAffecting(key)`.
+
+Tests: direct service calls (`set` and `setWithRenderEnqueue`)
+with null/number/object/array/boolean values assert a clean
+`ValidationError`, no write, no audit row, and — for the enqueue
+variant — the step never runs.
+
+#### Executor timing flake — deterministic drain test
+
+The `stop()` drain test used fixed 5/10/30 ms sleeps and flaked
+once under full-suite load. There is no evidence of a behaviour
+bug — only a timing-sensitive test — so the executor is untouched.
+The test now gates the in-flight operation on a promise the test
+controls and asserts `stop()` has not resolved while the gate is
+pending, with microtask flushes instead of sleeps: nothing on
+that path is time-based, so the assertion is deterministic. The
+other sleep-based executor tests are unchanged (they order
+operations with `Promise.all`, not wall-clock assumptions).
+
+#### Decisions added (follow-up)
+
+- **D-P1-32 — A failed defer aborts; transport failures are not
+  operation failures.** Rationale: dispatching after a failed
+  acknowledgement risks destructive work nobody can observe or
+  answer for; and a failed response after a committed mutation is
+  a transport problem, so retrying or reporting failure would
+  either double-reply or lie about the operation's outcome.
+- **D-P1-33 — The header is part of the line budget.** Rationale:
+  a bound that excludes the header is not a bound on the reply;
+  the omission count must describe what was actually shown.
+- **D-P1-34 — An absent member resolves to member.** Rationale: a
+  matching user ID without a member object is an unproven claim
+  of ownership, and ownership is the tier that guards security
+  configuration.
+- **D-P1-35 — Type guard before validation; documented callback
+  contract; shared render classification.** Rationale: a validator
+  that assumes a string must never be the first thing a null
+  touches; an unenforceable atomicity precondition must be written
+  down where its caller reads it; and a classification every
+  writer needs belongs to the shared layer, not one handler.
+
+#### Tests (Issue #11 follow-up)
+
+- `test/integration/admin-commands.test.ts` — 5 new tests: failed
+  defer aborts a rebuild (no mutation, no reply); rejecting
+  `reply` (one attempt, no crash, no second reply); rejecting
+  `editReply` after a committed rebuild (one attempt, delete +
+  send still land); absent member with the guild owner's user ID
+  denied + audited; `/schedule list` lands on exactly 2000 units
+  with an exact omission count of 1. The old defer-fallback test
+  is replaced, not kept alongside.
+- `test/unit/admin-tiers.test.ts` — 2 new tests: absent member +
+  matching owner ID resolves to member (resolver and
+  `actorFromInteraction`); all 7 existing `InteractionActor`
+  literals updated with `memberPresent: true`.
+- `test/unit/settings.test.ts` — 2 new tests: `set` and
+  `setWithRenderEnqueue` reject null/non-string values as a clean
+  `ValidationError` with no write, no audit row, and no enqueue
+  step run.
+- `test/unit/lifecycle-executor.test.ts` — the `stop()` drain test
+  rewritten gate-based with no sleeps; executor untouched.
+
+#### Gates after the follow-up commit
+
+- `npm test`: **24 files, 420 tests, all passing** (was 412; +8),
+  run twice (second run: same count, all passing).
+- `npx tsc --noEmit`: clean.
+- `npx eslint src test`: clean.
+- `npx prettier --check .`: clean.
+- `npm run build`: clean.
+- Migration 001 and `docs/schema.md` untouched (verified with
+  `git status` / `git diff` before reporting).
+
 ### Open items
 
 - **CI evidence is the parent's job.** The subagent cannot run the
-  live-browser CI check; run #31 (or the next run on this branch)
-  needs verification before Rune's review.
+  live-browser CI check; the next run on this branch needs
+  verification before Rune's review.
 - **No live Discord verification** — Slice 6 test-guild run, as
   before.
-- **The executor `stop()` timing test flaked once** under full-suite
-  load (5/10/30 ms sleeps) and passed 3/3 when run alone. The
-  executor was not touched by this corrective; treated as a
-  pre-existing load flake, not a regression.
+- **The executor `stop()` timing flake is fixed by this follow-up**
+  (gate-based drain test, no sleeps; executor untouched).
