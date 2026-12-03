@@ -511,6 +511,84 @@ gone.
   `npm run build`: all clean.
 - Migration 001 untouched; frozen schema unchanged.
 
+## Corrective follow-up — Issue #9, channel-change extras cleanup
+
+Remaining edge case after the first follow-up: additional
+dashboard copies in the OLD channel during a channel change.
+
+Review of the existing safeguards found two paths that never
+cleaned extras:
+
+- **Stored-ID path** (`deleteStoredMessage`): deleted only the
+  stored message. Extras can exist beside it — recovery adopts
+  the newest copy and parks needs-review, it never deletes the
+  rest — so a move left stale dashboards live in the abandoned
+  channel, violating "exactly one dashboard per guild" and leaving
+  a stale copy for a future change-back to re-adopt.
+- **No-stored-ID path** (`clearOldChannel`): more than one
+  candidate failed closed with `'multiple-candidates'` and the
+  setting unchanged. Every retry hit the same wall, so the move
+  was permanently blocked with no in-bot resolution — the only
+  fix was a human deleting the extras in Discord.
+
+Fix (`src/modules/dashboard/lifecycle.ts`, new private
+`deleteExtraCopies(channelId, excludeMessageId?)`, the same
+pattern as rebuild's extras cleanup in P1-32): search the old
+channel, delete every bot-authored dashboard-shaped message
+found there except the stored ID, each deletion confirmed
+(10008 = already gone). Genuinely ambiguous cases still fail
+closed with the setting unchanged: cannot-read-history, a failed
+or incomplete search, or a deletion that fails ambiguously.
+Messages already deleted stay deleted; the next admin retry
+cleans the rest. The stored-ID path calls it after the stored
+deletion; the no-stored-ID path delegates to it entirely. This
+is a resolution, not a relaxation of P1-22: the copies are stale
+by definition once the dashboard moves away, and each deletion
+is individually confirmed before the setting moves.
+
+Failure atomicity note: in the stored-ID path the stored message
+is deleted before the extras search runs. If that search then
+fails, the move fails closed with the setting unchanged — but the
+old dashboard is already gone. The next cycle self-heals: state
+still holds the deleted ID, so recovery searches the old channel
+and adopts an extra copy if one exists (the dashboard lives
+again in the old channel), and the admin retry then deletes the
+extras and completes the move. A test covers exactly this
+sequence.
+
+Tests (+4 new, 1 updated; `test/unit/dashboard-lifecycle.test.ts`,
+new describe "Issue #9 channel-change extras cleanup"):
+
+- No-stored-ID, two copies: updated from fail-closed to both
+  deleted and the move proceeding (the old
+  `'multiple-candidates'` expectation is superseded by this fix).
+- Stored-ID + extra copy + human message: stored and extra
+  deleted, the human message survives, the move proceeds.
+- Extras search failure after the stored delete: needs-review
+  `'search-failed'`, setting unchanged, extra remains; the retry
+  completes the move.
+- Extras deletion failure (stored already gone): needs-review
+  `'delete-failed'`, extra remains, setting unchanged; the retry
+  finishes.
+- Extras deletion that 404s: treated as already gone, the move
+  proceeds (the fake still holds the message after a scripted
+  10008, so no old-channel assertion is made there — in
+  production a 10008 means it is gone server-side).
+
+Not in scope: rebuild already deletes extras in its own channel
+(P1-32); recovery adopt still parks `'multiple-candidates'`
+instead of deleting — deleting on a recovery guess stays
+forbidden, only explicit admin operations (rebuild, channel
+change) delete on search results.
+
+## Gates after the second follow-up commit
+
+- `npm test`: **22 files, 329 tests, all passing** (was 22 files /
+  325 tests; +4 new).
+- `tsc --noEmit`, `eslint src test`, `prettier --check .`,
+  `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged.
+
 ## Open items / not in this slice
 
 - Slice 4 — admin commands (`/schedule`, `/dashboard`,

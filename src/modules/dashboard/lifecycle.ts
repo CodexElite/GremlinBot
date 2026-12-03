@@ -780,7 +780,14 @@ export class DashboardLifecycle {
    * exists, the OLD configured channel is searched first — a
    * crash-after-create-before-persist leaves a dashboard there, and
    * moving without checking it would duplicate across channels; a
-   * fetched old message is identity-validated before deletion.
+   * fetched old message is identity-validated before deletion. And
+   * when a stored ID does exist, the old channel is searched for
+   * ADDITIONAL dashboard copies after the stored message is
+   * deleted (Issue #9 follow-up): recovery adopts the newest copy
+   * and never deletes the rest, so extras can accumulate beside the
+   * stored message — leaving them behind would keep stale dashboards
+   * live in the abandoned channel. Every extra is deleted with a
+   * confirmed deletion, same as the stored message.
    *
    * Order note: the setting is updated BEFORE the create, not after.
    * If the create then fails, the next cycle finds the stored message
@@ -843,6 +850,18 @@ export class DashboardLifecycle {
         if (deleted !== null) {
           this.verifyEpoch();
           return deleted;
+        }
+        // Additional copies left by an earlier duplicate create
+        // (adopted but never cleaned — recovery adopts the newest and
+        // parks, it never deletes the rest) must not survive the
+        // move: delete every other dashboard-shaped message in the
+        // old channel, each deletion confirmed, before the setting
+        // moves. A failure here fails closed with the setting
+        // unchanged, exactly like a failed stored deletion.
+        const extras = await this.deleteExtraCopies(oldChannelId, state.message_id);
+        if (extras !== null) {
+          this.verifyEpoch();
+          return extras;
         }
       }
     } else if (configured.ok) {
@@ -942,19 +961,48 @@ export class DashboardLifecycle {
 
   /**
    * Search the OLD configured channel for a dashboard left by a
-   * crash after create but before the ID was persisted (P1-R12).
-   * Zero candidates → proceed. Exactly one → delete it (confirmed),
-   * then proceed. More than one, or an incomplete/failed search →
-   * needs_review, setting unchanged: ambiguous, fail closed per plan.
+   * crash after create but before the ID was persisted (P1-R12),
+   * and delete every dashboard-shaped message found there — each
+   * deletion confirmed — before the setting moves.
+   *
+   * A previous version failed closed on more than one candidate.
+   * That left the move permanently blocked with no in-bot
+   * resolution: every retry hit the same wall, and the only fix was
+   * a human deleting the extras in Discord. The copies are stale
+   * by definition once the dashboard moves away (the stored message
+   * is gone or was never persisted), so deleting each one with a
+   * confirmed deletion is the resolution, not a relaxation:
+   * genuinely ambiguous cases — an incomplete or failed search, or
+   * a deletion that fails ambiguously — still fail closed with the
+   * setting unchanged.
    */
   private async clearOldChannel(oldChannelId: string): Promise<ChangeChannelResult | null> {
-    const searchable = await this.assertSearchable(oldChannelId);
+    return this.deleteExtraCopies(oldChannelId);
+  }
+
+  /**
+   * Delete every bot-authored dashboard-shaped message in a channel
+   * except `excludeMessageId` (the stored message, already deleted
+   * by the caller), each deletion confirmed before proceeding.
+   * Returns a needs-review result when the move must stop (cannot
+   * read history, search failed/incomplete, deletion failed), null
+   * when the channel is confirmed clear of dashboard copies and the
+   * move may proceed. Messages already deleted stay deleted; a
+   * partial failure is cleaned up by the next admin retry. This is
+   * the same pattern as rebuild's extras cleanup (P1-32), applied
+   * to the channel the dashboard is leaving.
+   */
+  private async deleteExtraCopies(
+    channelId: string,
+    excludeMessageId?: string,
+  ): Promise<ChangeChannelResult | null> {
+    const searchable = await this.assertSearchable(channelId);
     if (searchable !== null) {
       return { outcome: 'needs-review', reason: searchable.reason ?? 'cannot-read-history' };
     }
     let search: ChannelSearchResult;
     try {
-      search = await this.deps.gateway.searchChannel(oldChannelId, {
+      search = await this.deps.gateway.searchChannel(channelId, {
         isAlive: () => this.deps.lock.verifyOwnership(),
       });
     } catch (error) {
@@ -964,27 +1012,23 @@ export class DashboardLifecycle {
     if (!search.complete) {
       return this.needsReviewChange('search-incomplete');
     }
-    const candidates = sortCandidatesNewestFirst(
-      search.messages.filter((m) =>
-        isDashboardMessage(m, this.deps.gateway.botUserId, oldChannelId),
+    const extras = sortCandidatesNewestFirst(
+      search.messages.filter(
+        (m) =>
+          m.id !== excludeMessageId &&
+          isDashboardMessage(m, this.deps.gateway.botUserId, channelId),
       ),
     );
-    if (candidates.length === 0) return null;
-    if (candidates.length > 1) {
-      return this.needsReviewChange('multiple-candidates', {
-        candidates: candidates.length,
-      });
-    }
-    const only = candidates[0];
-    if (only === undefined) return this.needsReviewChange('search-incomplete');
-    this.verifyEpoch();
-    try {
-      await this.deps.gateway.deleteMessage(oldChannelId, only.id);
-    } catch (error) {
-      this.rethrowIfLockLost(error);
-      if (!isUnknownMessage(error)) {
+    for (const extra of extras) {
+      this.verifyEpoch();
+      try {
+        await this.deps.gateway.deleteMessage(channelId, extra.id);
+      } catch (error) {
+        this.rethrowIfLockLost(error);
+        if (isUnknownMessage(error)) continue; // already gone — confirmed absence
         return this.needsReviewChange('delete-failed', {
           error: describeDiscordError(error),
+          messageId: extra.id,
         });
       }
     }

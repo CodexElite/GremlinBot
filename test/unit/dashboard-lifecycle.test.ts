@@ -12,7 +12,11 @@ import { ScheduleSlotsRepository } from '../../src/db/repositories/schedule-slot
 import { ScheduleService } from '../../src/modules/schedule/schedule-service.js';
 import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
 import { isDashboardMessage } from '../../src/modules/dashboard/identity.js';
-import { FakeDashboardGateway, dashboardMessageShape } from '../fakes/dashboard-gateway.js';
+import {
+  FakeDashboardGateway,
+  dashboardMessageShape,
+  unknownMessageError,
+} from '../fakes/dashboard-gateway.js';
 
 /**
  * Dashboard lifecycle integration tests (Slice 3; plan P1-01, P1-04,
@@ -470,7 +474,7 @@ describe('dashboard lifecycle — Issue #9 corrective (P1-R12, P1-R13, P1-R14)',
     expect(gateway.callsOf('send')).toHaveLength(1);
   });
 
-  it('channel change with no stored ID fails closed on multiple candidates in the old channel', async () => {
+  it('channel change with no stored ID deletes every dashboard copy in the old channel', async () => {
     const { lifecycle, gateway, settings, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     dashboardState.clearMessage(GUILD_ID);
@@ -480,11 +484,15 @@ describe('dashboard lifecycle — Issue #9 corrective (P1-R12, P1-R13, P1-R14)',
         timestamp: '2026-12-01T19:00:00.000Z',
       }),
     );
+    // Two dashboard copies in the old channel used to fail the move
+    // closed with no in-bot resolution; each is now deleted with a
+    // confirmed deletion and the move proceeds.
     const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
-    expect(result).toEqual({ outcome: 'needs-review', reason: 'multiple-candidates' });
-    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
-    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(2);
-    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(result.outcome).toBe('changed');
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+    expect(gateway.callsOf('send')).toHaveLength(2);
   });
 
   it('channel change refuses a destination the bot cannot send in', async () => {
@@ -661,5 +669,110 @@ describe('dashboard lifecycle — Issue #9 follow-up (durable recovery intent)',
     const moved = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
     expect(moved.outcome).toBe('changed');
     expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+});
+
+describe('dashboard lifecycle — Issue #9 channel-change extras cleanup', () => {
+  it('channel change with a stored ID also deletes additional dashboard copies in the old channel', async () => {
+    const { lifecycle, gateway, settings, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    // An extra copy left by an earlier duplicate create (adopted but
+    // never cleaned) sits beside the stored message.
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    // A non-dashboard message in the same channel must survive.
+    gateway.seed(CHANNEL_ID, {
+      id: 'human-1',
+      channel_id: CHANNEL_ID,
+      author: { id: '555555555555555555' },
+      timestamp: '2026-12-01T18:00:00.000Z',
+      components: [{ type: 10, content: 'hello' }],
+    });
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result.outcome).toBe('changed');
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID).map((m) => m.id)).toEqual(['human-1']);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+  });
+
+  it('a failed extras search fails closed with the setting unchanged; the retry cleans up', async () => {
+    const { lifecycle, gateway, settings, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    gateway.failNext('search', new Error('network down'));
+    const failed = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(failed).toEqual({ outcome: 'needs-review', reason: 'search-failed' });
+    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
+    // The stored message was already deleted before the search ran;
+    // the extra remains, and no dashboard exists in the new channel.
+    expect(gateway.messagesIn(CHANNEL_ID).map((m) => m.id)).toEqual(['seed-stale']);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    // Retry: the stored fetch is authoritative absence, the extras
+    // search now succeeds, and the move completes.
+    const retried = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(retried.outcome).toBe('changed');
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+  });
+
+  it('a failed extra deletion parks needs_review; the retry finishes the cleanup', async () => {
+    const { lifecycle, gateway, settings, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    // Stored message already gone (authoritative absence), so the
+    // next delete call is the extras deletion.
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    gateway.failNext('delete', new Error('network down'));
+    const failed = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(failed).toEqual({ outcome: 'needs-review', reason: 'delete-failed' });
+    expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID).map((m) => m.id)).toEqual(['seed-stale']);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    const retried = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(retried.outcome).toBe('changed');
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+  });
+
+  it('an extras deletion that 404s is already gone — the move proceeds', async () => {
+    const { lifecycle, gateway, settings, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    // Stored message already gone (authoritative absence), so the
+    // next delete call is the extras deletion — and it 404s.
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    gateway.failNext('delete', unknownMessageError());
+    const deletesBefore = gateway.callsOf('delete').length;
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result.outcome).toBe('changed');
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.callsOf('delete')).toHaveLength(deletesBefore + 1);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+    // Note: the fake still holds 'seed-stale' (failNext reports the
+    // 10008 without removing it) — in production a 10008 means the
+    // message is already gone server-side, so no assertion on the
+    // old channel's contents is made here.
   });
 });
