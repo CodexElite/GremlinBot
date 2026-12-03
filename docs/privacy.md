@@ -1,7 +1,8 @@
 # Privacy Statement — GremlinBot (Saber Lounge)
 
 GremlinBot is the Discord bot that runs the Saber Lounge schedule
-dashboard, go-live announcements, and post-stream recaps. This
+dashboard. Go-live announcements and post-stream recaps are planned
+for later phases and are not currently enabled. This
 statement explains, in plain language, what the bot stores, why, how
 long it keeps it, who can see it, and how to ask for it to be deleted.
 
@@ -22,37 +23,41 @@ long it keeps it, who can see it, and how to ask for it to be deleted.
 - **Audit log entries** — who did what and when (the actor's Discord
   user ID, the action, and a timestamp), so admin actions can be
   checked later.
-- **Processed event IDs** (Phase 2) — IDs of Twitch events already
+- **Processed event IDs** (planned Phase 2, not currently collected) — IDs of Twitch events already
   handled, so the same event is never announced twice.
-- **Stream records** (Phase 2 and later) — public stream information
+- **Stream records** (planned Phase 2 and later, not currently collected) — public stream information
   such as start/end times, titles, categories, and VOD links, so
   recaps can be posted.
 
 ## What the bot does NOT store
 
-- **No message content.** The bot does not read or store what members
-  write. It uses the Guilds intent only — it has no Message Content
-  intent, so it cannot see message text at all.
+- **No ordinary member message collection.** The bot does not collect
+  ordinary member chat messages. It uses the Guilds intent only and
+  does not request the Message Content intent. It processes command
+  inputs and can retrieve messages needed to manage its own dashboard.
 - **No voice.** Nothing from voice channels is recorded or stored.
 - **No DMs.** The bot does not read or store direct messages.
 
 ## Who can see it
 
-Only the server owner and moderators of the one Discord server the bot
-serves. Every admin command checks the person's tier on the server
-before it runs, and the bot's data is not visible to anyone else.
+Dashboard content is visible to members who have access to its Discord
+channel. Administrative commands are restricted to authorized moderators
+and the server owner according to their permission tier. The operator
+also has access to the host, database, logs, and backups.
 
-**Nothing is sold or shared with anyone.** The bot's data is not given
-to third parties, advertisers, or other servers.
+The bot does not sell data or provide it to advertisers or other servers.
+Dashboard content and command responses are transmitted to Discord to
+provide the service.
 
 ## How long things are kept
 
 - **Audit log:** 90 days (the server owner can change this to anywhere
   from 30 to 365 days). Older entries are pruned automatically.
-- **Processed event IDs:** 30 days.
-- **Stream records:** 12 months.
+- **Processed event IDs (planned):** 30 days.
+- **Stream records (planned):** 12 months.
 - **Nightly backups:** the last 7 nightly backups are kept. Backups are
-  WAL-safe copies of the database, also copied off the host machine.
+  WAL-safe copies of the database. Off-host copies are planned operator
+  arrangements, not a currently verified automated backup service.
 - **Deletion tombstones:** kept until every backup that could contain
   the deleted identifier has aged out (see below), then removed. A
   tombstone carries only a hash of the identifier, never the
