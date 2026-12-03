@@ -247,12 +247,49 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Normalize a FETCHED component to the outbound semantic shape before
+ * hashing (Issue #14, P1-R25). Discord's GET-message response returns
+ * every component with a Discord-assigned sequential `id` (the bot
+ * never sends one — discord.js builders emit no `id`), and it may
+ * materialise the documented defaults the builder omits (`disabled:
+ * false` on buttons, `spoiler: false` on containers). The canonical
+ * hash sorts keys but drops nothing, so those response-only fields
+ * made every fetched hash differ from the built hash on every
+ * reattach — and every 5-minute tick PATCHed an unchanged dashboard.
+ * Normalization strips exactly the response-only fields: `id`
+ * everywhere, and `disabled`/`spoiler` when exactly `false` (their
+ * documented defaults, equivalent to absent — the builder never emits
+ * them). A `true` value is KEPT: a disabled button or a spoilered
+ * container is a real semantic difference from the intended payload
+ * (the bot never sets either), so it must still trigger an edit.
+ * Unknown fields are kept, not dropped — only the documented
+ * response-only fields are stripped, so a future semantic difference
+ * cannot be normalised away silently.
+ */
+export function normalizeFetchedComponent(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => normalizeFetchedComponent(item));
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (key === 'id') continue;
+    if (key === 'disabled' && value[key] === false) continue;
+    if (key === 'spoiler' && value[key] === false) continue;
+    out[key] = normalizeFetchedComponent(value[key]);
+  }
+  return out;
+}
+
+/**
  * Hash a FETCHED dashboard message's stable payload, the same way
  * buildDashboardPayload hashes the built one (P1-R13). The fetched
  * container's children are [stable..., volatile last-updated footer,
  * marker], so the stable children are everything except the
- * second-to-last, plus the marker. Returns null when the message is
- * not a recognisable dashboard message — the caller treats that as
+ * second-to-last, plus the marker. The fetched children are normalised
+ * to the outbound semantic shape first (P1-R25: Discord-assigned `id`s
+ * and materialised defaults stripped — see
+ * normalizeFetchedComponent), so an unchanged live message hashes
+ * equal to the built payload. Returns null when the message is not a
+ * recognisable dashboard message — the caller treats that as
  * "cannot compare", never as "equal".
  *
  * This is the ambiguity resolver: after an edit (or create) whose
@@ -282,7 +319,10 @@ export function hashFetchedDashboard(message: {
     typeof container['accent_color'] === 'number'
       ? container['accent_color']
       : DEFAULT_ACCENT_COLOR;
-  return payloadHash({ accent_color: accent, components: stable });
+  // Compare on equal terms (P1-R25): the fetched components are
+  // normalised to the outbound semantic shape first — Discord-assigned
+  // `id`s and materialised defaults are response-only, not content.
+  return payloadHash({ accent_color: accent, components: stable.map(normalizeFetchedComponent) });
 }
 
 const DAY_MS = 86400000;

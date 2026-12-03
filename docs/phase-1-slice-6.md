@@ -187,3 +187,223 @@ names why it matters, not just what changed.
 - Migration 001, `docs/schema.md`, and `docs/phase-1-plan.md`
   untouched; no schema change, no Phase 2 work, no production
   deployment.
+
+## Corrective — Issue #14 (P1-R25: live B5 failure, redundant edits)
+
+Rune opened Issue #14 after a confirmed failure of live acceptance
+test B5 (Redundant Edit Prevention) on baseline `d24816a`. Phase 1
+acceptance is suspended at B5 until this corrective is accepted and
+the live retest passes. No schema change, no Phase 2 work.
+
+### Live evidence (Issue #14; comments 7394971819 / 7395057529)
+
+- Baseline `d24816a` (docs-only atop the accepted runtime), Docker
+  Linux test guild, Dec 3, 2026. B4 branding restored; the dashboard
+  itself works — creation, schedule mutations, tentative/rest/cancel,
+  dynamic branding all function, and the original message is intact.
+- `/status` last dashboard update advanced 21:05:46.647Z →
+  21:23:16.721Z → 22:58:16.739Z during an extended idle period with
+  no operator intervention, no schedule/config changes, and no
+  refresh. Epoch stable at 5; 0 pending/review/dead jobs; no
+  diagnostics; no runtime errors.
+- 22:58:16.739 − 21:23:16.721 = exactly 95 minutes + 18 ms = 19
+  five-minute intervals — the tick grid. The 21:05:46 value predates
+  the idle period (the B4 branding-restore edit); the idle advances
+  sit exactly on 5-minute multiples.
+- The live Discord dashboard shows a "(edited)" marker and "Last
+  updated 35 seconds ago" despite unchanged schedule and branding.
+- Docker logs over ~3 h show startup, the initial create-gate
+  resolution, one shard reconnect/resume, and no errors — and no
+  explicit periodic edit logs (the tick logs nothing on a no-op, and
+  an edit inside `ensureDashboard` is not itself a log line).
+
+### Root cause — proven, not hypothesized (D-P1-64)
+
+Discord's GET-message response returns every component with a
+Discord-assigned sequential `id`. The component reference
+(docs.discord.com/developers/components/reference) states the `id`
+"is generated sequentially if left empty", and the discord.js guide
+states Discord auto-populates the `id` of components that don't have
+one "sequentially starting from `1`". The bot never sends an `id` —
+the discord.js builders emit none, as the outbound JSON printed
+during this investigation shows (container `{type: 17,
+accent_color, components}`, text displays `{type: 10, content}`,
+action row `{type: 1, components}`, button `{type: 2, style, label,
+url}` — no `id` anywhere).
+
+`payloadHash`/`canonicalize` sorts keys but drops nothing, and `id`
+is not in `VOLATILE_PAYLOAD_KEYS`, so `hashFetchedDashboard` on a
+real Discord response could never equal `built.hash`. Every
+5-minute tick therefore took the mismatch branch in
+`reattachToStored`, called `editInPlace`, issued a real PATCH, and
+`persistState` advanced `lastRenderedAt` — exactly the live
+symptom. Reproduction (standalone script, deleted after use — the
+numbers are the evidence): built hash
+`5a9384b3…`; fetched hash of the outbound echo (what the fake
+gateway returns) `5a9384b3…` (equal); fetched hash with
+Discord-assigned ids `c0490d42…` (different); fetched hash with ids
+plus the materialised defaults `50825dc2…` (different again). The
+real reattach path, with fetches modelled on Discord's response,
+created once and then PATCHed on every +5-minute cycle, advancing
+`lastRenderedAt` by exactly 5 minutes each time.
+
+The exact differing fields, for the four component types the
+dashboard uses (per the Discord component reference):
+
+- `id` on every component (container, text displays, action row,
+  buttons) — certain; the reference documents it and the guide
+  documents the sequential auto-population.
+- `disabled: false` on buttons and `spoiler: false` on the
+  container — documented defaults the builder omits. Whether a GET
+  response materialises them is not documented, so they are a
+  second, independent diff _if_ materialised (the ids+defaults
+  hash above differs from the ids-only hash, proving the point).
+  The fix handles both cases, so the root cause does not depend on
+  which one Discord materialises.
+
+Why the fake gateway missed it: `FakeDashboardGateway` returned
+EXACTLY what was sent — the outbound shape. `hashFetchedDashboard`
+of the outbound shape equals `built.hash` by construction, so the
+compare was only ever exercised against the outbound shape, never
+against a Discord response. Every lifecycle test that asserted a
+no-op was asserting it against the echo.
+
+The three cases the issue names, distinguished:
+
+- (a) Real payload changes — none in the live evidence (no
+  schedule/config changes, no refresh). The compare is the gate,
+  and a real change still edits; covered by the regression tests.
+- (b) Unnecessary PATCH — this is what happened. The tick calls
+  `ensureDashboard`, which fetches the stored message and compares
+  the live hash; the mismatch called `editInPlace`, a real PATCH.
+  The "(edited)" marker and the 5-minute-multiple advances confirm
+  actual PATCHes, not bookkeeping.
+- (c) Timestamp-only bookkeeping — the reattach no-op path writes
+  no state, and every `lastRenderedAt` advance in the tick path
+  follows a successful Discord mutation. Exactly one
+  write-without-edit exists: the adopt no-op in `recoverAndCreate`
+  (`persistState` with `lastRenderedAt` after adopting a matching
+  live message). It fires once per recovery, only when the stored
+  message is gone — it cannot produce repeated 5-minute advances
+  with an intact stored message, and the live message remained
+  intact. It is fixed as a secondary change below, so the
+  invariant holds on every path.
+
+### Fix (D-P1-64, D-P1-65)
+
+- **D-P1-64 — normalise fetched components to the outbound
+  semantic shape before hashing.** New
+  `normalizeFetchedComponent` in `src/modules/dashboard/payload.ts`,
+  applied inside `hashFetchedDashboard`: recursively strips `id`
+  everywhere, and drops `disabled` / `spoiler` when exactly `false`
+  (their documented defaults, equivalent to absent — the builder
+  never emits them). A `true` value is KEPT: a disabled button or a
+  spoilered container is a real semantic difference from the
+  intended payload (the bot never sets either), so it must still
+  trigger an edit. Unknown fields are kept, not dropped — only the
+  documented response-only fields are stripped, so a future
+  semantic difference cannot be normalised away silently. The null
+  conditions are unchanged (no components array, no type-17
+  container, fewer than 2 children, last child not the marker →
+  null, "cannot verify" → edit, never assume a match). The stored
+  `last_payload_hash` semantics do not change (still the hash of the
+  intended stable payload). Epoch verification before every Discord
+  call, the review gate, and the ambiguous-edit rule (P1-23: park
+  needs_review, no blind retry) are untouched; the fetched compare
+  remains the live-verification gate.
+- **D-P1-65 — an adopt no-op does not advance the edit
+  timestamp.** `recoverAndCreate`'s matching-adopt path now
+  persists channel, message, and hash, but not `lastRenderedAt`
+  (upsert COALESCE keeps the stored value, which may be null after
+  a crash-create adopt). `lastRenderedAt` is "last successful
+  dashboard edit" (P1-R25 wording; `/status` "Last dashboard
+  update"), and an adopt that needed no edit is not an edit. The
+  field is display-only (`/status`), so nothing else depends on
+  the advance.
+- Why normalise the fetched side instead of sending explicit ids:
+  Discord's assignment order is an implementation detail, and the
+  bot would have to track the ids it sent; normalising the
+  comparison to the outbound semantic shape is the smaller change
+  and keeps the hash a pure function of content. If Discord adds a
+  new response-only field later, the compare fails closed (a
+  spurious edit, not a missed change) — the safe direction.
+- Fake gateway: `discordShapedResponses` flag +
+  `toDiscordResponseShape` (sequential ids depth-first,
+  `disabled: false` on buttons, `spoiler: false` on containers).
+  Reads (fetch, search) are enriched when the flag is on; sends
+  and edits still store the outbound shape, like the real API.
+  Default off, so existing tests keep their echo semantics;
+  reconciliation tests must enable it — the echo is what hid this
+  bug.
+
+### Regression tests
+
+New `test/unit/dashboard-reconciliation.test.ts` (11 tests):
+
+- Fetched-hash unit tests on realistic Discord response shapes
+  (ids; ids + materialised defaults): unchanged payload hashes
+  equal; a genuinely different live message still differs; a
+  `disabled: true` button inside the hashed children still
+  differs; unverifiable messages still return null; the normaliser
+  strips ids and false defaults but keeps true ones.
+- Repeated idle cycles: 12 consecutive lifecycle cycles at +5
+  minutes (an hour of idle) — zero edits, `lastRenderedAt`
+  unchanged after the first settled state; the same 12 cycles
+  through the real `dispatcher.tick()`.
+- Legitimate changes still publish: a branding change and a
+  schedule change after idle ticks each edit exactly once and
+  advance the timestamp; the following idle tick is a no-op again.
+- A genuinely different live message still edits (the compare is
+  not "always match"); an adopt of a matching Discord-shaped
+  message records identity and hash without advancing
+  `lastRenderedAt`.
+- Negative control: with the fix stashed, 8 of the 11 new tests
+  fail — the tests catch the bug, not the fix.
+
+### Gates after the corrective
+
+- `npm test`: **30 files, 539 tests, all passing** (was 29 files /
+  528 tests; +11) — two consecutive green full-suite runs.
+- `npx tsc --noEmit`, `npx eslint src test`, `npx prettier
+--check .`, `npm run build`: all clean.
+- Migration 001, `docs/schema.md`, and `docs/phase-1-plan.md`
+  untouched; no schema change, no Phase 2 work, no production
+  deployment.
+
+### Files changed (Issue #14 corrective)
+
+- `src/modules/dashboard/payload.ts` — `normalizeFetchedComponent`
+  - use in `hashFetchedDashboard` (D-P1-64).
+- `src/modules/dashboard/lifecycle.ts` — adopt no-op no longer
+  advances `lastRenderedAt` (D-P1-65).
+- `test/fakes/dashboard-gateway.ts` — `discordShapedResponses`
+  flag + `toDiscordResponseShape`.
+- `test/unit/dashboard-reconciliation.test.ts` (new) — 11 tests.
+- `test/acceptance.md` — B5 strengthened (below).
+- `docs/phase-1-report.md` — gate table (B5 FAILED until the live
+  retest passes), outstanding issues, §7.
+- `docs/phase-1-slice-6.md` — this section.
+
+### Live retest instructions (for the operator)
+
+The running container is on baseline `d24816a` — the fix is NOT in
+it. B5 stays FAILED until this retest passes on the corrected
+baseline; Issue #14 stays open for Rune's review.
+
+1. **Redeploy the corrected baseline on the PO's PC.** Pull the
+   corrective commit, then `docker compose down` (without `-v`,
+   never `down -v`) and `docker compose up --build -d`. Confirm a
+   clean start in the logs and that `/status` answers and the
+   dashboard reattaches to the same message (no duplicate).
+2. **Re-run B5 as strengthened** (`test/acceptance.md`): record
+   `/status` last-dashboard-update and the message's edited state;
+   wait past at least three 5-minute ticks (15 minutes) with no
+   changes; check `/status` last-dashboard-update has NOT advanced
+   and Discord shows no new "(edited)" marker. Then make ONE
+   legitimate change (e.g. `/schedule add`) and confirm it
+   publishes exactly once (one edit, timestamp advances once).
+   Wait one more tick and confirm no further edit.
+3. **Record the result** in the checklist (B5 pass/fail, times,
+   baseline commit) and in `docs/phase-1-report.md` §7. A single
+   spurious edit during the idle wait is a B5 failure — do not
+   mark it passed.

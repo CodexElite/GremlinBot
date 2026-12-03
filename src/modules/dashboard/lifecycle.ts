@@ -721,13 +721,17 @@ export class DashboardLifecycle {
     // Adopt the newest. If the live payload already matches the
     // intended one, no reconciling edit is needed (P1-04/P1-R13) —
     // the crash-created message already IS the current dashboard.
+    // The adopt records the identity and hash, but NOT a new
+    // lastRenderedAt (P1-R25): no edit happened, so the "last
+    // successful dashboard edit" timestamp must not advance — the
+    // stored value is kept (upsert COALESCE), which may be null when
+    // the message was created before a crash and never recorded.
     const fetchedHash = hashFetchedDashboard(newest);
     if (fetchedHash !== null && fetchedHash === built.hash) {
       this.persistState({
         channelId,
         messageId: newest.id,
         lastPayloadHash: built.hash,
-        lastRenderedAt: now,
       });
       this.auditSelfHealed({
         action: 'adopted',

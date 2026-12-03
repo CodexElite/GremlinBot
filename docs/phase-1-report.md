@@ -13,9 +13,12 @@ Dec 2, 2026 (Issues #1–#5 closed); Phase 1 development authorized
 under the same baseline; Slice 6 released under the existing Phase 1
 authorization. Phase 2 and production deployment remain unauthorized.
 
-**Code baseline:** remote main head `a683a64` (Slice 6 preparation,
-CI run #38 green). Code head `9b4935c` (CI run #36 green). Automated
-suite: **29 files, 528 tests, all passing.**
+**Code baseline:** remote main head `d24816a` (live baseline: Slice 6
+preparation `a683a64` + Issue #13 corrective `e520151` + Rune's
+docs-only correction `4d37942`, CI run #37 green; the live container
+runs `d24816a`). Issue #14 corrective on top of it (see §5):
+automated suite **30 files, 539 tests, all passing**; CI evidence
+for the corrective pending.
 
 ## 1. What Phase 1 shipped
 
@@ -163,6 +166,24 @@ refresh/rebuild`, `/config view/set`, `/privacy`; one guild-scoped
 
 - **Delivered:** `test/acceptance.md`, `docs/operator-setup.md`,
   this draft report, `docs/phase-1-slice-6.md`.
+- **Issue #13 corrective (closed Dec 3, 2026):** checklist
+  corrections in `e520151` (E1 ordering + independent backup
+  verification, B3 replacement ID, F2 pending-expiry reporting, D5
+  aligned with `PERSON_COVERAGE` + WAL-safe copy, Docker Linux
+  runtime only, C1 platform-vs-handler denial evidence, B2 date
+  window, Slice 1 CI evidence `f6cdd18` run 46963642319, count
+  reconciled to 26 gate checks + 3 monthly + 5 prerequisites). CI
+  run #39 green. Live execution remains held until the corrected
+  checklist is accepted — and is now also held at B5 (see §5).
+- **Issue #14 corrective (P1-R25, open):** live B5 failed on
+  `d24816a` — every 5-minute tick PATCHed an unchanged dashboard
+  because Discord's GET response adds sequential component `id`s
+  the fetched-hash compare did not normalise away. Fixed by
+  normalising fetched components to the outbound semantic shape
+  (D-P1-64) and by not advancing `lastRenderedAt` on an adopt
+  no-op (D-P1-65); 11 new regression tests including 12 idle ticks
+  with zero edits. Recorded in `docs/phase-1-slice-6.md`. B5 stays
+  FAILED until the live retest passes on the corrected baseline.
 - **Not done here:** the live run itself, on the PO's PC — this slice
   prepares it; the report is a draft until the run completes.
 - **Record:** `docs/phase-1-slice-6.md`.
@@ -171,13 +192,14 @@ refresh/rebuild`, `/config view/set`, `/privacy`; one guild-scoped
 
 | Check                                                   | Result                              |
 | ------------------------------------------------------- | ----------------------------------- |
-| `npm test` (local, full suite)                          | 29 files, 528 tests, all passing    |
+| `npm test` (local, full suite)                          | 30 files, 539 tests, all passing    |
 | `npx tsc --noEmit`                                      | Clean                               |
 | `npx eslint src test`                                   | Clean                               |
 | `npx prettier --check .`                                | Clean                               |
 | `npm run build`                                         | Clean                               |
 | CI (code baseline `9b4935c`)                            | Run #36 (47189269586) green, 1m 16s |
 | CI (docs-only `4d37942`)                                | Run #37 green, verified by Rune     |
+| CI (Issue #14 corrective)                               | Pending — obtained after push       |
 | Migration 001, `docs/schema.md`, `docs/phase-1-plan.md` | Untouched by Phase 1 work           |
 
 External services are never called in automated tests — Discord and
@@ -186,28 +208,37 @@ invented IDs and titles only (Spec §9).
 
 ## 4. Phase 1 gate (§6) — status
 
-| Gate item                                                                       | Status                             | Evidence                                                                                                                                                                                                                                                                                  |
-| ------------------------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1. Criteria 1, 5 (full admin suite), 6, 11 pass in the test guild               | **Automated: pass. Live: PENDING** | Integration tests (command → job → dispatch → edit, timed; tier/denial; config render; hash no-op). Live: `test/acceptance.md` Parts B–C, not yet run.                                                                                                                                    |
-| 2. R2-006 deletion drill passes, including the restore re-application leg       | **Automated: pass. Live: PENDING** | Integration/recovery: seed → purge → zero search → restore → re-purge before publishing. Live: `test/acceptance.md` Parts D–E, not yet run.                                                                                                                                               |
-| 3. R2-007 coalescing; F-5 serialization; F-2/F-3 deletion                       | **Pass**                           | Integration tests (P1-08, P1-09, P1-12, P1-13).                                                                                                                                                                                                                                           |
-| 3a. P1-R01 dispatch safety (P1-19–P1-23)                                        | **Pass**                           | Epoch loss mid-claim/mid-completion; atomic mutation + enqueue with tick fallback; crash-create recovery with exactly one dashboard; single-dashboard invariant; ambiguous edit parked as needs_review.                                                                                   |
-| 3b. P1-R02 deletion (P1-24–P1-27)                                               | **Pass**                           | Purge/dispatch and purge/backup races; tombstone durability + fail-closed keys + restore gate incl. guild purge; age-based backup expiration; full identifier-field coverage with no raw identifier in purge audit/log/reply.                                                             |
-| 3c. Owner decisions 1–5 recorded as approved Dec 2, 2026                        | **Pass**                           | Anonymization (D-P1-03), privacy host (D-P1-04), `/owner` purge-only (D-P1-05), tombstone key (D-P1-07), channel-change multi-copy deletion (D-P1-14).                                                                                                                                    |
-| 3d. Dashboard uniqueness (P1-31, P1-32) incl. negative tests                    | **Pass**                           | Deletion error/timeout → no create, needs_review, old message active, setting unchanged; failed/incomplete search → no create; wrong-channel stored message → no create, needs_review; rebuild with deletion failure → old message remains; title changed → still found by stable marker. |
-| 3e. Interrupted-purge recovery (P1-33, P1-34)                                   | **Pass**                           | Crash at each step boundary resumes and converges; no post-interruption publication; reply only after verification.                                                                                                                                                                       |
-| 4. `npm test` green locally and CI green                                        | **Pass**                           | 29 files / 528 tests; CI #36 green on the code baseline, #37 on the docs-only correction.                                                                                                                                                                                                 |
-| 5. Build, typecheck, lint, format                                               | **Pass**                           | All clean at the baseline.                                                                                                                                                                                                                                                                |
-| 6. No secret in repo, DB plaintext, logs, or Discord output                     | **Pass**                           | Logger redaction tests; `.env.example` names only; re-verified for the new code paths in each slice review.                                                                                                                                                                               |
-| 7. Restart reattach (P1-18) + corrected-runtime dashboard check                 | **Automated: pass. Live: PENDING** | Recovery tests: restart reattaches, no duplicate. Live: `test/acceptance.md` Parts B6 and G, not yet run.                                                                                                                                                                                 |
-| 8. Report submitted for independent review; findings dispositioned; PO approves | **DRAFT — pending**                | This document. Reviewer findings and PO approval outstanding. Phase 2 does not start before this item clears.                                                                                                                                                                             |
+| Gate item                                                                       | Status                               | Evidence                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Criteria 1, 5 (full admin suite), 6, 11 pass in the test guild               | **Automated: pass. Live: B5 FAILED** | Integration tests (command → job → dispatch → edit, timed; tier/denial; config render; hash no-op). Live: B5 failed on `d24816a` (Issue #14, P1-R25 — every tick PATCHed an unchanged dashboard); corrective delivered with 11 regression tests, live retest pending on the corrected baseline. Other live checks in `test/acceptance.md` Parts B–C not yet run. |
+| 2. R2-006 deletion drill passes, including the restore re-application leg       | **Automated: pass. Live: PENDING**   | Integration/recovery: seed → purge → zero search → restore → re-purge before publishing. Live: `test/acceptance.md` Parts D–E, not yet run.                                                                                                                                                                                                                      |
+| 3. R2-007 coalescing; F-5 serialization; F-2/F-3 deletion                       | **Pass**                             | Integration tests (P1-08, P1-09, P1-12, P1-13).                                                                                                                                                                                                                                                                                                                  |
+| 3a. P1-R01 dispatch safety (P1-19–P1-23)                                        | **Pass**                             | Epoch loss mid-claim/mid-completion; atomic mutation + enqueue with tick fallback; crash-create recovery with exactly one dashboard; single-dashboard invariant; ambiguous edit parked as needs_review.                                                                                                                                                          |
+| 3b. P1-R02 deletion (P1-24–P1-27)                                               | **Pass**                             | Purge/dispatch and purge/backup races; tombstone durability + fail-closed keys + restore gate incl. guild purge; age-based backup expiration; full identifier-field coverage with no raw identifier in purge audit/log/reply.                                                                                                                                    |
+| 3c. Owner decisions 1–5 recorded as approved Dec 2, 2026                        | **Pass**                             | Anonymization (D-P1-03), privacy host (D-P1-04), `/owner` purge-only (D-P1-05), tombstone key (D-P1-07), channel-change multi-copy deletion (D-P1-14).                                                                                                                                                                                                           |
+| 3d. Dashboard uniqueness (P1-31, P1-32) incl. negative tests                    | **Pass**                             | Deletion error/timeout → no create, needs_review, old message active, setting unchanged; failed/incomplete search → no create; wrong-channel stored message → no create, needs_review; rebuild with deletion failure → old message remains; title changed → still found by stable marker.                                                                        |
+| 3e. Interrupted-purge recovery (P1-33, P1-34)                                   | **Pass**                             | Crash at each step boundary resumes and converges; no post-interruption publication; reply only after verification.                                                                                                                                                                                                                                              |
+| 4. `npm test` green locally and CI green                                        | **Local: pass. CI: pending**         | 30 files / 539 tests; CI #36 green on the code baseline, #37 on the docs-only correction, #38 on Slice 6 preparation, #39 on the Issue #13 corrective. CI for the Issue #14 corrective pending.                                                                                                                                                                  |
+| 5. Build, typecheck, lint, format                                               | **Pass**                             | All clean at the baseline.                                                                                                                                                                                                                                                                                                                                       |
+| 6. No secret in repo, DB plaintext, logs, or Discord output                     | **Pass**                             | Logger redaction tests; `.env.example` names only; re-verified for the new code paths in each slice review.                                                                                                                                                                                                                                                      |
+| 7. Restart reattach (P1-18) + corrected-runtime dashboard check                 | **Automated: pass. Live: PENDING**   | Recovery tests: restart reattaches, no duplicate. Live: `test/acceptance.md` Parts B6 and G, not yet run.                                                                                                                                                                                                                                                        |
+| 8. Report submitted for independent review; findings dispositioned; PO approves | **DRAFT — pending**                  | This document. Reviewer findings and PO approval outstanding. Phase 2 does not start before this item clears.                                                                                                                                                                                                                                                    |
 
 ## 5. Outstanding issues
 
-- **Live acceptance run not done.** `test/acceptance.md` Parts A–G
-  await the operator run in the test guild on the PO's PC. Until it
-  is run, gate items 1, 2, and 7 are PENDING and this report is a
-  draft.
+- **Live acceptance run not done — and B5 FAILED on the live
+  baseline.** `test/acceptance.md` Parts A–G await the operator
+  run in the test guild on the PO's PC. B5 (Redundant Edit
+  Prevention, criterion 11) already ran once and FAILED on
+  `d24816a`: the dashboard's last-updated timestamp advanced every
+  5 minutes during an idle period (Issue #14, P1-R25). Root cause
+  established and fixed (Discord-assigned component `id`s in GET
+  responses broke the fetched-hash compare; see
+  `docs/phase-1-slice-6.md`); 11 regression tests pass locally.
+  The live retest (strengthened B5: 15 idle minutes, three ticks)
+  must run on the corrected baseline after a redeploy — the running
+  container is still on `d24816a`. Until the retest passes, gate
+  item 1 is FAILED, not merely pending, and this report is a draft.
 - **Real `DELETION_TOMBSTONE_KEY` not yet generated.** Owner step on
   the operator's own PC (`openssl rand -hex 32`), never in chat or
   the repo. Without it the bot starts degraded (publishing refused).
@@ -282,7 +313,15 @@ invented IDs and titles only (Spec §9).
 
 ## 7. Live acceptance results
 
-**PENDING.** The live run has not happened. Results go here when
+**PENDING — with one failure recorded.** The live run has not
+happened as a whole. B5 already ran once and FAILED on baseline
+`d24816a` (Issue #14): during an idle period the dashboard's
+last-updated timestamp advanced every 5 minutes and Discord showed
+an "(edited)" marker, with no schedule/config changes. The
+corrective is delivered (root cause, fix, and 11 regression tests
+in `docs/phase-1-slice-6.md`); the strengthened B5 retest (15 idle
+minutes, three ticks, on the corrected baseline after a redeploy)
+is outstanding. Results for the remaining parts go here when
 `test/acceptance.md` is run in the test guild — one row per part
 (A–G) with the operator, date, baseline commit, and any failures —
 and this report is then finalized for independent review. Do not
@@ -293,7 +332,6 @@ treat this section as passed until it is filled in from the run.
 None yet on this report (it is a draft). Findings from the slice
 reviews that shaped Phase 1 are recorded in the slice records
 (`docs/phase-1-slice-1.md` … `docs/phase-1-slice-6.md`) and in
-Issues #6–#12 (all closed) and Issue #13 (open — Slice 6 checklist
-corrections before live execution; addressed in the corrective round
-recorded in `docs/phase-1-slice-6.md`, live execution held until the
-corrected checklist is accepted).
+Issues #6–#13 (all closed) and Issue #14 (open — live B5 failure,
+P1-R25; corrective delivered, live retest pending; Phase 1
+acceptance suspended at B5).

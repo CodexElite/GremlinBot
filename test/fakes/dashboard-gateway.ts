@@ -20,6 +20,17 @@ import { DASHBOARD_MARKER } from '../../src/discord/components/index.js';
  * P1-R13 behaviours modelled here: sends with the same nonce
  * deduplicate (the second send returns the first message, no new
  * message), and searchChannel honours the isAlive callback.
+ *
+ * Issue #14 lesson (P1-R25): by default this fake returns EXACTLY
+ * what was sent — the outbound shape. The real Discord API does not:
+ * a GET-message response returns every component with a
+ * Discord-assigned sequential `id`, and may materialise the
+ * documented defaults the builder omits (`disabled: false` on
+ * buttons, `spoiler: false` on containers). The echo hid a real
+ * hash mismatch for the whole of Phase 1 — every tick PATCHed an
+ * unchanged dashboard. Set `discordShapedResponses = true` to make
+ * reads return the Discord response shape (see
+ * toDiscordResponseShape); reconciliation tests must use it.
  */
 
 export type FakeOp = 'fetch' | 'send' | 'edit' | 'delete' | 'search' | 'access';
@@ -70,6 +81,37 @@ export function dashboardMessageShape(
   };
 }
 
+/**
+ * Model what Discord's GET-message response returns for a Components
+ * V2 message (Issue #14, P1-R25). Per the Discord component reference,
+ * every component carries an `id`, generated sequentially when the
+ * sender leaves it empty — the bot's builders never send one, so the
+ * response assigns them (documented order is an implementation
+ * detail; depth-first here is a faithful stand-in, and the exact
+ * numbering does not matter — any `id` breaks the unnormalised
+ * compare). The reference also documents the defaulted booleans the
+ * builder omits, so they are materialised too: `disabled: false` on
+ * buttons (type 2), `spoiler: false` on containers (type 17). The
+ * input is never mutated; a fresh structure is returned.
+ */
+export function toDiscordResponseShape(components: unknown): unknown {
+  let nextId = 1;
+  const walk = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(walk);
+    if (value !== null && typeof value === 'object') {
+      const rec = value as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      if (typeof rec['type'] === 'number') out['id'] = nextId++;
+      for (const key of Object.keys(rec)) out[key] = walk(rec[key]);
+      if (rec['type'] === 2) out['disabled'] = false;
+      if (rec['type'] === 17) out['spoiler'] = false;
+      return out;
+    }
+    return value;
+  };
+  return walk(components);
+}
+
 export class FakeDashboardGateway implements DashboardGateway {
   readonly botUserId: string;
   /** channelId -> messages, oldest first. */
@@ -100,6 +142,16 @@ export class FakeDashboardGateway implements DashboardGateway {
   private readonly access = new Map<string, ChannelAccess>();
   /** nonce -> the message it created (P1-R13 dedup). */
   private readonly nonceToId = new Map<string, string>();
+  /**
+   * When true, reads (fetchMessage, searchChannel) return components
+   * in Discord's response shape (see toDiscordResponseShape) instead
+   * of the outbound echo. Sends and edits still store the outbound
+   * shape — Discord stores what was sent; the enrichment happens on
+   * read, like the real API. Off by default so existing tests keep
+   * their echo semantics; reconciliation tests (P1-R25) must turn it
+   * on, because the echo is exactly what hid Issue #14.
+   */
+  discordShapedResponses = false;
   private nextId = 1000;
   private timestampMs = Date.UTC(2026, 11, 2, 20, 0, 0);
 
@@ -165,7 +217,12 @@ export class FakeDashboardGateway implements DashboardGateway {
     const failure = this.takeFailure('fetch');
     if (failure !== undefined) throw failure;
     const found = (this.channels.get(channelId) ?? []).find((m) => m.id === messageId);
-    return found === undefined ? null : { ...found };
+    if (found === undefined) return null;
+    const copy = { ...found };
+    if (this.discordShapedResponses) {
+      copy.components = toDiscordResponseShape(found.components) as ApiMessageShape['components'];
+    }
+    return copy;
   }
 
   async sendMessage(
@@ -249,6 +306,15 @@ export class FakeDashboardGateway implements DashboardGateway {
     }
     // Newest first, like the real API.
     const messages = [...(this.channels.get(channelId) ?? [])].reverse();
+    if (this.discordShapedResponses) {
+      return {
+        messages: messages.map((m) => ({
+          ...m,
+          components: toDiscordResponseShape(m.components) as ApiMessageShape['components'],
+        })),
+        complete: !this.searchIncomplete,
+      };
+    }
     return { messages, complete: !this.searchIncomplete };
   }
 
