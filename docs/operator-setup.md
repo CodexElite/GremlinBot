@@ -22,10 +22,16 @@ only. Phase 2 and production deployment remain unauthorized.
   pins Node 24 and the native SQLite module is built for it; an older
   Node will fail the build.
 - **npm** (ships with Node 24).
-- **Docker + Docker Compose** — only if running the Docker path below.
-  Either path works; pick one and stay on it for the whole acceptance
-  run, so the data volume and the backup directory are the same ones
-  every time.
+- **Docker + Docker Compose (Docker Desktop on Windows)** — required
+  for the acceptance run. The acceptance run uses the Docker Linux
+  runtime ONLY: the OS publisher lock and the backup/purge exclusion
+  lock both depend on Linux kernel `flock` (util-linux), which
+  Windows native does not provide. Docker Desktop runs Linux
+  containers on a Windows PC, so this works on the PO's machine.
+  Stay on the Docker path for the whole run, so the data volume and
+  the backup directory are the same ones every time. Native
+  `npm start` on Windows is not an accepted runtime for the gate —
+  it is a development path, not an acceptance runtime.
 - **Git** (to pull the baseline) and **OpenSSL** (for the tombstone
   key — `openssl rand -hex 32`).
 - **The NEW GremlinBot Discord application** — created by the Product
@@ -39,10 +45,14 @@ only. Phase 2 and production deployment remain unauthorized.
 ```bash
 git clone <repo-url> saber-lounge-bot   # or: git pull, if already cloned
 cd saber-lounge-bot
-git log --oneline -1   # confirm the Phase 1 baseline (9b4935c code + 4d37942 docs)
+git log --oneline -1   # confirm the Phase 1 baseline (Slice 6 preparation a683a64, plus the Issue #13 corrective on top of it)
 npm install
 npm run build
 ```
+
+The host build above is for verifying the code and running the
+automated suite; the acceptance run itself starts via Docker (step 5),
+which builds inside the image.
 
 ## 2. Create the bot application and invite it (first run only)
 
@@ -79,7 +89,7 @@ values live there or in the repo:
 | `DISCORD_GUILD_ID`       | The test guild's ID (right-click the server → Copy Server ID, with Developer Mode on).                          |
 | `DATABASE_PATH`          | `data/saber-lounge.db` locally; `/app/data/saber-lounge.db` in Docker (already set by `docker-compose.yml`).    |
 | `DELETION_TOMBSTONE_KEY` | Generate on **this machine**, never in chat or the repo: `openssl rand -hex 32`. Paste the output as the value. |
-| `BACKUP_DIR`             | `/backups` in Docker; a local directory (e.g. `data/backups`) for the npm path.                                 |
+| `BACKUP_DIR`             | `/backups` (set by `docker-compose.yml`).                                                                       |
 
 **About the tombstone key, and why it matters:** the key is what makes
 a deletion verifiable after the identifier itself is gone. Without it
@@ -140,20 +150,22 @@ schedule is first loaded (`/schedule template add`).
 
 ## 5. Start, stop, and confirm healthy startup
 
-**npm path:**
-
-```bash
-npm run build && npm start        # start (foreground)
-# stop: Ctrl+C in the same terminal
-```
-
-**Docker path:**
+**Docker path (the only accepted runtime for the acceptance run):**
 
 ```bash
 docker compose up --build -d     # start (detached)
 docker compose stop bot          # stop
 docker compose logs -f bot       # follow the logs
 ```
+
+Why Docker only: the OS publisher lock and the backup/purge exclusion
+lock both depend on Linux kernel `flock` (util-linux). Windows native
+has no kernel `flock`, so a native `npm start` on Windows cannot hold
+either lock and is not an accepted runtime for the gate — the locks
+would silently not serialize, and a second instance or a concurrent
+backup would not be excluded. Docker Desktop on Windows runs Linux
+containers, so the Docker path gives the bot a real Linux kernel to
+flock against.
 
 **Healthy startup looks like this** (log lines to look for):
 
@@ -183,14 +195,17 @@ in `/backups` are preserved.
 
 1. `git pull` (or copy the new snapshot) and confirm the baseline
    commit.
-2. `npm install && npm run build` (npm path) or
-   `docker compose up --build -d` (Docker path).
+2. `docker compose up --build -d` (rebuilds inside the image).
 3. Start and run the Part A checks in `test/acceptance.md`.
 4. Never copy a `.env` from another machine, and never reuse the
    SaberLoungeGremlin token.
 
 ## Hard rules (these are not optional)
 
+- **Docker Linux runtime only for acceptance.** Native `npm start`
+  on Windows is not an accepted runtime for the gate (Linux `flock`
+  is required by both locks — see step 5). The native path remains a
+  development path only; it does not count as an acceptance run.
 - **Never `docker compose down -v`.** It deletes the data and backup
   volumes — the database, the tombstone file, and every backup. The
   update sequence is `down` (no `-v`) then `up --build -d`.

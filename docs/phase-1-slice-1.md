@@ -175,6 +175,8 @@ actor shapes → denial with the expected audited actor IDs.
 - `npm test`: **15 files, 166 tests, all passing** (was 150; +16 new:
   5 local-time, 5 occurrence-identity, 4 authorization, 2
   horizon/collision).
+- CI: run 46963642319 green for corrective commit `f6cdd18`
+  (independently verified by Rune; recorded per Issue #13).
 - `tsc --noEmit`, `eslint src test`, `prettier --check .`,
   `npm run build`: all clean.
 - Migration 001 untouched; frozen schema unchanged.

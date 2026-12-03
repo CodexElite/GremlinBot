@@ -13,10 +13,9 @@ Dec 2, 2026 (Issues #1–#5 closed); Phase 1 development authorized
 under the same baseline; Slice 6 released under the existing Phase 1
 authorization. Phase 2 and production deployment remain unauthorized.
 
-**Code baseline:** remote main head `4d37942` (docs-only correction
-by Rune, CI run #37 green); local HEAD `9e9742e` synced to it. Code
-head `9b4935c` (CI run #36 green). Automated suite: **29 files, 528
-tests, all passing.**
+**Code baseline:** remote main head `a683a64` (Slice 6 preparation,
+CI run #38 green). Code head `9b4935c` (CI run #36 green). Automated
+suite: **29 files, 528 tests, all passing.**
 
 ## 1. What Phase 1 shipped
 
@@ -37,8 +36,10 @@ A working schedule and dashboard, end to end, in the test guild:
   per-person purge and full guild purge covering database rows,
   pending jobs, logs, and backups via keyed-HMAC tombstones (R2-006,
   F-2, F-3), and retention pruning.
-- **Acceptance materials** — `test/acceptance.md` (manual checklist),
-  `docs/operator-setup.md` (operator setup), this report.
+- **Acceptance materials** — `test/acceptance.md` (manual checklist:
+  26 numbered acceptance checks + 3 monthly-verification checks +
+  5 prerequisites), `docs/operator-setup.md` (operator setup), this
+  report.
 
 ## 2. Implementation summary per slice
 
@@ -60,10 +61,9 @@ corrective rounds.
   matching candidate; occurrence identity replaces local-week
   coverage; authorization before validation; runtime actor
   validation).
-- **Tests:** 15 files, 166 tests. CI run ID is not recorded in the
-  slice record — the acceptance evidence is Rune's review and the
-  Issue #7 closure, not a cited run number (a record gap, noted
-  here, not a missing gate).
+- **Tests:** 15 files, 166 tests. CI run 46963642319 green
+  (corrective `f6cdd18`, independently verified by Rune; recorded
+  per Issue #13).
 - **Record:** `docs/phase-1-slice-1.md`.
 
 ### Slice 2 — Dashboard render (accepted, Issue #8 closed)
@@ -223,10 +223,6 @@ invented IDs and titles only (Spec §9).
   copy (ledger + sentinel, refreshed after every purge) are operator
   routines, not one-time setup — the first run is Part F of the
   acceptance checklist.
-- **Slice 1 CI run ID not recorded in its slice record.** Minor
-  record gap: Slice 1's acceptance evidence is Rune's review and the
-  Issue #7 closure, not a cited CI run number. Every later slice
-  cites its runs (§2).
 - **Schedule times and weekly-focus text** to confirm when the
   schedule is first loaded (Spec §12); the Mon/Wed/Fri pattern and
   19:00 times used in tests are fixtures, not decisions.
@@ -296,5 +292,8 @@ treat this section as passed until it is filled in from the run.
 
 None yet on this report (it is a draft). Findings from the slice
 reviews that shaped Phase 1 are recorded in the slice records
-(`docs/phase-1-slice-1.md` … `docs/phase-1-slice-5.md`) and in
-Issues #6–#12 (all closed).
+(`docs/phase-1-slice-1.md` … `docs/phase-1-slice-6.md`) and in
+Issues #6–#12 (all closed) and Issue #13 (open — Slice 6 checklist
+corrections before live execution; addressed in the corrective round
+recorded in `docs/phase-1-slice-6.md`, live execution held until the
+corrected checklist is accepted).
