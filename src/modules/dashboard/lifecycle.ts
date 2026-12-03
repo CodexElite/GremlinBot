@@ -1197,4 +1197,21 @@ export class DashboardLifecycle {
     if (created.outcome === 'delivered') this.resolveReviewGate();
     return this.complete(created, built);
   }
+
+  /**
+   * Admin refresh (Slice 4, `/dashboard refresh`): regenerate the
+   * dashboard and edit it in place when it changed. This is the
+   * admin-facing equivalent of the dispatcher's tick path, but with
+   * adminRetry semantics — an explicit refresh by a moderator resolves
+   * a blocking review gate for a create, the same way rebuild and
+   * channel change do. It never bypasses ownership fencing:
+   * ensureDashboard verifies the epoch before every Discord call.
+   * It is deliberately separate from `reattach` (startup semantics):
+   * reattach recovers an unknown state after a restart, while refresh
+   * is an operator's explicit "make it match the database now".
+   */
+  async refresh(actor: unknown): Promise<EnsureResult> {
+    this.requireModerator(actor, 'dashboard.refresh');
+    return this.ensureDashboard({ adminRetry: true });
+  }
 }

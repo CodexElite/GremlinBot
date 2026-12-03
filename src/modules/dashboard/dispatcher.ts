@@ -346,6 +346,36 @@ export class DashboardDispatcher {
     }
   }
 
+  /**
+   * Admin refresh (Slice 4, `/dashboard refresh`): regenerate and
+   * edit-if-changed through the shared serialized executor, with the
+   * same readiness gate, diagnostics surfacing, and terminal-loss
+   * handling as rebuild. The lifecycle call carries adminRetry
+   * semantics, so an explicit refresh resolves a blocking review
+   * gate for a create — exactly like rebuild and channel change.
+   */
+  async refresh(actor: unknown): Promise<EnsureResult> {
+    if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };
+    try {
+      const result = await this.executor.run(() => this.deps.lifecycle.refresh(actor));
+      this.surfaceDiagnostics(result.diagnostics);
+      if (this.deps.lock.isLost) {
+        this.handleOwnershipLost(undefined, 'admin-terminal-loss');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof ExecutorStoppedError) {
+        return { outcome: 'needs-review', reason: 'stopped' };
+      }
+      if (error instanceof LockLostError) {
+        this.handleOwnershipLost(undefined, 'admin-lock-lost');
+        return { outcome: 'needs-review', reason: 'lock-lost' };
+      }
+      throw error;
+    }
+  }
+
   /** Stuck-job counts for /status (P1-17). */
   getJobCounts(): DashboardJobCounts {
     return {

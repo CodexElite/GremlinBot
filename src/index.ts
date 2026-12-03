@@ -15,7 +15,12 @@ import { OutboxRepository } from './db/repositories/outbox-repository.js';
 import { ScheduleInstancesRepository } from './db/repositories/schedule-instances-repository.js';
 import { ScheduleSlotsRepository } from './db/repositories/schedule-slots-repository.js';
 import { SettingsRepository } from './db/repositories/settings-repository.js';
-import { createDiscordClient, registerStatusCommand, type BotStatus } from './discord/client.js';
+import {
+  createDiscordClient,
+  registerCommands,
+  type BotStatus,
+  type DiscordBotOptions,
+} from './discord/client.js';
 import { DiscordDashboardGateway } from './discord/gateway.js';
 import { backupStatusDir, readBackupStatus } from './core/backup.js';
 import { systemClock } from './core/clock.js';
@@ -178,8 +183,13 @@ async function main(): Promise<void> {
     });
 
     // The Discord client is created before the dashboard objects:
-    // the gateway sends through the client's REST API.
-    client = createDiscordClient({
+    // the gateway sends through the client's REST API. The admin
+    // command context is attached below, once the dispatcher exists —
+    // the same late-bound link pattern as setDashboardEditListener:
+    // the client reads `options.admin` at interaction time, not at
+    // construction, so the assignment lands before any command can
+    // arrive (login happens after it).
+    const clientOptions: DiscordBotOptions = {
       token: env.DISCORD_TOKEN,
       clientId: env.DISCORD_CLIENT_ID,
       guildId: env.DISCORD_GUILD_ID,
@@ -196,7 +206,8 @@ async function main(): Promise<void> {
         discordConnected = false;
         writeHealth();
       },
-    });
+    };
+    client = createDiscordClient(clientOptions);
 
     // Phase 1, Slice 3: dashboard lifecycle + dashboard-edit dispatch.
     // The lifecycle needs the schedule service (render input), the
@@ -246,6 +257,20 @@ async function main(): Promise<void> {
       },
     });
     scheduleService.setDashboardEditListener(() => dispatcher?.wake());
+    // Slice 4: attach the admin command context to the client options
+    // now that the schedule service and dispatcher exist (see the
+    // note at client creation — the client reads it at interaction
+    // time, before login, so no command can arrive unwired).
+    clientOptions.admin = {
+      schedule: scheduleService,
+      settings: settingsService,
+      dispatcher,
+      outbox: outboxRepository,
+      audit: auditRepository,
+      logger,
+      clock: systemClock,
+      guildId: env.DISCORD_GUILD_ID,
+    };
     // The dispatcher gates on readiness (P1-R10): the scheduler jobs
     // and wake listener are registered before login, but poll/tick
     // are no-ops and admin operations fail closed until markReady()
@@ -320,7 +345,7 @@ async function main(): Promise<void> {
       logger.warn({ error }, 'startup schedule materialization failed; daily job will retry');
     }
 
-    await registerStatusCommand({
+    await registerCommands({
       token: env.DISCORD_TOKEN,
       clientId: env.DISCORD_CLIENT_ID,
       guildId: env.DISCORD_GUILD_ID,

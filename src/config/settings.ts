@@ -139,6 +139,13 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
   },
   {
+    key: 'privacy_statement_url',
+    policy: 'moderator',
+    description:
+      'Public URL of the privacy statement (GitHub Pages site, D-P1-07) linked by /privacy (Slice 4)',
+    sensitive: false,
+  },
+  {
     key: 'announcements_channel_id',
     policy: 'moderator',
     description: 'Channel for go-live announcements',

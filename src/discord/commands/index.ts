@@ -1,7 +1,210 @@
 /**
- * Slash command definitions land here in Slice 4 (admin commands:
- * /schedule, /dashboard, /config, /privacy, /owner). Only /status
- * exists today (see ../client.ts).
+ * Slash command definitions for the admin suite (Slice 4, P1-06):
+ * `/schedule`, `/dashboard`, `/config`, `/privacy`.
+ *
+ * No Discord-level default member permissions are set on purpose
+ * (D-P1-19): the tier is role-based (`admin_role_id` /
+ * `moderator_role_id`), which Discord's permission bitmask cannot
+ * express — a moderator holding the role but not Manage Guild would
+ * be hidden from their own commands. The server-side tier check on
+ * every invocation (P1-02) is the enforcement; a member who invokes
+ * a command gets an ephemeral denial, and the attempt is logged.
+ *
+ * Option design (D-P1-20): dates are `YYYY-MM-DD` and times `HH:MM`
+ * in the guild timezone (resolved by the existing local-time
+ * resolver); broadcasts and templates are addressed by the integer
+ * IDs printed by `/schedule list` and `/schedule template list`.
+ * Discord also enforces the numeric ranges declared here, but the
+ * handlers re-validate every option — a crafted interaction must
+ * never bypass them.
  */
-/** Placeholder sentinel: no slash commands are defined here yet. */
-export const COMMANDS_NOT_IMPLEMENTED = true;
+import { SlashCommandBuilder, type SlashCommandSubcommandsOnlyBuilder } from 'discord.js';
+
+export const SCHEDULE_COMMAND = new SlashCommandBuilder()
+  .setName('schedule')
+  .setDescription('Manage the stream schedule')
+  .addSubcommandGroup((group) =>
+    group
+      .setName('template')
+      .setDescription('Manage recurring schedule templates')
+      .addSubcommand((subcommand) =>
+        subcommand
+          .setName('add')
+          .setDescription('Add a recurring schedule template')
+          .addIntegerOption((option) =>
+            option
+              .setName('weekday')
+              .setDescription('Day of the week (0 = Sunday, 6 = Saturday)')
+              .setRequired(true)
+              .setMinValue(0)
+              .setMaxValue(6),
+          )
+          .addStringOption((option) =>
+            option
+              .setName('time')
+              .setDescription('Local start time, HH:MM (24-hour)')
+              .setRequired(true),
+          )
+          .addStringOption((option) =>
+            option.setName('title').setDescription('Broadcast title').setRequired(true),
+          )
+          .addStringOption((option) =>
+            option.setName('category').setDescription('Stream category (optional)'),
+          ),
+      )
+      .addSubcommand((subcommand) =>
+        subcommand.setName('list').setDescription('List recurring schedule templates'),
+      )
+      .addSubcommand((subcommand) =>
+        subcommand
+          .setName('disable')
+          .setDescription('Disable a recurring schedule template')
+          .addIntegerOption((option) =>
+            option
+              .setName('id')
+              .setDescription('Template ID from /schedule template list')
+              .setRequired(true),
+          ),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('add')
+      .setDescription('Add a one-off broadcast')
+      .addStringOption((option) =>
+        option.setName('date').setDescription('Local date, YYYY-MM-DD').setRequired(true),
+      )
+      .addStringOption((option) =>
+        option
+          .setName('time')
+          .setDescription('Local start time, HH:MM (24-hour)')
+          .setRequired(true),
+      )
+      .addStringOption((option) =>
+        option.setName('title').setDescription('Broadcast title').setRequired(true),
+      )
+      .addStringOption((option) =>
+        option.setName('category').setDescription('Stream category (optional)'),
+      )
+      .addStringOption((option) =>
+        option.setName('note').setDescription('Note shown to moderators (optional)'),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('move')
+      .setDescription('Move a broadcast to a new date and time')
+      .addIntegerOption((option) =>
+        option.setName('id').setDescription('Broadcast ID from /schedule list').setRequired(true),
+      )
+      .addStringOption((option) =>
+        option.setName('date').setDescription('New local date, YYYY-MM-DD').setRequired(true),
+      )
+      .addStringOption((option) =>
+        option
+          .setName('time')
+          .setDescription('New local start time, HH:MM (24-hour)')
+          .setRequired(true),
+      )
+      .addStringOption((option) =>
+        option.setName('note').setDescription('Replacement note (optional)'),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('tentative')
+      .setDescription('Mark a broadcast tentative')
+      .addIntegerOption((option) =>
+        option.setName('id').setDescription('Broadcast ID from /schedule list').setRequired(true),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('rest')
+      .setDescription('Mark a broadcast a rest day, or set a rest day for a template')
+      .addIntegerOption((option) =>
+        option.setName('id').setDescription('Broadcast ID from /schedule list'),
+      )
+      .addIntegerOption((option) =>
+        option.setName('slot').setDescription('Template ID from /schedule template list'),
+      )
+      .addStringOption((option) => option.setName('date').setDescription('Local date, YYYY-MM-DD'))
+      .addStringOption((option) =>
+        option.setName('note').setDescription('Note shown to moderators (optional)'),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('cancel')
+      .setDescription('Cancel a broadcast')
+      .addIntegerOption((option) =>
+        option.setName('id').setDescription('Broadcast ID from /schedule list').setRequired(true),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('list')
+      .setDescription('List upcoming broadcasts')
+      .addIntegerOption((option) =>
+        option
+          .setName('days')
+          .setDescription('How many days ahead to list (default 7)')
+          .setMinValue(1)
+          .setMaxValue(28),
+      ),
+  );
+
+export const DASHBOARD_COMMAND = new SlashCommandBuilder()
+  .setName('dashboard')
+  .setDescription('Manage the persistent schedule dashboard')
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('refresh')
+      .setDescription('Regenerate the dashboard and edit it in place when it changed'),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand.setName('rebuild').setDescription('Delete the dashboard message and post it fresh'),
+  );
+
+export const CONFIG_COMMAND = new SlashCommandBuilder()
+  .setName('config')
+  .setDescription('View and change bot settings')
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('view')
+      .setDescription('Show settings, or one setting')
+      .addStringOption((option) =>
+        option.setName('key').setDescription('Setting key to show (optional)'),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('set')
+      .setDescription('Change a setting')
+      .addStringOption((option) =>
+        option.setName('key').setDescription('Setting key').setRequired(true),
+      )
+      .addStringOption((option) =>
+        option.setName('value').setDescription('New value').setRequired(true),
+      ),
+  );
+
+export const PRIVACY_COMMAND = new SlashCommandBuilder()
+  .setName('privacy')
+  .setDescription('Show the link to the privacy statement');
+
+/** All admin command definitions, for guild-scoped registration. */
+export const ADMIN_COMMANDS: (SlashCommandBuilder | SlashCommandSubcommandsOnlyBuilder)[] = [
+  SCHEDULE_COMMAND,
+  DASHBOARD_COMMAND,
+  CONFIG_COMMAND,
+  PRIVACY_COMMAND,
+];
+
+/** Command names the admin router handles. */
+export const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set([
+  'schedule',
+  'dashboard',
+  'config',
+  'privacy',
+]);

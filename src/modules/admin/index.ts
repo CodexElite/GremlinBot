@@ -1,8 +1,20 @@
 /**
- * Admin module — PLACEHOLDER for Slice 4. Admin slash commands
- * (/schedule, /dashboard, /config, /privacy, /owner) are Slice 4
- * work; /announce and /recap belong to Phases 2–3. Only /status
- * exists today (see discord/client.ts).
+ * Administrative commands (Slice 4): `/schedule`, `/dashboard`,
+ * `/config`, `/privacy`. Handlers resolve the actor tier and return
+ * reply text; the router performs the single ephemeral reply. The
+ * service layer stays the enforcement point (P1-28) — this module
+ * never grants a tier, it only reads it from the interaction.
  */
-/** Placeholder sentinel: no admin commands are implemented yet. */
-export const ADMIN_NOT_IMPLEMENTED = true;
+export {
+  handleAdminCommand,
+  validateConfigValue,
+  type AdminActor,
+  type AdminCommandContext,
+} from './commands.js';
+export {
+  actorFromInteraction,
+  memberRoleIds,
+  resolveActorTier,
+  tierSatisfies,
+  type InteractionActor,
+} from './tiers.js';

@@ -13,6 +13,8 @@ import type { Logger } from '../core/logger.js';
 import type { BackupStatusRead } from '../core/backup.js';
 import { EVENTSUB_STATE } from '../twitch/eventsub.js';
 import type { LinkDiagnostic } from '../modules/dashboard/payload.js';
+import { ADMIN_COMMANDS, ADMIN_COMMAND_NAMES } from './commands/index.js';
+import { handleAdminCommand, type AdminCommandContext } from '../modules/admin/index.js';
 
 /** Runtime state reported by /status. Last dashboard update is the
  * real `last_rendered_at` from `dashboard_state` (Slice 3, P1-17);
@@ -154,6 +156,13 @@ export interface DiscordBotOptions {
    * gateway resume/reconnect — not just the initial ready. */
   onDiscordConnected?: (event: string) => void;
   onDiscordDisconnected?: (event: string) => void;
+  /**
+   * Admin command context (Slice 4). Optional only so tests can build
+   * a client without the full service graph; production always wires
+   * it. When absent, admin invocations get an ephemeral "not
+   * available" reply — never a silent hang, never a crash.
+   */
+  admin?: AdminCommandContext;
 }
 
 /** Minimal intents: Guilds only (Spec §6) — the bot reads no message
@@ -203,12 +212,37 @@ export function createDiscordClient(options: DiscordBotOptions): Client {
 
   client.on('interactionCreate', (interaction) => {
     if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== 'status') return;
-    void handleStatus(interaction, options.getStatus, options.logger).catch((error: unknown) => {
-      options.logger.error({ error }, 'failed to handle /status');
+    if (interaction.commandName === 'status') {
+      void handleStatus(interaction, options.getStatus, options.logger).catch((error: unknown) => {
+        options.logger.error({ error }, 'failed to handle /status');
+        if (interaction.isRepliable()) {
+          void interaction
+            .reply({ content: 'Something went wrong.', flags: MessageFlags.Ephemeral })
+            .catch(() => undefined);
+        }
+      });
+      return;
+    }
+    if (!ADMIN_COMMAND_NAMES.has(interaction.commandName)) return;
+    if (options.admin === undefined) {
+      void interaction
+        .reply({
+          content: 'Admin commands are not available right now.',
+          flags: MessageFlags.Ephemeral,
+          allowedMentions: { parse: [] },
+        })
+        .catch(() => undefined);
+      return;
+    }
+    void handleAdminCommand(interaction, options.admin).catch((error: unknown) => {
+      options.logger.error({ error }, 'failed to handle admin command');
       if (interaction.isRepliable()) {
         void interaction
-          .reply({ content: 'Something went wrong.', flags: MessageFlags.Ephemeral })
+          .reply({
+            content: 'Something went wrong.',
+            flags: MessageFlags.Ephemeral,
+            allowedMentions: { parse: [] },
+          })
           .catch(() => undefined);
       }
     });
@@ -219,11 +253,17 @@ export function createDiscordClient(options: DiscordBotOptions): Client {
 
 /** Guild-scoped registration for instant updates during development (Spec §6).
  * Registration is a separate step from handling, and runs once at startup —
- * not in a loop (Discord allows 200 command creations per day). */
-export async function registerStatusCommand(options: DiscordBotOptions): Promise<void> {
+ * not in a loop (Discord allows 200 command creations per day). One PUT
+ * carries the whole command set — /status plus the Slice 4 admin suite —
+ * so a partial registration can never leave a command unregistered while
+ * its handler is live. */
+export async function registerCommands(options: DiscordBotOptions): Promise<void> {
   const rest = new REST({ version: '10' }).setToken(options.token);
   await rest.put(Routes.applicationGuildCommands(options.clientId, options.guildId), {
-    body: [STATUS_COMMAND.toJSON()],
+    body: [STATUS_COMMAND, ...ADMIN_COMMANDS].map((command) => command.toJSON()),
   });
-  options.logger.info({ guildId: options.guildId }, 'registered /status (guild-scoped)');
+  options.logger.info(
+    { guildId: options.guildId },
+    'registered /status and admin commands (guild-scoped)',
+  );
 }

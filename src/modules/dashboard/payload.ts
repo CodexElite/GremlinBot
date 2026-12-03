@@ -428,15 +428,18 @@ export function formatUpcomingWeek(
  * A naive UTC `now → now+7d` window is wrong across DST — the spring-
  * forward week is 6d23h in UTC and the fall-back week 7d1h — so the
  * window is computed on the local calendar, not the UTC clock.
+ * Slice 4 adds an optional `days` (default 7) for `/schedule list`;
+ * the default window is unchanged.
  */
 export function upcomingWindowUtcMs(
   timezone: string,
   nowUtcMs: number,
+  days = 7,
 ): { fromUtcMs: number; toUtcMs: number } {
   validateTimeZone(timezone);
   const today = partsInZone(nowUtcMs, timezone);
   const fromUtcMs = resolveLocalTime(today.year, today.month, today.day, 0, 0, timezone).utcMs;
-  const endDate = new Date(Date.UTC(today.year, today.month - 1, today.day) + 7 * DAY_MS);
+  const endDate = new Date(Date.UTC(today.year, today.month - 1, today.day) + days * DAY_MS);
   const toUtcMs = resolveLocalTime(
     endDate.getUTCFullYear(),
     endDate.getUTCMonth() + 1,

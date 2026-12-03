@@ -810,5 +810,12 @@ describe('dashboard payload (Slice 2)', () => {
       expect(window.toUtcMs).toBe(Date.UTC(2026, 11, 14, 5, 0));
       expect(window.toUtcMs - window.fromUtcMs).toBe(7 * 86400000);
     });
+
+    it('an explicit days count moves the end (Slice 4, /schedule list)', () => {
+      const window = upcomingWindowUtcMs(NY, MON_DEC_7_NOON_EST, 3);
+      expect(window.fromUtcMs).toBe(Date.UTC(2026, 11, 7, 5, 0));
+      expect(window.toUtcMs).toBe(Date.UTC(2026, 11, 10, 5, 0));
+      expect(window.toUtcMs - window.fromUtcMs).toBe(3 * 86400000);
+    });
   });
 });
