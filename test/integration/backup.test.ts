@@ -26,6 +26,7 @@ import {
 } from '../../src/core/backup.js';
 import { formatStatus, type BotStatus } from '../../src/discord/client.js';
 import { testLogger } from '../helpers.js';
+import { loadTombstoneKeys, TombstoneStore } from '../../src/core/tombstones.js';
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), 'gremlin-backup-test-'));
@@ -464,5 +465,67 @@ describe('backup line in /status (P0-R21, R2-008.3, P0-R23)', () => {
     };
     expect(formatStatus(status)).toContain('Last backup: FAILED at');
     expect(formatStatus(status)).toContain('insufficient-free-space');
+  });
+});
+
+describe('backup/purge coordination (P1-R23, D-P1-53)', () => {
+  const TEST_KEY = 'test-only-tombstone-key-for-slice-5-tests';
+
+  it('defers a backup while a purge is unfinished: no snapshot of pre-purge data', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    // A purge in progress: its tombstone lives beside the database.
+    const store = new TombstoneStore({
+      dir,
+      keys: loadTombstoneKeys({ ...process.env, DELETION_TOMBSTONE_KEY: TEST_KEY }),
+      logger: testLogger,
+    });
+    const { hash, keyVersion } = store.computeHash('person', '555555555555555555');
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const outcome = runBackup(dbPath, backupDir, testLogger);
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('purge-in-progress');
+    expect(outcome.backupFile).toBeNull();
+    expect(listBackupFiles(backupDir)).toEqual([]);
+    // Completing the purge re-allows backups; the previous
+    // (non-)backup was not left behind.
+    store.updateEntry(hash, { status: 'completed', completedAt: 1 });
+    const after = runBackup(dbPath, backupDir, testLogger);
+    expect(after.outcome).toBe('success');
+    expect(after.backupFile).not.toBeNull();
+  });
+
+  it('defers a backup when the tombstone ledger is corrupt or lost, and records the failure', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    // Corrupt ledger: unreadable, cannot prove no purge is running.
+    writeFileSync(join(dir, 'deletion-tombstones.json'), '{not json');
+    const corrupt = runBackup(dbPath, backupDir, testLogger);
+    expect(corrupt.outcome).toBe('failure');
+    expect(corrupt.reason).toBe('tombstone-unreadable');
+    expect(corrupt.backupFile).toBeNull();
+    expect(listBackupFiles(backupDir)).toEqual([]);
+    // Lost ledger: the file is gone but the sentinel stands, so the
+    // ledger was established and lost — also unreadable, also defers.
+    rmSync(join(dir, 'deletion-tombstones.json'));
+    writeFileSync(join(dir, 'deletion-tombstones.established'), '');
+    const lost = runBackup(dbPath, backupDir, testLogger);
+    expect(lost.outcome).toBe('failure');
+    expect(lost.reason).toBe('tombstone-unreadable');
+    expect(lost.backupFile).toBeNull();
+    expect(listBackupFiles(backupDir)).toEqual([]);
   });
 });

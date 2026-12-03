@@ -17,6 +17,7 @@ import { handleAdminCommand, type AdminCommandContext } from '../../src/modules/
 import type { ChatInputCommandInteraction } from 'discord.js';
 import { FakeDashboardGateway } from '../fakes/dashboard-gateway.js';
 import { PurgeService } from '../../src/modules/privacy/purge-service.js';
+import { ConfirmationCodeStore } from '../../src/core/confirmation-codes.js';
 
 /**
  * Admin command integration tests (Slice 4; plan P1-02, P1-03, P1-06
@@ -98,6 +99,8 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     outbox,
     dashboardState,
     tombstones,
+    slots: new ScheduleSlotsRepository(db),
+    codes: new ConfirmationCodeStore({ dir: tombstoneDir }),
     logger: testLogger,
     clock: { now: () => NOW },
     backupDir: tombstoneDir,

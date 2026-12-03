@@ -12,6 +12,7 @@ import { ScheduleService } from '../../src/modules/schedule/schedule-service.js'
 import { DashboardDispatcher } from '../../src/modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
 import { FakeDashboardGateway } from '../fakes/dashboard-gateway.js';
+import type { TombstoneStore } from '../../src/core/tombstones.js';
 
 /**
  * Dashboard dispatcher integration tests (Slice 3; plan P1-08, P1-09,
@@ -26,7 +27,9 @@ const NOW = Date.UTC(2026, 11, 7, 17, 0);
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {}) {
+function buildHarness(
+  opts: { channelConfigured?: boolean; ready?: boolean; tombstones?: TombstoneStore } = {},
+) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
   const settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
@@ -50,7 +53,9 @@ function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {
   // Slice 5: ONE keyed tombstone store shared by the lifecycle and
   // the dispatcher — the publish gate must agree on both sides.
   // Gate-closed behaviour is covered by the Slice 5 tests below.
-  const { store: tombstones } = makeTestTombstones();
+  // A test may substitute its own gate (P1-R24 recheck test).
+  const { store: realTombstones } = makeTestTombstones();
+  const tombstones = opts.tombstones ?? realTombstones;
   const lifecycle = new DashboardLifecycle({
     dashboardState,
     audit,
@@ -598,5 +603,46 @@ describe('dashboard dispatcher — tombstone publish gate (Slice 5, P1-24/F-5)',
     release();
     await Promise.all([purgeTurn, pollTurn]);
     expect(gateway.callsOf('send')).toHaveLength(1);
+  });
+});
+
+describe('dashboard dispatcher — gate recheck inside the executor (P1-R24, D-P1-54)', () => {
+  it('a gate that closes between the cycle-entry check and the publish is caught by the in-executor recheck', async () => {
+    let calls = 0;
+    // Open at the cycle-entry check, closed at the recheck: a purge
+    // that started after the cycle began cannot slip a publish
+    // through the window between the two checks. The lifecycle's
+    // own per-publish check is the last line of defence; this
+    // recheck is the dispatcher's.
+    const flappingGate = {
+      canPublish: () => {
+        calls += 1;
+        return calls === 1;
+      },
+    } as unknown as TombstoneStore;
+    const { dispatcher, outbox, gateway } = buildHarness({ tombstones: flappingGate });
+    dispatcher.start();
+    await dispatcher.poll();
+    expect(calls).toBe(2);
+    expect(gateway.callsOf('send')).toHaveLength(0);
+    expect(gateway.callsOf('edit')).toHaveLength(0);
+    const parked = outbox.listNeedsReviewDashboardEdits();
+    expect(parked).toHaveLength(1);
+    expect(parked[0]?.parkedReason).toBe('tombstone-gate');
+  });
+
+  it('the tick recheck refuses when the gate closes after the cycle-entry check', async () => {
+    let calls = 0;
+    const flappingGate = {
+      canPublish: () => {
+        calls += 1;
+        return calls === 1;
+      },
+    } as unknown as TombstoneStore;
+    const { dispatcher, gateway } = buildHarness({ tombstones: flappingGate });
+    await dispatcher.tick();
+    expect(calls).toBe(2);
+    expect(gateway.callsOf('send')).toHaveLength(0);
+    expect(gateway.callsOf('edit')).toHaveLength(0);
   });
 });

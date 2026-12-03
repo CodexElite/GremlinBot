@@ -350,3 +350,302 @@ empty purges; interrupted-purge resume after a simulated restart (fresh store
 - **Guild purge deletes the `guild_purge_enabled` setting itself**, so the
   gate is off again after a guild purge until the owner re-enables it during
   re-setup. Intended: a fresh setup should not inherit a live purge switch.
+
+## Corrective review — Issue #12 (P1-R20–P1-R24)
+
+Rune reviewed Slice 5 at `a9b85c1` (CI #33 green) and opened Issue #12:
+deletion durability, key rotation, backup safety. All five findings
+were addressed; no previously approved privacy or security guarantee
+was weakened — where a fix touched an approved behaviour (the
+confirmation code), the change is recorded as a decision below, and
+the preview-first requirement is intact.
+
+### P1-R20 — key rotation and resumed-purge identity
+
+The resumed purge recomputed the tombstone hash under the CURRENT
+key, so an unfinished entry created under a retired key could never
+complete, and a guild entry under an old key was skipped or
+mismatched the same way. A tombstone's identity is now its STORED
+hash, never a hash recomputed under the current key (D-P1-47):
+resume, re-apply, and execute resolve an existing entry by verifying
+the identifier against stored entries with ANY loaded key (current +
+retired), via `TombstoneStore.findEntryForIdentifier` /
+`isVerifiable`. While an unverifiable unfinished entry exists, no new
+purge starts (`assertNoUnverifiableUnfinished` → `TombstoneKeyError`);
+the owner restores the retired key or acknowledges the loss
+explicitly. A missing key is never interpreted as "no candidate" and
+an entry is never marked complete on that basis; a restore does not
+clear its marker while any entry is unverifiable
+(`reapplyAfterRestore` fails fast). Acknowledging a loss re-opens
+publishing (the approved runbook procedure) but never completes an
+unverifiable purge — acknowledgement is not proof.
+
+### P1-R21 — durable persistence verification
+
+`writeEntry`'s reread was cache-only, the cache mutated before save,
+`readFile` validated the envelope only, and a corrupt store could be
+overwritten. Now (D-P1-49): entries are fully validated on read
+(`validateTombstoneEntry` / `validateTombstoneFile` — full shape, not
+just envelope); `save()` writes temp + fsync + rename + dir fsync,
+then re-reads the live file from disk, validates it, and deep-compares
+it with the intended payload (`stableStringify`, sorted keys) — a
+mismatch or any failure throws and the cache is untouched; writes
+refuse while the store is corrupt (`assertWritable`). A `TombstoneFs`
+interface (defaults to node:fs) lets tests inject disk failures. The
+missing-ledger case is handled by a durable sentinel (D-P1-48):
+`deletion-tombstones.established` is created after the first verified
+write; a file missing while the sentinel stands is corruption/loss,
+not an empty store — fail closed. A pre-sentinel deployment with an
+existing file is treated as established, and the sentinel is created
+on the next write. The backup side consults the same rule:
+`tombstoneLedgerState` returns `unknown` (defer) for a missing file
+with a standing sentinel.
+
+### P1-R22 — deletion coverage
+
+Person verification omitted schedule titles/categories and template
+fields. A single shared field list, `PERSON_COVERAGE`, now drives
+both verification and restore enumeration (D-P1-50): audit_log
+(actor_id + detail), settings (updated_by + value), schedule_slots
+(title + category), schedule_instances (created_by + title + category
+
+- note), streams (title), stream_category_history (category_name),
+  outbox_jobs (payload). Pure ID-reference columns are deliberately NOT
+  covered (publications channel/message IDs, `streams.twitch_stream_id`,
+  `processed_events.event_id`, …) — they name other objects, not the
+  person, and scrubbing them would corrupt non-person records. Rendered
+  content IS covered. Completion-audit ordering is now verify → write
+  completion audit → re-verify → mark completed (D-P1-51): the
+  completion audit actor is anonymized (`deleted-user`) when the actor
+  IS the target (self-purge); the guild completion actor is always
+  `system`; if the re-verification fails, the just-written audit row is
+  deleted — it must never exist for an incomplete purge. The person
+  dashboard refresh is best-effort and the reply now says whether it
+  was queued and that the live message still shows the pre-purge render
+  until the next dispatch — it never implies external deletion is
+  complete. The guild manual-delete location is now persisted durably
+  on the tombstone entry (D-P1-52), retried on resume/re-run, and
+  cleared once deleted — fixing the Slice 5 comment/code mismatch (the
+  comment claimed it was recorded when it was not). Found during this
+  work: the already-completed early return in `executeGuildInternal`
+  never retried an outstanding manual delete, so a re-run silently left
+  the live message on Discord; the retry now runs on the
+  already-completed path too, and `reapplyAfterRestore` no longer skips
+  a completed guild entry with an outstanding manual delete.
+
+### P1-R23 — backup expiration assurances
+
+`listBackups` caught errors as empty and `computeAgeOut` claimed
+"assured, no backups" on an unreadable directory. `listBackups` now
+returns a discriminated `BackupInventory` (`ok` / `unknown`): a
+missing directory is empty, any other read failure is `unknown`,
+never empty (D-P1-53). Age-out is assured only when the inventory is
+known AND the newest backup is <48 h old AND (when a status dir is
+given) the backup job's own status record shows a recent successful
+run (`readBackupJobHealth`); recent mtime alone is not proof. Actual
+expiry is verified, not just dated: the purge records the pre-purge
+backup snapshot on the entry (`backupsAtPurge`), and
+`verifyBackupExpiry` / `PurgeService.checkBackupExpiry` report
+`verified` (every recorded file gone), `pending` (files still
+present), or `unknown` (no snapshot recorded, or inventory
+unreadable) — never "verified" on an absence of evidence. An empty
+snapshot (no backups existed at purge time) is vacuously verified;
+only an absent snapshot (a pre-R23 entry) is unknown. Backup/purge
+coordination: `runBackup` defers — new failure reason codes
+`purge-in-progress` / `tombstone-unreadable` — while an unfinished
+tombstone entry exists or the ledger is unreadable, so a backup taken
+mid-purge can never capture pre-purge data; the deferral is a failure
+outcome (the operator's scheduler retries it) and previous verified
+backups are untouched. Rotation deletes nothing on an unknown
+inventory.
+
+### P1-R24 — guild completion record, gate recheck, confirmation code
+
+The guild completion audit is now documented as the single permitted
+anonymous completion record: exactly one row, actor `system`, hash
+only, never the guild ID or any identifier; it is deduped by hash, so
+a repeated purge or a restore re-purge never writes a second one. A
+repeated guild purge is idempotent (already-completed, nothing further
+removed, tombstone persists); a restore re-purges restored guild rows
+before publishing resumes. The dispatcher re-checks the publish gate
+inside the executor turn immediately before the lifecycle publish call
+in `dispatchJob` and in `tick()` (D-P1-54) — in addition to the
+cycle-entry check and the lifecycle's own per-publish checks (the
+executor holds the lock across awaits, so a purge cannot interleave
+mid-cycle; the dispatcher re-check makes the guarantee explicit and
+reviewer-visible). The confirmation code is no longer the permanent
+first-8-hex of the tombstone hash (D-P1-46): codes are random 8-hex
+from `crypto.randomBytes`, single-use, 15-minute TTL, durably stored
+in `purge-confirmations.json` beside the database (0600, atomic
+writes); preview issues, execute consumes atomically; re-preview
+invalidates the prior code for that hash; a restart does not resurrect
+a used or expired code. The preview-first requirement is intact
+(preview with per-table counts + code, then execute with the matching
+code). Every execute consumes a fresh code, including one that turns
+out to be already completed — the idempotent re-run goes through a
+fresh preview like any other execute. Found during this work: the
+guild handler previewed unconditionally even on the execute
+invocation, which re-issued the code and invalidated the one being
+presented; the execute path now checks the gate directly
+(`guildPurgeEnabled()`) without previewing, and a disabled preview
+issues no code.
+
+### Decisions (D-P1-46 – D-P1-54)
+
+- **D-P1-46 — Confirmation codes:** single-use, 15-minute TTL, random
+  8 hex from `crypto.randomBytes`, durably stored in
+  `purge-confirmations.json` (0600, atomic writes) beside the DB.
+  Preview issues, execute consumes atomically; re-preview invalidates
+  the prior code; restart does not resurrect a used/expired code.
+  Preview-first preserved.
+- **D-P1-47 — Entry identity across rotation:** a tombstone's identity
+  is its STORED hash, never recomputed under the current key.
+  Resume/re-apply/execute verify against stored entries with any
+  loaded key (current + retired). Unverifiable unfinished entries
+  block new purges; no acknowledged-loss bypass except the explicit
+  owner-approval mechanism.
+- **D-P1-48 — Missing-ledger sentinel:** `deletion-tombstones.established`,
+  created on first verified write. File missing while the sentinel
+  stands = corrupt/lost, fail closed. No sentinel = never established
+  = empty store.
+- **D-P1-49 — Durable persistence verification:** full entry
+  validation on read; cache mutates only after a successful save +
+  disk readback (stable-stringify comparison); writes refuse while
+  corrupt; `save()` normalizes through a JSON round-trip; injectable
+  `TombstoneFs` for failure simulation.
+- **D-P1-50 — Deletion coverage:** one shared `PERSON_COVERAGE` field
+  list drives verification and restore enumeration. Rendered
+  identifiers covered; pure ID-reference columns deliberately not.
+- **D-P1-51 — Completion-audit ordering:** verify → write completion
+  audit (actor anonymized on self-purge; guild always `system`) →
+  re-verify → mark completed. A failed re-verification deletes the
+  just-written audit row.
+- **D-P1-52 — Guild manual-delete location:** persisted durably on the
+  tombstone entry, retried on resume/re-run (including the
+  already-completed path), cleared once deleted.
+- **D-P1-53 — Backup expiration:** discriminated unknown-vs-empty
+  inventory; age-out assured only on known inventory + fresh newest
+  backup + healthy backup-job status; actual expiry verified against
+  the recorded snapshot; `runBackup` defers while a purge is
+  unfinished or the ledger is unreadable; rotation skips on unknown
+  inventory.
+- **D-P1-54 — Gate recheck inside the executor:** the dispatcher
+  re-checks `canPublish()` immediately before the lifecycle publish
+  call in `dispatchJob` and `tick()`, inside the executor turn.
+
+### Tests (Issue #12; mocked/fake only, no live Discord)
+
+- **Confirmation codes** (`test/unit/confirmation-codes.test.ts`,
+  new, 9 tests): random 8-hex with 15-minute expiry, single-use,
+  wrong code does not consume, expired code fails, re-issue
+  invalidates, per-hash independence, corrupt file fails closed and
+  recovers on next issue, persistence across restart, used records
+  pruned (file never names an identifier).
+- **Tombstone persistence** (`test/unit/tombstones.test.ts`, +6):
+  missing file with sentinel = lost ledger (corrupt, publishing
+  refused, writes refused); missing file without sentinel = empty;
+  malformed entry (not just envelope) = corrupt; corrupt store
+  refuses every write (file bytes untouched); injected write failure
+  throws with cache and file unmutated; lying disk (readback
+  mismatch) fails the write.
+- **Key rotation and loss** (`test/unit/purge-service.test.ts`, +3):
+  purge started under key A completes after rotation to B with A
+  retired (same hash, same entry, original key version); missing key
+  fails closed (resume fails `tombstone-key-unavailable`, entry stays
+  in-progress, restore marker stands, data still present);
+  acknowledged loss re-opens publishing but never completes an
+  unverifiable purge.
+- **Deletion coverage** (+3): every rendered field seeded and purged
+  to zero (templates, instances, streams, categories), with the
+  scrubbed values asserted in place; enumeration parity (restore
+  re-application finds the identifier in every covered field and
+  re-purges to zero); self-purge completion audit anonymized and
+  verified after writing.
+- **Guild manual-delete durability** (+1): location persisted across
+  a simulated restart (fresh store + service, same directory) and
+  retried + cleared on re-run through the already-completed path.
+- **Backup expiration** (+3): unknown vs empty inventory; actual
+  expiry verification (pending → verified, undefined snapshot
+  unknown, empty snapshot verified, unreadable directory unknown);
+  pre-purge snapshot recorded on the entry and checked via
+  `checkBackupExpiry`.
+- **Repeated guild purge and restore** (+2): re-run completes again
+  without duplicating the single anonymous completion record; a
+  restore re-purges guild rows before publishing resumes.
+- **Gate recheck** (`test/integration/dashboard-dispatcher.test.ts`,
+  +2): a gate that closes between the cycle-entry check and the
+  publish is caught by the in-executor recheck (poll parks
+  `tombstone-gate`, no send/edit); same for the tick.
+- **Backup/purge coordination** (`test/integration/backup.test.ts`,
+  +2): `runBackup` defers with `purge-in-progress` while a purge is
+  unfinished (no backup file, then succeeds once the purge
+  completes); defers with `tombstone-unreadable` for a corrupt or
+  lost ledger.
+- **Updated existing tests:** the drill test's confirmation-code
+  assertion (random, not hash-derived), the steps list (now includes
+  `slots` and `streams`), the age-out shape (`inventory` +
+  `snapshot`), and the idempotent re-run (fresh preview first, since
+  every execute consumes a code). The admin guild test exercises the
+  execute-without-preview path.
+
+### Gates after the corrective commit
+
+**Full suite: 502 tests passing (was 471; +31), 28 files.**
+`npx tsc --noEmit`, `npx eslint src test`, `npx prettier --check .`,
+`npm run build` — all clean. Migration 001 and `docs/schema.md`
+untouched (verified via `git status`/`git diff`).
+
+### Files changed (Issue #12 corrective)
+
+- New: `src/core/confirmation-codes.ts`,
+  `test/unit/confirmation-codes.test.ts`.
+- Modified: `src/core/tombstones.ts` (validation, readback, sentinel,
+  identity-preserving lookup, `tombstoneLedgerState` sentinel check,
+  `manualDelete`/`backupsAtPurge` entry fields),
+  `src/core/backup.ts` (`BackupInventory`, `readBackupJobHealth`,
+  deferral, rotation skip on unknown inventory),
+  `src/db/repositories/schedule-slots-repository.ts`
+  (`countNaming`, `scrubContent`),
+  `src/db/repositories/schedule-instances-repository.ts`
+  (`countNaming` extended, `scrubTitles`),
+  `src/modules/privacy/purge-service.ts` (coverage list, identity
+  preservation, completion-audit ordering, manual-delete persistence
+  - already-completed retry, age-out/expiry verification,
+    confirmation-code store, `guildPurgeEnabled()`),
+    `src/modules/dashboard/dispatcher.ts` (in-executor gate recheck),
+    `src/modules/admin/purge-commands.ts` (execute-without-preview guild
+    path, age-out unknown wording, refresh-queued wording, code-expiry
+    wording), `src/index.ts` (new `slots`/`codes`/`backupStatusDir`
+    wiring), `docs/privacy.md`, `docs/backup-and-restore.md`, this file.
+- Tests: `test/unit/purge-service.test.ts`, `test/unit/tombstones.test.ts`,
+  `test/integration/dashboard-dispatcher.test.ts`,
+  `test/integration/backup.test.ts`,
+  `test/integration/admin-commands.test.ts` (harness deps only).
+- The plan's traceability-table rows were NOT edited.
+
+### Notes and corrections made during this work
+
+- **Preview-count naming (Slice 5 shape, unchanged):** the person
+  preview counts every instance row naming the identifier under
+  `instancesAnonymized`, including rows whose title/category/note
+  will be scrubbed rather than anonymized; the scrub/anonymize split
+  appears only in the execute result. The total is right; the label
+  is imprecise. Left as approved — changing the preview shape is a
+  product-owner decision, not a corrective-review fix. Flagged here
+  for Rune / the owner.
+- **Two latent bugs found and fixed while testing:** (1) the
+  `schedule-slots`/`schedule-instances` LIKE escape literal was
+  double-escaped in the first implementation (`'\\\\'` in source =
+  two backslashes at runtime; SQLite requires exactly one) — the
+  admin preview threw `ESCAPE expression must be a single
+character`; fixed to the single-backslash form used by the other
+  repositories. (2) `tombstoneLedgerState` treated a missing file as
+  "no ledger" without checking the sentinel, so a lost ledger would
+  have let a backup proceed — now returns `unknown` when the
+  sentinel stands.
+- **A guild purge's already-completed path is unreachable through the
+  owner command after a purge** (the `guild_purge_enabled` setting is
+  itself a guild row, so the gate cannot be on while zero rows
+  remain); it is reachable through the system paths (resume/reapply)
+  that bypass the gate, and through a re-enabled gate. The
+  manual-delete retry on that path is tested with a stubbed gate.

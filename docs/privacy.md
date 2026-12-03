@@ -54,19 +54,27 @@ to third parties, advertisers, or other servers.
 - **Nightly backups:** the last 7 nightly backups are kept. Backups are
   WAL-safe copies of the database, also copied off the host machine.
 - **Deletion tombstones:** kept until every backup that could contain
-  the deleted identifier has aged out (see below), then removed.
+  the deleted identifier has aged out (see below), then removed. A
+  tombstone carries only a hash of the identifier, never the
+  identifier itself.
 
 Schedule entries, settings, and dashboard state are kept for as long
 as the server uses the bot; they are removed by a guild purge (below).
 
 ## How to request deletion
 
-Ask the server owner. The owner runs the bot's purge command:
+Ask the server owner. The owner runs the bot's purge command, in two
+steps: first a **preview** (what will be deleted, counted per area),
+then a **confirmation code** from that preview. The code is random,
+works once only, and expires after 15 minutes — a used, expired, or
+wrong code never deletes anything, and the owner previews again for a
+fresh code. Nothing is deleted on a single invocation.
 
 - **`/owner purge` for one person** — removes that person's data from
   the bot.
 - **`/owner purge` for the whole guild** — removes all of the server's
-  data from the bot.
+  data from the bot. Exactly one anonymous completion record remains
+  (see below), and the bot then holds no configuration at all.
 
 What deletion covers:
 
@@ -74,19 +82,44 @@ What deletion covers:
   outright. Where a row is a shared operational record (for example,
   an audit entry or a schedule entry the person created), the person's
   ID in it is replaced with a `deleted-user` marker so the record
-  keeps its shape but no longer names them. After a purge, a search
-  for the person's identifier returns zero results — that check is
-  part of the purge itself, and the purge is only reported as complete
-  once it passes.
+  keeps its shape but no longer names them. This covers rendered
+  content too: schedule titles and categories, stream titles, and
+  category names are scrubbed, not just the ID fields. After a purge,
+  a search for the person's identifier returns zero results — that
+  check is part of the purge itself, and the purge is only reported
+  as complete once it passes. The completion record itself is written
+  before the final check, so it is covered by the zero check too; if
+  you delete your own data, the completion record names
+  `deleted-user`, not you.
 - **Pending jobs** — jobs that belong only to that person are
   cancelled; shared jobs have the person's identifier scrubbed from
   them before they are allowed to run.
+- **The live dashboard** — the dashboard re-renders from the scrubbed
+  data after a purge. Until that re-render lands, the visible message
+  still shows the pre-purge text; a purge is never reported as
+  complete on the strength of the dashboard having updated.
 - **Backups** — a deleted identifier can still exist in a backup taken
   before the purge. Backups age out within **7 days** of the newest
   backup that could contain the data, and the purge reply states the
-  exact age-out date. A deletion marker is kept until then so that if
-  a backup is ever restored, the deletion is re-applied before the bot
-  publishes anything again.
+  exact age-out date. That date is only promised when the bot can
+  actually read the backup inventory and backups are running
+  normally: if the inventory cannot be read, no age-out date is
+  promised at all, and the reply says so. The bot also records which
+  backups existed at purge time, and the monthly check confirms those
+  exact files are really gone — the date alone is not taken as proof.
+  A deletion marker is kept until then so that if a backup is ever
+  restored, the deletion is re-applied before the bot publishes
+  anything again. If the deletion marker cannot be verified — for
+  example, if the bot's deletion key was lost — the restore is not
+  cleared, publishing stays refused, and the deletion is never
+  reported complete on that basis.
+- **The deletion marker itself** — it carries only a hash of the
+  identifier, never the identifier, and only the server owner can
+  read it. After a guild purge, exactly one anonymous completion
+  record remains in the audit log (actor `system`, hash only) so a
+  repeated purge or a restore can prove the deletion already
+  happened; it names no one. Re-running a guild purge reports
+  already-completed and deletes nothing further.
 
 ## Honest limits — what deletion cannot promise
 
@@ -105,7 +138,15 @@ pretend otherwise:
 If a purge reply says the age-out date is not yet assured — for
 example, if no successful backup has run in over 48 hours — that means
 exactly what it says: the date cannot be guaranteed until backups are
-running normally again.
+running normally again. If it says the age-out date is unknown, the
+backup inventory could not be read at all, and no date is promised
+until that is fixed.
+
+If the bot's deletion key is ever lost, a deletion recorded under that
+key cannot be finished until the owner restores the key. The bot will
+not report such a deletion complete, and will not publish while it
+stands — an acknowledged loss lets the bot run again, but it never
+completes a deletion it cannot verify.
 
 ## Questions
 

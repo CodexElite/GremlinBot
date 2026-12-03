@@ -25,6 +25,7 @@ import { DiscordDashboardGateway } from './discord/gateway.js';
 import { backupStatusDir, readBackupStatus } from './core/backup.js';
 import { systemClock } from './core/clock.js';
 import { loadTombstoneKeys, TombstoneStore } from './core/tombstones.js';
+import { ConfirmationCodeStore } from './core/confirmation-codes.js';
 import { DashboardDispatcher } from './modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from './modules/dashboard/lifecycle.js';
 import { PurgeService } from './modules/privacy/purge-service.js';
@@ -286,13 +287,18 @@ async function main(): Promise<void> {
       db,
       audit: auditRepository,
       settings: settingsRepository,
+      slots: slotsRepository,
       instances: instancesRepository,
       outbox: outboxRepository,
       dashboardState: dashboardStateRepository,
       tombstones: tombstoneStore,
+      // Single-use, time-bounded confirmation codes (P1-R24, D-P1-46):
+      // the store lives beside the database with the tombstones.
+      codes: new ConfirmationCodeStore({ dir: backupStatusDir(env.DATABASE_PATH) }),
       logger,
       clock: systemClock,
       backupDir: env.BACKUP_DIR,
+      backupStatusDir: backupStatusDir(env.DATABASE_PATH),
       guildId: env.DISCORD_GUILD_ID,
       runExclusive: (fn) => {
         if (dispatcher === undefined) {

@@ -3,44 +3,52 @@ import { ANONYMIZED_ACTOR } from '../../core/constants.js';
 import type { Clock } from '../../core/clock.js';
 import { AppError, ValidationError } from '../../core/errors.js';
 import type { Logger } from '../../core/logger.js';
-import { listBackups } from '../../core/backup.js';
+import { listBackups, readBackupJobHealth } from '../../core/backup.js';
+import type { BackupSnapshotEntry } from '../../core/tombstones.js';
 import {
   type TombstoneEntry,
   type TombstoneKind,
   TombstoneKeyError,
   type TombstoneStore,
 } from '../../core/tombstones.js';
+import type { ConfirmationCodeStore } from '../../core/confirmation-codes.js';
 import type { AuditRepository } from '../../db/repositories/audit-repository.js';
 import type { SettingsRepository } from '../../db/repositories/settings-repository.js';
+import type { ScheduleSlotsRepository } from '../../db/repositories/schedule-slots-repository.js';
 import type { ScheduleInstancesRepository } from '../../db/repositories/schedule-instances-repository.js';
 import type { OutboxRepository } from '../../db/repositories/outbox-repository.js';
 import type { DashboardStateRepository } from '../../db/repositories/dashboard-state-repository.js';
-import { hasExactIdentifierLeaf, scrubIdentifier } from '../../db/json-scrub.js';
+import { escapeLike, hasExactIdentifierLeaf, scrubIdentifier } from '../../db/json-scrub.js';
 
 /**
  * Purge service (Phase 1, Slice 5; Spec §7, Addendum A6/R2-006,
  * plan P1-11/P1-12/P1-24/P1-25/P1-26/P1-27/P1-33/P1-34, D-P1-03,
- * D-P1-04, F-2/F-3/F-5).
+ * D-P1-04, F-2/F-3/F-5; Issue #12 corrective P1-R20–P1-R24).
  *
  * Deletion is a two-phase, resumable procedure, not a single query:
  *
  *   1. The tombstone entry is durably written (and verified by
- *      re-read) BEFORE any row is touched. The entry IS the purge
- *      state (P1-33) — a crash at any later point leaves an
- *      unfinished entry that the startup resume, or a re-run of the
- *      command, picks up idempotently.
+ *      re-read from disk) BEFORE any row is touched. The entry IS
+ *      the purge state (P1-33) — a crash at any later point leaves
+ *      an unfinished entry that the startup resume, or a re-run of
+ *      the command, picks up idempotently.
  *   2. Each step runs in its own database transaction (all-or-
  *      nothing per step), records its counts on the entry, and is
  *      idempotent — re-running a step that already ran changes
  *      nothing (the identifier is already gone from that table).
- *   3. The verification search runs last and must return zero
- *      before the entry is marked completed. A purge never reports
- *      completion it did not achieve: a failed verification leaves
- *      the entry unfinished with the remaining counts, and the
- *      reply says exactly what was and was not removed.
+ *   3. Verification runs, then the completion audit is written,
+ *      then verification runs AGAIN (P1-R22): the second check
+ *      covers the audit row itself, so a completion record can
+ *      never reintroduce the target after the zero check. Only
+ *      when both pass is the entry marked completed. A purge never
+ *      reports completion it did not achieve.
  *   4. The completion audit entry (tombstone hash only, never the
- *      raw identifier) is written after verification passes and
- *      before the entry is marked completed.
+ *      raw identifier) is written before the entry is marked
+ *      completed, deduped by hash, so a resumed purge does not
+ *      write it twice. Its actor is anonymized when the actor IS
+ *      the target (a self-purge), and always `system` for a guild
+ *      purge — the guild completion record is exactly one anonymous
+ *      row (P1-R24).
  *
  * Attribution vs deletion (D-P1-03, F-2): rows that ARE the
  * person's data (person-only outbox jobs, rows naming the
@@ -48,6 +56,19 @@ import { hasExactIdentifierLeaf, scrubIdentifier } from '../../db/json-scrub.js'
  * rows (audit entries, settings, schedule instances) survive with
  * the identifier replaced by the `deleted-user` marker, so the
  * record keeps its shape but no longer names anyone.
+ *
+ * Entry identity across key rotation (P1-R20, D-P1-47): an entry's
+ * identity is its STORED hash. Every path that needs an entry for
+ * an identifier resolves it by verifying the identifier against
+ * the stored entries with ANY loaded key (current + retired) —
+ * never by recomputing under the current key, which would strand
+ * an entry created under a retired key as a second, parallel
+ * deletion that never completes. An entry whose key is gone is
+ * unverifiable, and an unverifiable entry is NEVER completed on
+ * the basis of "no candidate matched": a missing key is not proof
+ * that nothing is left to delete. While an unverifiable unfinished
+ * entry exists, no new purge starts at all — a parallel entry
+ * could orphan it.
  *
  * Dispatch coordination (P1-24, F-5): command purges run through
  * the dispatcher's executor (`runExclusive`), so no dashboard
@@ -65,17 +86,19 @@ import { hasExactIdentifierLeaf, scrubIdentifier } from '../../db/json-scrub.js'
  * restored database (column values + every 16–20-digit substring
  * of every digit run in the text fields) and re-runs the purge
  * for any candidate matching a tombstone. The enumeration covers
- * exactly the fields the verification search covers, so "no
- * candidate matches" is equivalent to "nothing left to purge" —
- * the purge is only ever marked complete after a zero
- * verification, and a zero verification with a known identifier
- * implies no candidate can exist.
+ * exactly the fields the verification search covers
+ * (`PERSON_COVERAGE` below), so "no candidate matches" is
+ * equivalent to "nothing left to purge" — the purge is only ever
+ * marked complete after a zero verification, and a zero
+ * verification with a known identifier implies no candidate can
+ * exist. Re-application fails fast while ANY entry is
+ * unverifiable: the restore marker must not clear while a deletion
+ * cannot be proven (P1-R20).
  *
  * The raw identifier never appears in a tombstone entry, an audit
  * entry, a log line, or a reply — only the tombstone hash and
- * per-table counts. The confirmation code is the first 8 hex of
- * the hash: a typo guard bound to the target, not a secret — the
- * owner tier is the authentication.
+ * per-table counts. Confirmation codes are single-use and
+ * time-bounded (see `src/core/confirmation-codes.ts`, D-P1-46).
  */
 
 /** A Discord snowflake: 16–20 decimal digits. */
@@ -85,14 +108,53 @@ export const AGE_OUT_DAYS = 7;
 /** A backup is "still running" when the newest backup is at most this old; older means rotation may be stalled (P1-26). */
 export const BACKUP_STALL_MS = 48 * 60 * 60 * 1000;
 
+/**
+ * Every field that can name a person's identifier (P1-R22, D-P1-50)
+ * — the single source of truth for what the verification search
+ * and the restore enumeration cover. The two must cover exactly the
+ * same fields, or a row the purge missed would be unrecoverable on
+ * restore; keeping one list (and a test that seeds every field and
+ * checks both) is how that stays true. `idColumns` hold the
+ * identifier as a whole value (attribution); `textColumns` can hold
+ * it as a substring (rendered or JSON content). Pure ID-reference
+ * columns are deliberately NOT here: `publications.channel_id` /
+ * `message_id`, `streams.twitch_stream_id`, `processed_events`
+ * `.event_id` and the like name other objects, not the person, and
+ * scrubbing them would corrupt records that are not the person's
+ * data. Rendered content IS here: a schedule title or category
+ * naming the identifier is published on the dashboard every render
+ * until scrubbed, and a stream title or category name is published
+ * in a recap.
+ */
+export const PERSON_COVERAGE: ReadonlyArray<{
+  table: string;
+  idColumns: readonly string[];
+  textColumns: readonly string[];
+}> = [
+  { table: 'audit_log', idColumns: ['actor_id'], textColumns: ['detail'] },
+  { table: 'settings', idColumns: ['updated_by'], textColumns: ['value'] },
+  { table: 'schedule_slots', idColumns: [], textColumns: ['title', 'category'] },
+  {
+    table: 'schedule_instances',
+    idColumns: ['created_by'],
+    textColumns: ['title', 'category', 'note'],
+  },
+  { table: 'streams', idColumns: [], textColumns: ['title'] },
+  { table: 'stream_category_history', idColumns: [], textColumns: ['category_name'] },
+  { table: 'outbox_jobs', idColumns: [], textColumns: ['payload'] },
+];
+
 /** Per-table counts for a person purge. */
 export interface PersonPurgeCounts {
   auditAnonymized: number;
   auditScrubbed: number;
   settingsAnonymized: number;
   settingsScrubbed: number;
+  slotsScrubbed: number;
   instancesAnonymized: number;
   instancesScrubbed: number;
+  streamsScrubbed: number;
+  categoriesScrubbed: number;
   outboxCancelled: number;
   outboxScrubbed: number;
 }
@@ -102,48 +164,127 @@ const EMPTY_PERSON_COUNTS: PersonPurgeCounts = {
   auditScrubbed: 0,
   settingsAnonymized: 0,
   settingsScrubbed: 0,
+  slotsScrubbed: 0,
   instancesAnonymized: 0,
   instancesScrubbed: 0,
+  streamsScrubbed: 0,
+  categoriesScrubbed: 0,
   outboxCancelled: 0,
   outboxScrubbed: 0,
 };
 
-/** Backup age-out computation (P1-26). */
+/** Backup age-out computation (P1-26, P1-R23). */
 export interface AgeOutInfo {
-  /** When the newest backup that could contain the identifier ages out, or null when no local backups exist. */
+  /** When the newest backup that could contain the identifier ages out, or null when no local backups exist or the inventory is unknown. */
   ageOutAt: number | null;
-  /** False when the age-out date is not yet assured (newest backup > 48 h old — rotation may be stalled). */
+  /** False when the age-out date is not yet assured (backups stalled, job unhealthy, or inventory unknown). */
   assured: boolean;
-  /** Newest local backup's mtime, or null when there are none. */
+  /** Newest local backup's mtime, or null when there are none or the inventory is unknown. */
   newestBackupAt: number | null;
-  /** How many local backup files exist. */
+  /** How many local backup files exist (0 when the inventory is unknown — the count is not known then). */
   backupCount: number;
+  /** Whether the inventory was read (`ok`), is genuinely empty (`empty`), or could not be read (`unknown`). Never claim "no backups" on `unknown`. */
+  inventory: 'ok' | 'empty' | 'unknown';
+  /** The backup files present when this computation ran — recorded on the tombstone entry at completion, so actual expiry can later be verified by checking these files are gone. */
+  snapshot: BackupSnapshotEntry[];
 }
 
 /**
  * Age-out from the backup files on disk: the newest backup that
  * could contain the identifier ages out `AGE_OUT_DAYS` after it
  * was taken, under normal rotation. Assured only when backups are
- * demonstrably still running (newest < 48 h old); a stale newest
- * backup means rotation may have stalled, and the reply must say
- * so plainly instead of promising a date. No local backups means
- * nothing local to age out.
+ * demonstrably still running — the newest backup is < 48 h old
+ * AND, when a status directory is given, the backup job's own
+ * status record shows a recent successful run. A recent mtime
+ * alone cannot prove the job is running (a file can be recent
+ * because it was copied), and an unreadable inventory cannot prove
+ * anything at all: both make the date unassured instead of
+ * promised. No local backups means nothing local to age out.
  */
-export function computeAgeOut(backupDir: string, now: number): AgeOutInfo {
-  const backups = listBackups(backupDir);
-  if (backups.length === 0) {
-    return { ageOutAt: null, assured: true, newestBackupAt: null, backupCount: 0 };
+export function computeAgeOut(
+  backupDir: string,
+  now: number,
+  opts: { statusDir?: string } = {},
+): AgeOutInfo {
+  const inventory = listBackups(backupDir);
+  if (inventory.state === 'unknown') {
+    return {
+      ageOutAt: null,
+      assured: false,
+      newestBackupAt: null,
+      backupCount: 0,
+      inventory: 'unknown',
+      snapshot: [],
+    };
   }
-  const newest = backups[0];
+  if (inventory.backups.length === 0) {
+    return {
+      ageOutAt: null,
+      assured: true,
+      newestBackupAt: null,
+      backupCount: 0,
+      inventory: 'empty',
+      snapshot: [],
+    };
+  }
+  const newest = inventory.backups[0];
   if (newest === undefined) {
-    return { ageOutAt: null, assured: true, newestBackupAt: null, backupCount: 0 };
+    return {
+      ageOutAt: null,
+      assured: true,
+      newestBackupAt: null,
+      backupCount: 0,
+      inventory: 'empty',
+      snapshot: [],
+    };
+  }
+  const fresh = now - newest.mtime <= BACKUP_STALL_MS;
+  let jobHealthy = true;
+  if (opts.statusDir !== undefined) {
+    jobHealthy = readBackupJobHealth(opts.statusDir, now).healthy;
   }
   return {
     ageOutAt: newest.mtime + AGE_OUT_DAYS * 24 * 60 * 60 * 1000,
-    assured: now - newest.mtime <= BACKUP_STALL_MS,
+    assured: fresh && jobHealthy,
     newestBackupAt: newest.mtime,
-    backupCount: backups.length,
+    backupCount: inventory.backups.length,
+    inventory: 'ok',
+    snapshot: inventory.backups.map((backup) => ({ name: backup.name, mtime: backup.mtime })),
   };
+}
+
+/**
+ * Actual expiry verification (P1-R23, D-P1-53): have the backups
+ * recorded at purge time actually been removed? A date on a reply
+ * is a prediction; this is the check. `verified` when every
+ * recorded file is gone from the current inventory; `pending`
+ * with the files still present; `unknown` when the inventory
+ * cannot be read (never "verified" on an unreadable directory) or
+ * when no snapshot was recorded (pre-R23 entries) — an absence of
+ * evidence is not evidence of expiry.
+ */
+export function verifyBackupExpiry(
+  snapshot: BackupSnapshotEntry[] | undefined,
+  backupDir: string,
+): { state: 'verified' | 'pending' | 'unknown'; remaining: string[] } {
+  // No snapshot recorded at all (a pre-R23 entry): unknown — an
+  // absence of evidence is not evidence of expiry.
+  if (snapshot === undefined) {
+    return { state: 'unknown', remaining: [] };
+  }
+  // An empty snapshot WAS recorded: no backups existed at purge
+  // time, so there is nothing that could contain the identifier —
+  // expiry is vacuously verified.
+  if (snapshot.length === 0) {
+    return { state: 'verified', remaining: [] };
+  }
+  const inventory = listBackups(backupDir);
+  if (inventory.state === 'unknown') return { state: 'unknown', remaining: [] };
+  const present = new Set(inventory.backups.map((backup) => backup.name));
+  const remaining = snapshot.filter((entry) => present.has(entry.name)).map((entry) => entry.name);
+  return remaining.length === 0
+    ? { state: 'verified', remaining: [] }
+    : { state: 'pending', remaining };
 }
 
 /**
@@ -167,36 +308,34 @@ function digitSubstrings(run: string): string[] {
 /**
  * Candidate identifiers recoverable from the database: every value
  * in the identifier-bearing columns, plus every 16–20-digit
- * substring of every digit run in the JSON/text fields. This is
- * the set the restore re-application hashes against the tombstones.
- * It covers exactly the fields the verification search covers
- * (`audit_log.actor_id` + detail, `settings.updated_by` + value,
- * `schedule_instances.created_by` + note, outbox payloads).
+ * substring of every digit run in the JSON/text fields — exactly
+ * the fields in `PERSON_COVERAGE`, which is exactly the fields the
+ * verification search covers. This is the set the restore
+ * re-application hashes against the tombstones.
  */
 export function enumeratePersonCandidates(db: Database.Database): string[] {
   const candidates = new Set<string>();
-  const columns = db
-    .prepare(
-      `SELECT actor_id AS id FROM audit_log
-       UNION SELECT updated_by FROM settings
-       UNION SELECT created_by FROM schedule_instances`,
-    )
-    .all() as { id: string | null }[];
-  for (const row of columns) {
-    if (row.id !== null && IDENTIFIER_PATTERN.test(row.id)) candidates.add(row.id);
-  }
-  const texts = db
-    .prepare(
-      `SELECT detail AS text FROM audit_log
-       UNION ALL SELECT value FROM settings
-       UNION ALL SELECT note FROM schedule_instances WHERE note IS NOT NULL
-       UNION ALL SELECT payload FROM outbox_jobs`,
-    )
-    .all() as { text: string | null }[];
-  for (const row of texts) {
-    if (row.text === null) continue;
-    for (const run of row.text.match(/\d+/g) ?? []) {
-      for (const candidate of digitSubstrings(run)) candidates.add(candidate);
+  for (const coverage of PERSON_COVERAGE) {
+    const idSelects = coverage.idColumns.map(
+      (column) => `SELECT ${column} AS value FROM ${coverage.table}`,
+    );
+    if (idSelects.length > 0) {
+      const rows = db.prepare(idSelects.join(' UNION ')).all() as { value: string | null }[];
+      for (const row of rows) {
+        if (row.value !== null && IDENTIFIER_PATTERN.test(row.value)) candidates.add(row.value);
+      }
+    }
+    const textSelects = coverage.textColumns.map(
+      (column) => `SELECT ${column} AS value FROM ${coverage.table} WHERE ${column} IS NOT NULL`,
+    );
+    if (textSelects.length > 0) {
+      const rows = db.prepare(textSelects.join(' UNION ALL ')).all() as { value: string | null }[];
+      for (const row of rows) {
+        if (row.value === null) continue;
+        for (const run of row.value.match(/\d+/g) ?? []) {
+          for (const candidate of digitSubstrings(run)) candidates.add(candidate);
+        }
+      }
     }
   }
   return [...candidates];
@@ -207,6 +346,8 @@ export function enumeratePersonCandidates(db: Database.Database): string[] {
 export interface PurgePreview {
   hash: string;
   confirmCode: string;
+  /** When the issued code expires (epoch ms). The owner must execute within this window. */
+  confirmExpiresAt: number;
   counts: Record<string, number>;
   total: number;
   ageOut: AgeOutInfo;
@@ -225,6 +366,12 @@ export interface PurgeResult {
   remaining: Record<string, number>;
   ageOut: AgeOutInfo;
   error?: string;
+  /** Person purge only: true when the dashboard re-render job was
+   * enqueued after completion. False when it could not be — the
+   * live message still shows the pre-purge render until the next
+   * dispatch, and the reply must say so rather than imply the
+   * Discord-visible content is already scrubbed (P1-R22). */
+  dashboardRefreshQueued: boolean;
   /** Guild purge only: the live dashboard message could not be
    * deleted from Discord and needs manual deletion. */
   dashboardMessageManualDelete?: { channelId: string; messageId: string };
@@ -241,14 +388,19 @@ export interface PurgeServiceDeps {
   db: Database.Database;
   audit: AuditRepository;
   settings: SettingsRepository;
+  slots: ScheduleSlotsRepository;
   instances: ScheduleInstancesRepository;
   outbox: OutboxRepository;
   dashboardState: DashboardStateRepository;
   tombstones: TombstoneStore;
+  /** Single-use, time-bounded confirmation codes (P1-R24, D-P1-46). */
+  codes: ConfirmationCodeStore;
   logger: Logger;
   clock: Clock;
   /** Directory holding the backup files (BACKUP_DIR). */
   backupDir: string;
+  /** Directory holding `backup-status.json` (beside the database) — the backup job's own health record. Optional: without it the age-out assurance falls back to newest-backup mtime only. */
+  backupStatusDir?: string;
   guildId: string;
   /**
    * Serialize with dashboard dispatch (the dispatcher's executor).
@@ -281,6 +433,9 @@ const GUILD_TABLES = [
   'twitch_tokens',
 ] as const;
 
+/** The guild completion audit action: the one permitted anonymous completion record (P1-R24). */
+export const GUILD_PURGE_COMPLETED_ACTION = 'privacy.guild-purge.completed';
+
 /**
  * The purge service. All public entry points are async (command
  * purges serialize through the dispatcher executor); the internal
@@ -300,6 +455,45 @@ export class PurgeService {
     return identifier;
   }
 
+  private ageOutNow(now: number): AgeOutInfo {
+    return computeAgeOut(this.deps.backupDir, now, {
+      ...(this.deps.backupStatusDir === undefined ? {} : { statusDir: this.deps.backupStatusDir }),
+    });
+  }
+
+  // -- identity (P1-R20) ------------------------------------------
+
+  /**
+   * Resolve the stored entry for an identifier (P1-R20, D-P1-47):
+   * verify against ALL loaded keys, so an entry created under a
+   * retired key is found under its original hash. Returns undefined
+   * only when no stored entry verifies — which is ALSO the answer
+   * when the entry's key is gone. Callers must check
+   * `hasUnverifiableUnfinished()` before concluding "no entry":
+   * an unverifiable entry may be this identifier's, and starting a
+   * parallel purge would orphan it.
+   */
+  private resolvePersonEntry(identifier: string): TombstoneEntry | undefined {
+    return this.deps.tombstones.findEntryForIdentifier('person', identifier);
+  }
+
+  private resolveGuildEntry(): TombstoneEntry | undefined {
+    return this.deps.tombstones.findEntryForIdentifier('guild', this.deps.guildId);
+  }
+
+  /** Fail closed before starting a new purge while an unverifiable
+   * unfinished entry exists (P1-R20): its identity cannot be
+   * established, so a new entry for the same identifier would be a
+   * parallel deletion that strands the old one. The owner restores
+   * the retired key or acknowledges the loss explicitly. */
+  private assertNoUnverifiableUnfinished(): void {
+    if (this.deps.tombstones.hasUnverifiableUnfinished()) {
+      throw new TombstoneKeyError(
+        'Deletion is unavailable: a previous deletion record cannot be verified with the configured keys. Restore the retired key or acknowledge the loss explicitly (see docs/backup-and-restore.md).',
+      );
+    }
+  }
+
   // -- person purge -----------------------------------------------
 
   /** Verification search (R2-006): rows naming the identifier anywhere, per table. Zero everywhere is the only pass. */
@@ -309,18 +503,42 @@ export class PurgeService {
       auditScrubbed: 0,
       settingsAnonymized: this.deps.settings.countNaming(identifier),
       settingsScrubbed: 0,
+      slotsScrubbed: this.deps.slots.countNaming(identifier),
       instancesAnonymized: this.deps.instances.countNaming(identifier),
       instancesScrubbed: 0,
+      streamsScrubbed: this.countStreamTitlesNaming(identifier),
+      categoriesScrubbed: this.countCategoryNamesNaming(identifier),
       outboxCancelled: 0,
       outboxScrubbed: this.deps.outbox.countNaming(identifier),
     };
+  }
+
+  /** Stream titles naming the identifier (P1-R22): streams have no repository — direct SQL, the same cross-table maintenance pattern as the guild deletes. */
+  private countStreamTitlesNaming(identifier: string): number {
+    const row = this.deps.db
+      .prepare('SELECT COUNT(*) AS n FROM streams WHERE title LIKE ? ESCAPE ?')
+      .get(`%${escapeLike(identifier)}%`, '\\') as { n: number };
+    return row.n;
+  }
+
+  /** Category-history names naming the identifier (P1-R22). */
+  private countCategoryNamesNaming(identifier: string): number {
+    const row = this.deps.db
+      .prepare(
+        'SELECT COUNT(*) AS n FROM stream_category_history WHERE category_name LIKE ? ESCAPE ?',
+      )
+      .get(`%${escapeLike(identifier)}%`, '\\') as { n: number };
+    return row.n;
   }
 
   private personTotal(counts: PersonPurgeCounts): number {
     return (
       counts.auditAnonymized +
       counts.settingsAnonymized +
+      counts.slotsScrubbed +
       counts.instancesAnonymized +
+      counts.streamsScrubbed +
+      counts.categoriesScrubbed +
       counts.outboxScrubbed
     );
   }
@@ -330,21 +548,30 @@ export class PurgeService {
    * the counts — before anything is written. A completed entry
    * previews as already-completed (re-running the command confirms
    * instead of re-purging); an unfinished entry previews as
-   * resumable. Throws `TombstoneKeyError` when no usable key is
+   * resumable. The code is single-use and expires 15 minutes after
+   * issue (P1-R24, D-P1-46) — a re-preview invalidates the earlier
+   * code. Throws `TombstoneKeyError` when no usable key is
    * configured — the command fails closed before any preview is
    * shown.
    */
   previewPerson(identifier: string): PurgePreview {
     const id = this.validateIdentifier(identifier);
-    const { hash } = this.deps.tombstones.computeHash('person', id);
-    const entry = this.deps.tombstones.getEntry(hash);
+    const now = this.deps.clock.now();
+    const existing = this.resolvePersonEntry(id);
+    const { hash } =
+      existing !== undefined
+        ? { hash: existing.hash }
+        : this.deps.tombstones.computeHash('person', id);
+    const entry = existing ?? this.deps.tombstones.getEntry(hash);
     const counts = this.verifyPerson(id);
+    const issued = this.deps.codes.issue(hash, 'person', now);
     return {
       hash,
-      confirmCode: hash.slice(0, 8),
+      confirmCode: issued.code,
+      confirmExpiresAt: issued.expiresAt,
       counts: { ...counts },
       total: this.personTotal(counts),
-      ageOut: computeAgeOut(this.deps.backupDir, this.deps.clock.now()),
+      ageOut: this.ageOutNow(now),
       alreadyCompleted: entry?.status === 'completed' && this.personTotal(counts) === 0,
       resumable: entry !== undefined && entry.status !== 'completed',
     };
@@ -352,9 +579,11 @@ export class PurgeService {
 
   /**
    * Execute a person purge (owner-only, confirmed). The
-   * confirmation code must equal the first 8 hex of the tombstone
-   * hash — a typo guard bound to the target. Runs through the
-   * dispatcher's executor so no dispatch is in flight.
+   * confirmation code must be the live, unused, unexpired code
+   * issued for this tombstone hash (P1-R24, D-P1-46) — a code from
+   * another preview, an expired code, or a reused code is refused.
+   * Runs through the dispatcher's executor so no dispatch is in
+   * flight.
    */
   async executePerson(
     identifier: string,
@@ -362,10 +591,15 @@ export class PurgeService {
     actorId: string,
   ): Promise<PurgeResult> {
     const id = this.validateIdentifier(identifier);
-    const { hash } = this.deps.tombstones.computeHash('person', id);
-    if (confirmCode !== hash.slice(0, 8)) {
+    const now = this.deps.clock.now();
+    const existing = this.resolvePersonEntry(id);
+    const { hash } =
+      existing !== undefined
+        ? { hash: existing.hash }
+        : this.deps.tombstones.computeHash('person', id);
+    if (!this.deps.codes.consume(hash, confirmCode, now)) {
       throw new ValidationError(
-        'Confirmation does not match this deletion. Re-run the preview and copy the code it shows.',
+        'Confirmation does not match this deletion, or it has expired or already been used. Re-run the preview for a fresh code.',
       );
     }
     return this.deps.runExclusive(() => Promise.resolve(this.executePersonInternal(id, actorId)));
@@ -378,12 +612,20 @@ export class PurgeService {
    * Idempotent: a completed entry with a zero verification returns
    * already-completed; a completed entry with a non-zero
    * verification (data came back via restore) re-opens and re-runs.
+   * Identity is preserved across key rotation: the entry is
+   * resolved by verification against any loaded key, never by
+   * recomputing under the current key (P1-R20).
    */
   executePersonInternal(identifier: string, actorId: string): PurgeResult {
     const now = this.deps.clock.now();
-    const { hash, keyVersion } = this.deps.tombstones.computeHash('person', identifier);
-    const ageOut = computeAgeOut(this.deps.backupDir, now);
-    let entry = this.deps.tombstones.getEntry(hash);
+    this.assertNoUnverifiableUnfinished();
+    const existing = this.resolvePersonEntry(identifier);
+    const { hash, keyVersion } =
+      existing !== undefined
+        ? { hash: existing.hash, keyVersion: existing.keyVersion }
+        : this.deps.tombstones.computeHash('person', identifier);
+    let ageOut = this.ageOutNow(now);
+    let entry = existing ?? this.deps.tombstones.getEntry(hash);
     const preCounts = this.verifyPerson(identifier);
     if (entry?.status === 'completed' && this.personTotal(preCounts) === 0) {
       return {
@@ -393,6 +635,7 @@ export class PurgeService {
         counts: { ...EMPTY_PERSON_COUNTS },
         remaining: { ...EMPTY_PERSON_COUNTS },
         ageOut,
+        dashboardRefreshQueued: false,
       };
     }
     if (entry === undefined) {
@@ -427,6 +670,28 @@ export class PurgeService {
         updatedAt: this.deps.clock.now(),
       });
     };
+    const failed = (reason: string, remaining: PersonPurgeCounts): PurgeResult => {
+      this.deps.tombstones.updateEntry(hash, {
+        status: 'failed',
+        error: reason,
+        counts: { ...counts },
+        updatedAt: this.deps.clock.now(),
+      });
+      this.deps.logger.error(
+        { tombstoneHash: hash, error: reason },
+        'person purge failed partway; entry left resumable',
+      );
+      return {
+        hash,
+        completed: false,
+        alreadyCompleted: false,
+        counts: { ...counts },
+        remaining: { ...remaining },
+        ageOut,
+        error: reason,
+        dashboardRefreshQueued: false,
+      };
+    };
 
     try {
       // Step 1 — audit: anonymize attribution, scrub detail JSON.
@@ -445,15 +710,40 @@ export class PurgeService {
       })();
       recordStep('settings', settingsCounts);
 
-      // Step 3 — instances: anonymize created_by, scrub notes.
+      // Step 3 — templates: scrub rendered title/category (P1-R22).
+      const slotCounts = this.deps.db.transaction(() => {
+        const scrubbed = this.deps.slots.scrubContent(identifier, this.deps.clock.now());
+        return { slotsScrubbed: scrubbed };
+      })();
+      recordStep('slots', slotCounts);
+
+      // Step 4 — instances: anonymize created_by, scrub notes and rendered titles/categories.
       const instanceCounts = this.deps.db.transaction(() => {
         const anonymized = this.deps.instances.anonymizeCreatedBy(identifier);
-        const scrubbed = this.deps.instances.scrubNotes(identifier, this.deps.clock.now());
-        return { instancesAnonymized: anonymized, instancesScrubbed: scrubbed };
+        const notesScrubbed = this.deps.instances.scrubNotes(identifier, this.deps.clock.now());
+        const titlesScrubbed = this.deps.instances.scrubTitles(identifier, this.deps.clock.now());
+        return {
+          instancesAnonymized: anonymized,
+          instancesScrubbed: notesScrubbed + titlesScrubbed,
+        };
       })();
       recordStep('instances', instanceCounts);
 
-      // Step 4 — outbox: person-only jobs cancelled, shared jobs scrubbed.
+      // Step 5 — streams + category history: scrub rendered titles/names (P1-R22, direct SQL — no repositories).
+      const streamCounts = this.deps.db.transaction(() => {
+        const streamsScrubbed = this.deps.db
+          .prepare('UPDATE streams SET title = REPLACE(title, ?, ?) WHERE title LIKE ? ESCAPE ?')
+          .run(identifier, ANONYMIZED_ACTOR, `%${escapeLike(identifier)}%`, '\\').changes;
+        const categoriesScrubbed = this.deps.db
+          .prepare(
+            'UPDATE stream_category_history SET category_name = REPLACE(category_name, ?, ?) WHERE category_name LIKE ? ESCAPE ?',
+          )
+          .run(identifier, ANONYMIZED_ACTOR, `%${escapeLike(identifier)}%`, '\\').changes;
+        return { streamsScrubbed, categoriesScrubbed };
+      })();
+      recordStep('streams', streamCounts);
+
+      // Step 6 — outbox: person-only jobs cancelled, shared jobs scrubbed.
       const outboxCounts = this.deps.db.transaction(() => {
         let cancelled = 0;
         let scrubbed = 0;
@@ -487,61 +777,52 @@ export class PurgeService {
       recordStep('outbox', outboxCounts);
     } catch (error) {
       const reason = error instanceof AppError ? error.code : 'PURGE_FAILED';
-      this.deps.tombstones.updateEntry(hash, {
-        status: 'failed',
-        error: reason,
-        counts: { ...counts },
-        updatedAt: this.deps.clock.now(),
-      });
-      this.deps.logger.error(
-        { tombstoneHash: hash, error: reason },
-        'person purge failed partway; entry left resumable',
-      );
-      const remaining = this.verifyPerson(identifier);
-      return {
-        hash,
-        completed: false,
-        alreadyCompleted: false,
-        counts: { ...counts },
-        remaining: { ...remaining },
-        ageOut,
-        error: reason,
-      };
+      return failed(reason, this.verifyPerson(identifier));
     }
 
-    // Step 5 — verification: zero everywhere, or not complete.
+    // Verification, then the completion audit, then verification
+    // AGAIN (P1-R22): the second check covers the audit row itself,
+    // so a completion record can never reintroduce the target after
+    // the zero check. Only when both pass is the entry completed.
     const remaining = this.verifyPerson(identifier);
     if (this.personTotal(remaining) !== 0) {
-      this.deps.tombstones.updateEntry(hash, {
-        status: 'failed',
-        error: 'verification-nonzero',
-        counts: { ...counts },
-        updatedAt: this.deps.clock.now(),
-      });
-      this.deps.logger.error(
-        { tombstoneHash: hash, remaining },
-        'person purge verification returned non-zero; entry left resumable',
-      );
-      return {
-        hash,
-        completed: false,
-        alreadyCompleted: false,
-        counts: { ...counts },
-        remaining: { ...remaining },
-        ageOut,
-        error: 'verification-nonzero',
-      };
+      return failed('verification-nonzero', remaining);
+    }
+    const auditRowId = this.writeCompletionAudit(
+      hash,
+      'person',
+      actorId,
+      identifier,
+      { ...counts },
+      ageOut,
+      now,
+    );
+    const remainingAfterAudit = this.verifyPerson(identifier);
+    if (this.personTotal(remainingAfterAudit) !== 0) {
+      // The completion record itself named the target: remove it
+      // (it must never exist for an incomplete purge) and fail.
+      this.deps.db.prepare('DELETE FROM audit_log WHERE id = ?').run(auditRowId);
+      return failed('verification-nonzero', remainingAfterAudit);
     }
 
-    this.completeEntry(hash, 'person', actorId, { ...counts }, ageOut, now);
+    // Fresh age-out + backup snapshot at completion (P1-R23): the
+    // snapshot is the list of backups that could contain the
+    // identifier, so actual expiry can later be verified by
+    // checking these files are gone.
+    ageOut = this.ageOutNow(this.deps.clock.now());
+    this.markEntryCompleted(hash, { ...counts }, ageOut, this.deps.clock.now());
     // Re-render the live dashboard from scrubbed state: the old
     // message still shows the pre-purge render until an edit lands.
     // Best effort — a missed enqueue is covered by the 5-min tick
-    // re-checking, and the purge itself is already complete.
+    // re-checking, and the purge itself is already complete. The
+    // reply must say whether the refresh was queued, not imply the
+    // Discord-visible content is already scrubbed (P1-R22).
+    let refreshQueued = false;
     try {
       this.deps.db.transaction(() => {
         this.deps.outbox.enqueueDashboardEdit(this.deps.guildId, 'privacy-purge');
       })();
+      refreshQueued = true;
     } catch (error) {
       this.deps.logger.warn(
         { tombstoneHash: hash, error: error instanceof Error ? error.message : 'unknown' },
@@ -555,48 +836,69 @@ export class PurgeService {
       counts: { ...counts },
       remaining: { ...EMPTY_PERSON_COUNTS },
       ageOut,
+      dashboardRefreshQueued: refreshQueued,
     };
   }
 
   /**
-   * Mark an entry completed: the completion audit entry first
-   * (hash only — deduped by hash, so a resumed purge does not
-   * write it twice), then the entry itself. The audit entry is
-   * written before the mark so a crash between the two still
-   * leaves the completion recorded; the entry is the gate, and a
-   * resume re-checks the audit before writing again.
+   * Write the completion audit entry (hash only — deduped by hash,
+   * so a resumed purge does not write it twice) and return its row
+   * id. The actor is anonymized when the actor IS the target (a
+   * self-purge would otherwise reintroduce the identifier in the
+   * actor column); a guild purge is always `system` (P1-R24: the
+   * one permitted anonymous completion record). The detail carries
+   * the hash and counts only — never the raw identifier.
    */
-  private completeEntry(
+  private writeCompletionAudit(
     hash: string,
     kind: TombstoneKind,
     actorId: string,
+    identifier: string | null,
+    counts: Record<string, number>,
+    ageOut: AgeOutInfo,
+    now: number,
+  ): number {
+    const existing = this.deps.db
+      .prepare('SELECT id FROM audit_log WHERE detail LIKE ? ESCAPE ? ORDER BY id LIMIT 1')
+      .get(`%${escapeLike(hash)}%`, '\\') as { id: number } | undefined;
+    if (existing !== undefined) return existing.id;
+    const actor =
+      kind === 'guild'
+        ? 'system'
+        : identifier !== null && actorId === identifier
+          ? ANONYMIZED_ACTOR
+          : actorId;
+    return this.deps.audit.record({
+      actorId: actor,
+      action: kind === 'person' ? 'privacy.purge.completed' : GUILD_PURGE_COMPLETED_ACTION,
+      detail: {
+        tombstoneHash: hash,
+        counts,
+        ageOutAt: ageOut.ageOutAt === null ? null : new Date(ageOut.ageOutAt).toISOString(),
+        ageOutAssured: ageOut.assured,
+        at: new Date(now).toISOString(),
+      },
+    });
+  }
+
+  /** Mark an entry completed and record the backup snapshot + age-out. The audit entry is written first (see `writeCompletionAudit`); the entry is the gate, and a resume re-checks the audit before writing again. */
+  private markEntryCompleted(
+    hash: string,
     counts: Record<string, number>,
     ageOut: AgeOutInfo,
     now: number,
   ): void {
-    if (this.deps.audit.countNaming(hash) === 0) {
-      this.deps.audit.record({
-        actorId,
-        action: kind === 'person' ? 'privacy.purge.completed' : 'privacy.guild-purge.completed',
-        detail: {
-          tombstoneHash: hash,
-          counts,
-          ageOutAt: ageOut.ageOutAt === null ? null : new Date(ageOut.ageOutAt).toISOString(),
-          ageOutAssured: ageOut.assured,
-          at: new Date(now).toISOString(),
-        },
-      });
-    }
     const patch: Partial<TombstoneEntry> = {
       status: 'completed',
       completedAt: now,
       ageOutAssured: ageOut.assured,
       counts: { ...counts },
       updatedAt: now,
+      backupsAtPurge: ageOut.snapshot.map((snapshot) => ({ ...snapshot })),
     };
     if (ageOut.ageOutAt !== null) patch.ageOutAt = ageOut.ageOutAt;
     this.deps.tombstones.updateEntry(hash, patch);
-    this.deps.logger.info({ tombstoneHash: hash, kind, counts }, 'purge completed and verified');
+    this.deps.logger.info({ tombstoneHash: hash, counts }, 'purge completed and verified');
   }
 
   // -- guild purge --------------------------------------------------
@@ -618,25 +920,92 @@ export class PurgeService {
   }
 
   /**
+   * Row counts excluding the permitted anonymous completion record
+   * (P1-R24): after a guild purge, exactly one audit row remains —
+   * the completion record. A re-run must see "nothing left to
+   * delete" instead of "one row left", or the purge could never
+   * report already-completed. The completion record is identified
+   * by its action + the tombstone hash in its detail.
+   */
+  private countGuildRowsExcludingCompletion(hash: string): Record<string, number> {
+    const counts = this.countGuildRows();
+    const completionRows = this.deps.db
+      .prepare(`SELECT COUNT(*) AS n FROM audit_log WHERE action = ? AND detail LIKE ? ESCAPE ?`)
+      .get(GUILD_PURGE_COMPLETED_ACTION, `%${escapeLike(hash)}%`, '\\') as { n: number };
+    counts['audit_log'] = Math.max(0, (counts['audit_log'] ?? 0) - completionRows.n);
+    return counts;
+  }
+
+  /**
+   * Verify a guild purge AFTER the completion audit is written
+   * (P1-R24): every table empty except `audit_log`, which holds
+   * exactly one row — the anonymous completion record for this
+   * hash. Any other state means the purge did not complete.
+   */
+  private verifyGuildCompletion(hash: string): boolean {
+    const counts = this.countGuildRows();
+    for (const [table, n] of Object.entries(counts)) {
+      if (table === 'audit_log') {
+        if (n !== 1) return false;
+      } else if (n !== 0) {
+        return false;
+      }
+    }
+    const row = this.deps.db.prepare('SELECT action, detail FROM audit_log LIMIT 1').get() as
+      | { action: string; detail: string }
+      | undefined;
+    if (row === undefined || row.action !== GUILD_PURGE_COMPLETED_ACTION) return false;
+    try {
+      const detail = JSON.parse(row.detail) as { tombstoneHash?: unknown };
+      return detail.tombstoneHash === hash;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether the guild purge gate is on. The command handler checks
+   * this directly on the execute path so it does not have to
+   * preview (and thereby re-issue the single-use confirmation
+   * code) before executing (P1-R24, D-P1-46).
+   */
+  guildPurgeEnabled(): boolean {
+    return this.deps.isGuildPurgeEnabled();
+  }
+
+  /**
    * Preview a guild purge. Returns `enabled: false` when the
    * `guild_purge_enabled` setting is not true — the command then
    * refuses without showing counts. A completed entry previews as
-   * already-completed; an unfinished entry as resumable.
+   * already-completed (the only remaining row is the anonymous
+   * completion record); an unfinished entry as resumable.
    */
   previewGuild(): PurgePreview & { enabled: boolean } {
     const enabled = this.deps.isGuildPurgeEnabled();
-    const { hash } = this.deps.tombstones.computeHash('guild', this.deps.guildId);
-    const entry = this.deps.tombstones.getEntry(hash);
+    const now = this.deps.clock.now();
+    const existing = this.resolveGuildEntry();
+    const { hash } =
+      existing !== undefined
+        ? { hash: existing.hash }
+        : this.deps.tombstones.computeHash('guild', this.deps.guildId);
+    const entry = existing ?? this.deps.tombstones.getEntry(hash);
     const counts = this.countGuildRows();
-    const ageOut = computeAgeOut(this.deps.backupDir, this.deps.clock.now());
+    const ageOut = this.ageOutNow(now);
+    // No code is issued while the gate is off: issuing one would
+    // invalidate a live code from an earlier enabled preview, and
+    // the disabled preview never shows a code anyway.
+    const issued = enabled ? this.deps.codes.issue(hash, 'guild', now) : null;
     return {
       enabled,
       hash,
-      confirmCode: hash.slice(0, 8),
+      confirmCode: issued?.code ?? '',
+      confirmExpiresAt: issued?.expiresAt ?? now,
       counts,
       total: this.guildTotal(counts),
       ageOut,
-      alreadyCompleted: entry?.status === 'completed' && this.guildTotal(counts) === 0,
+      alreadyCompleted:
+        entry?.status === 'completed' &&
+        this.guildTotal(this.countGuildRowsExcludingCompletion(hash)) === 0,
       resumable: entry !== undefined && entry.status !== 'completed',
     };
   }
@@ -652,7 +1021,12 @@ export class PurgeService {
    * reply says so. The live Discord dashboard message is deleted
    * best-effort first (it contains no identifiers by design, but a
    * stale render is still the guild's data); when that fails or is
-   * unwired, the reply lists it for manual deletion.
+   * unwired, the location is persisted on the entry and the reply
+   * lists it for manual deletion. Re-running a completed guild
+   * purge is idempotent: when the only remaining row is the
+   * anonymous completion record, it reports already-completed
+   * (P1-R24). A restore re-purges the guild rows (the tombstone
+   * persists); the completion record is re-written exactly once.
    */
   async executeGuild(confirmCode: string, actorId: string): Promise<PurgeResult> {
     if (!this.deps.isGuildPurgeEnabled()) {
@@ -660,10 +1034,15 @@ export class PurgeService {
         'Guild purge is disabled. An owner must set guild_purge_enabled to true first.',
       );
     }
-    const { hash } = this.deps.tombstones.computeHash('guild', this.deps.guildId);
-    if (confirmCode !== hash.slice(0, 8)) {
+    const now = this.deps.clock.now();
+    const existing = this.resolveGuildEntry();
+    const { hash } =
+      existing !== undefined
+        ? { hash: existing.hash }
+        : this.deps.tombstones.computeHash('guild', this.deps.guildId);
+    if (!this.deps.codes.consume(hash, confirmCode, now)) {
       throw new ValidationError(
-        'Confirmation does not match this deletion. Re-run the preview and copy the code it shows.',
+        'Confirmation does not match this deletion, or it has expired or already been used. Re-run the preview for a fresh code.',
       );
     }
     return this.deps.runExclusive(() => this.executeGuildInternal(actorId));
@@ -671,11 +1050,30 @@ export class PurgeService {
 
   private async executeGuildInternal(actorId: string): Promise<PurgeResult> {
     const now = this.deps.clock.now();
-    const { hash, keyVersion } = this.deps.tombstones.computeHash('guild', this.deps.guildId);
-    const ageOut = computeAgeOut(this.deps.backupDir, now);
-    const preCounts = this.countGuildRows();
-    let entry = this.deps.tombstones.getEntry(hash);
+    this.assertNoUnverifiableUnfinished();
+    const existing = this.resolveGuildEntry();
+    const { hash, keyVersion } =
+      existing !== undefined
+        ? { hash: existing.hash, keyVersion: existing.keyVersion }
+        : this.deps.tombstones.computeHash('guild', this.deps.guildId);
+    let ageOut = this.ageOutNow(now);
+    const preCounts = this.countGuildRowsExcludingCompletion(hash);
+    let entry = existing ?? this.deps.tombstones.getEntry(hash);
     if (entry?.status === 'completed' && this.guildTotal(preCounts) === 0) {
+      // An outstanding manual delete is retried even on the
+      // already-completed path (P1-R22, D-P1-52): the purge is done
+      // except for the Discord-visible message, and the entry is
+      // the only record of where it is. A failed retry keeps the
+      // location and reports it again — the reply must not claim
+      // the message is gone when it is not.
+      let manualDelete = entry.manualDelete === undefined ? undefined : { ...entry.manualDelete };
+      if (manualDelete !== undefined) {
+        const deleted = await this.tryDeleteDashboardMessage(manualDelete);
+        if (deleted) {
+          this.deps.tombstones.updateEntry(hash, { manualDelete: undefined, updatedAt: now });
+          manualDelete = undefined;
+        }
+      }
       return {
         hash,
         completed: true,
@@ -683,6 +1081,8 @@ export class PurgeService {
         counts: {},
         remaining: {},
         ageOut,
+        dashboardRefreshQueued: false,
+        ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
       };
     }
     if (entry === undefined) {
@@ -715,29 +1115,67 @@ export class PurgeService {
         updatedAt: this.deps.clock.now(),
       });
     };
+    const failed = (reason: string, remaining: Record<string, number>): PurgeResult => {
+      this.deps.tombstones.updateEntry(hash, {
+        status: 'failed',
+        error: reason,
+        counts: { ...counts },
+        updatedAt: this.deps.clock.now(),
+      });
+      this.deps.logger.error(
+        { tombstoneHash: hash, error: reason },
+        'guild purge failed partway; entry left resumable',
+      );
+      return {
+        hash,
+        completed: false,
+        alreadyCompleted: false,
+        counts: { ...counts },
+        remaining,
+        ageOut,
+        error: reason,
+        dashboardRefreshQueued: false,
+        ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
+      };
+    };
 
     // Step 0 — live dashboard message, best effort, BEFORE the
     // state row is deleted (the row holds the channel/message IDs).
-    // The location is recorded on the entry so a resume can retry
-    // the delete even after the row is gone.
-    let manualDelete: { channelId: string; messageId: string } | undefined;
-    const state = this.deps.dashboardState.get(this.deps.guildId);
-    if (state !== undefined && state.channel_id !== null && state.message_id !== null) {
-      const channelId = state.channel_id;
-      const messageId = state.message_id;
-      let deleted = false;
-      if (this.deps.deleteDashboardMessage !== undefined) {
-        try {
-          deleted = await this.deps.deleteDashboardMessage(channelId, messageId);
-        } catch {
-          deleted = false;
-        }
+    // An outstanding location from an earlier attempt (persisted on
+    // the entry, P1-R22/D-P1-52) is retried first — the state row is
+    // already gone by then, so the entry is the only record of it.
+    let manualDelete: { channelId: string; messageId: string } | undefined =
+      entry.manualDelete === undefined ? undefined : { ...entry.manualDelete };
+    if (manualDelete !== undefined) {
+      const deleted = await this.tryDeleteDashboardMessage(manualDelete);
+      if (deleted) {
+        manualDelete = undefined;
+        this.deps.tombstones.updateEntry(hash, { manualDelete: undefined, updatedAt: now });
+        recordStep('dashboard-message-retry', { deleted: 1, manualDelete: 0 });
+      } else {
+        recordStep('dashboard-message-retry', { deleted: 0, manualDelete: 1 });
       }
-      if (!deleted) manualDelete = { channelId, messageId };
-      recordStep('dashboard-message', {
-        deleted: deleted ? 1 : 0,
-        manualDelete: deleted ? 0 : 1,
-      });
+    } else {
+      const state = this.deps.dashboardState.get(this.deps.guildId);
+      if (state !== undefined && state.channel_id !== null && state.message_id !== null) {
+        const channelId = state.channel_id;
+        const messageId = state.message_id;
+        const deleted = await this.tryDeleteDashboardMessage({ channelId, messageId });
+        if (!deleted) {
+          manualDelete = { channelId, messageId };
+          // Persist the location durably on the entry (P1-R22): the
+          // step-0 comment used to claim this without doing it, and
+          // a crash then lost the location. A resume retries it.
+          this.deps.tombstones.updateEntry(hash, {
+            manualDelete: { ...manualDelete },
+            updatedAt: now,
+          });
+        }
+        recordStep('dashboard-message', {
+          deleted: deleted ? 1 : 0,
+          manualDelete: deleted ? 0 : 1,
+        });
+      }
     }
 
     try {
@@ -761,54 +1199,33 @@ export class PurgeService {
       }
     } catch (error) {
       const reason = error instanceof AppError ? error.code : 'PURGE_FAILED';
-      this.deps.tombstones.updateEntry(hash, {
-        status: 'failed',
-        error: reason,
-        counts: { ...counts },
-        updatedAt: this.deps.clock.now(),
-      });
-      this.deps.logger.error(
-        { tombstoneHash: hash, error: reason },
-        'guild purge failed partway; entry left resumable',
-      );
-      const remaining = this.countGuildRows();
-      return {
-        hash,
-        completed: false,
-        alreadyCompleted: false,
-        counts: { ...counts },
-        remaining,
-        ageOut,
-        error: reason,
-        ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
-      };
+      return failed(reason, this.countGuildRows());
     }
 
     const remaining = this.countGuildRows();
     if (this.guildTotal(remaining) !== 0) {
-      this.deps.tombstones.updateEntry(hash, {
-        status: 'failed',
-        error: 'verification-nonzero',
-        counts: { ...counts },
-        updatedAt: this.deps.clock.now(),
-      });
-      this.deps.logger.error(
-        { tombstoneHash: hash, remaining },
-        'guild purge verification returned non-zero; entry left resumable',
-      );
-      return {
-        hash,
-        completed: false,
-        alreadyCompleted: false,
-        counts: { ...counts },
-        remaining,
-        ageOut,
-        error: 'verification-nonzero',
-        ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
-      };
+      return failed('verification-nonzero', remaining);
     }
 
-    this.completeEntry(hash, 'guild', actorId, { ...counts }, ageOut, now);
+    // Completion audit (anonymous, exactly one — P1-R24), then
+    // verification AFTER it: the final state must be every table
+    // empty except the single anonymous completion record.
+    const auditRowId = this.writeCompletionAudit(
+      hash,
+      'guild',
+      actorId,
+      null,
+      { ...counts },
+      ageOut,
+      now,
+    );
+    if (!this.verifyGuildCompletion(hash)) {
+      this.deps.db.prepare('DELETE FROM audit_log WHERE id = ?').run(auditRowId);
+      return failed('verification-nonzero', this.countGuildRows());
+    }
+
+    ageOut = this.ageOutNow(this.deps.clock.now());
+    this.markEntryCompleted(hash, { ...counts }, ageOut, this.deps.clock.now());
     const result: PurgeResult = {
       hash,
       completed: true,
@@ -816,9 +1233,23 @@ export class PurgeService {
       counts: { ...counts },
       remaining: {},
       ageOut,
+      dashboardRefreshQueued: false,
     };
     if (manualDelete !== undefined) result.dashboardMessageManualDelete = manualDelete;
     return result;
+  }
+
+  /** Best-effort live dashboard delete (guild purge). True when deleted or already gone; false on any other Discord error or when unwired. Never throws. */
+  private async tryDeleteDashboardMessage(location: {
+    channelId: string;
+    messageId: string;
+  }): Promise<boolean> {
+    if (this.deps.deleteDashboardMessage === undefined) return false;
+    try {
+      return await this.deps.deleteDashboardMessage(location.channelId, location.messageId);
+    } catch {
+      return false;
+    }
   }
 
   // -- resume + restore re-application ------------------------------
@@ -828,8 +1259,10 @@ export class PurgeService {
    * resumed by enumerating candidates from the current database
    * and re-running the purge for the one matching the hash; when
    * no candidate matches, the enumeration proves nothing is left
-   * to purge (it covers exactly the verification fields), so the
-   * entry is completed with a `resume-no-candidate` step. Guild
+   * to purge (it covers exactly the verification fields) — BUT
+   * only when the entry IS verifiable (P1-R20): an unverifiable
+   * entry can match no candidate simply because its key is gone,
+   * and completing it on that basis would be a lie. Guild
    * entries re-run against the configured guild ID. Failures are
    * collected per entry — one stuck purge never blocks the others
    * — and the caller decides what a failure means (startup resume
@@ -842,8 +1275,11 @@ export class PurgeService {
     for (const entry of this.deps.tombstones.listUnfinished()) {
       try {
         if (entry.kind === 'guild') {
-          const { hash } = this.deps.tombstones.computeHash('guild', this.deps.guildId);
-          if (hash !== entry.hash) {
+          if (!this.deps.tombstones.isVerifiable(entry)) {
+            outcome.failed.push({ hash: entry.hash, error: 'tombstone-key-unavailable' });
+            continue;
+          }
+          if (!this.deps.tombstones.verifyCandidate('guild', this.deps.guildId, entry)) {
             // The guild entry belongs to a different guild ID than
             // the one configured (the bot moved guilds): nothing to
             // resume against, and completing it would be a lie.
@@ -854,6 +1290,12 @@ export class PurgeService {
           const result = await this.executeGuildInternal('system');
           if (result.completed) outcome.completed += 1;
           else outcome.failed.push({ hash: entry.hash, error: result.error ?? 'PURGE_FAILED' });
+          continue;
+        }
+        if (!this.deps.tombstones.isVerifiable(entry)) {
+          // A missing key is not "no candidate": the identifier
+          // cannot be recovered, so the entry cannot be completed.
+          outcome.failed.push({ hash: entry.hash, error: 'tombstone-key-unavailable' });
           continue;
         }
         const candidates = enumeratePersonCandidates(this.deps.db);
@@ -868,16 +1310,20 @@ export class PurgeService {
         if (matched === undefined) {
           // Nothing left to purge: complete the entry. The audit
           // completion entry is deduped by hash, so a purge that
-          // crashed after writing it does not write it twice.
-          const ageOut = computeAgeOut(this.deps.backupDir, this.deps.clock.now());
-          this.completeEntry(
+          // crashed after writing it does not write it twice. The
+          // entry is verifiable (checked above), so "no candidate"
+          // is a proof, not an assumption.
+          const ageOut = this.ageOutNow(this.deps.clock.now());
+          this.writeCompletionAudit(
             entry.hash,
             'person',
             'system',
+            null,
             { ...entry.counts },
             ageOut,
             this.deps.clock.now(),
           );
+          this.markEntryCompleted(entry.hash, { ...entry.counts }, ageOut, this.deps.clock.now());
           this.deps.tombstones.updateEntry(entry.hash, {
             steps: [{ name: 'resume-no-candidate', at: this.deps.clock.now(), counts: {} }],
             updatedAt: this.deps.clock.now(),
@@ -903,22 +1349,45 @@ export class PurgeService {
 
   /**
    * Re-apply tombstones after a database restore (P1-25). The
-   * restore marker must stand (checked by the caller). Resumes
-   * unfinished entries, then re-runs every COMPLETED person entry
-   * whose identifier is recoverable from the restored database
-   * (data came back with the restore) and every completed guild
-   * entry. The caller clears the marker only when this returns
-   * with no failures — publishing stays refused while it stands.
+   * restore marker must stand (checked by the caller). Fails fast
+   * while ANY entry is unverifiable (P1-R20): the marker must not
+   * clear while a deletion cannot be proven, because a restore
+   * could have brought back data the bot can no longer detect.
+   * Otherwise resumes unfinished entries, then re-runs every
+   * COMPLETED person entry whose identifier is recoverable from
+   * the restored database (data came back with the restore) and
+   * every completed guild entry. The caller clears the marker only
+   * when this returns with no failures — publishing stays refused
+   * while it stands.
    */
   async reapplyAfterRestore(): Promise<ResumeOutcome> {
+    const unverifiable = this.deps.tombstones.listUnverifiable();
+    if (unverifiable.length > 0) {
+      return {
+        resumed: 0,
+        completed: 0,
+        failed: unverifiable.map((entry) => ({
+          hash: entry.hash,
+          error: 'tombstone-key-unavailable',
+        })),
+      };
+    }
     const outcome = await this.resumeUnfinished();
     for (const entry of this.deps.tombstones.listEntries()) {
       if (entry.status !== 'completed') continue;
       try {
         if (entry.kind === 'guild') {
-          const { hash } = this.deps.tombstones.computeHash('guild', this.deps.guildId);
-          if (hash !== entry.hash) continue;
-          if (this.guildTotal(this.countGuildRows()) === 0) continue;
+          if (!this.deps.tombstones.verifyCandidate('guild', this.deps.guildId, entry)) continue;
+          // A completed entry with no rows left is done — unless a
+          // manual Discord delete is still outstanding (P1-R22,
+          // D-P1-52): the re-purge retries it even when the data is
+          // already gone.
+          if (
+            this.guildTotal(this.countGuildRowsExcludingCompletion(entry.hash)) === 0 &&
+            entry.manualDelete === undefined
+          ) {
+            continue;
+          }
           outcome.resumed += 1;
           const result = await this.executeGuildInternal('system');
           if (result.completed) outcome.completed += 1;
@@ -948,5 +1417,22 @@ export class PurgeService {
       }
     }
     return outcome;
+  }
+
+  /**
+   * Actual backup-expiry check for a completed purge (P1-R23):
+   * have the backups recorded at purge time actually been removed?
+   * Used by the monthly verification (runbook) and by a re-run of
+   * the purge command. `unknown` when no snapshot was recorded or
+   * the inventory cannot be read — never "verified" on an absence
+   * of evidence.
+   */
+  checkBackupExpiry(hash: string): {
+    state: 'verified' | 'pending' | 'unknown';
+    remaining: string[];
+  } {
+    const entry = this.deps.tombstones.getEntry(hash);
+    if (entry === undefined) return { state: 'unknown', remaining: [] };
+    return verifyBackupExpiry(entry.backupsAtPurge, this.deps.backupDir);
   }
 }

@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { escapeLike } from '../json-scrub.js';
+import { ANONYMIZED_ACTOR } from '../../core/constants.js';
 
 /** One row of `schedule_slots`: a recurring weekly template. `weekday` is 0–6 with 0 = Sunday; `local_time` is 24-hour `HH:MM` in the guild timezone; `active` is 0 or 1. */
 export interface ScheduleSlotRow {
@@ -64,5 +66,54 @@ export class ScheduleSlotsRepository {
       .prepare('UPDATE schedule_slots SET active = ?, updated_at = ? WHERE id = ?')
       .run(active ? 1 : 0, now, id);
     return result.changes > 0;
+  }
+
+  /** Search for any template whose rendered title or category names an identifier (deletion verification, R2-006, P1-R22). Templates have no actor column, but their title/category render on the dashboard — an identifier pasted into either is published every render until scrubbed. */
+  countNaming(identifier: string): number {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS n FROM schedule_slots WHERE title LIKE ? ESCAPE ? OR category LIKE ? ESCAPE ?',
+      )
+      .get(`%${escapeLike(identifier)}%`, '\\', `%${escapeLike(identifier)}%`, '\\') as {
+      n: number;
+    };
+    return row.n;
+  }
+
+  /**
+   * Purge step (P1-27, P1-R22): replace the identifier inside the
+   * title/category of every template naming it. Templates are never
+   * edited in place for schedule changes (Spec §5) — but a purge is
+   * not a schedule change, it is a deletion, and leaving the
+   * identifier in a rendered field would republish it. Returns the
+   * rows changed.
+   */
+  scrubContent(identifier: string, now = Date.now()): number {
+    const rows = this.db
+      .prepare(
+        'SELECT id, title, category FROM schedule_slots WHERE title LIKE ? ESCAPE ? OR category LIKE ? ESCAPE ?',
+      )
+      .all(`%${escapeLike(identifier)}%`, '\\', `%${escapeLike(identifier)}%`, '\\') as {
+      id: number;
+      title: string;
+      category: string | null;
+    }[];
+    const update = this.db.prepare(
+      'UPDATE schedule_slots SET title = ?, category = ?, updated_at = ? WHERE id = ?',
+    );
+    let changed = 0;
+    for (const row of rows) {
+      const title = row.title.includes(identifier)
+        ? row.title.split(identifier).join(ANONYMIZED_ACTOR)
+        : row.title;
+      const category =
+        row.category !== null && row.category.includes(identifier)
+          ? row.category.split(identifier).join(ANONYMIZED_ACTOR)
+          : row.category;
+      if (title === row.title && category === row.category) continue;
+      update.run(title, category, now, row.id);
+      changed += 1;
+    }
+    return changed;
   }
 }

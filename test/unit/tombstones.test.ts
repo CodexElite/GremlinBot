@@ -1,4 +1,5 @@
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
@@ -7,9 +8,12 @@ import {
   keyVersionOf,
   loadTombstoneKeys,
   TombstoneKeyError,
+  nodeTombstoneFs,
   TombstoneStore,
   TOMBSTONE_FILENAME,
+  type TombstoneFs,
 } from '../../src/core/tombstones.js';
+import { ConfigError } from '../../src/core/errors.js';
 
 const TEST_KEY = 'test-only-tombstone-key-for-slice-5-tests';
 const OTHER_KEY = 'another-test-only-tombstone-key-for-tests';
@@ -219,5 +223,169 @@ describe('tombstone store — file, gate, and verification (P1-12, P1-25, F-3)',
     }[];
     expect(tables.map((t) => t.name)).not.toContain('tombstones');
     db.close();
+  });
+});
+
+describe('tombstone persistence verification (P1-R21, D-P1-48/D-P1-49)', () => {
+  it('a missing file with a standing sentinel is a lost ledger, not an empty store', () => {
+    const { store, dir } = makeTestTombstones();
+    const { hash, keyVersion } = store.computeHash('person', TARGET);
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'completed',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+      completedAt: 1000,
+    });
+    // The sentinel was created by the verified write.
+    expect(store.isLedgerEstablished()).toBe(true);
+    // Lose the file (disk failure, operator error, restore gone wrong).
+    rmSync(join(dir, TOMBSTONE_FILENAME));
+    const reloaded = new TombstoneStore({ dir, keys: keysWith(TEST_KEY), logger: testLogger });
+    expect(reloaded.isLedgerEstablished()).toBe(true);
+    expect(reloaded.tombstoneFileState()).toBe('corrupt');
+    expect(reloaded.canPublish()).toBe(false);
+    expect(reloaded.listEntries()).toEqual([]);
+    // And the loss is not silently repaired by writing over it.
+    expect(() =>
+      reloaded.writeEntry({
+        hash: 'c'.repeat(64),
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow(ConfigError);
+  });
+
+  it('a missing file with no sentinel is a never-established ledger: empty, publishing open', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    const store = new TombstoneStore({ dir, keys: keysWith(TEST_KEY), logger: testLogger });
+    expect(store.isLedgerEstablished()).toBe(false);
+    expect(store.tombstoneFileState()).toBe('missing');
+    expect(store.canPublish()).toBe(true);
+    expect(store.listEntries()).toEqual([]);
+  });
+
+  it('a malformed entry — not just a malformed envelope — makes the store corrupt', () => {
+    const { dir } = makeTestTombstones();
+    // Valid envelope, one entry whose counts is a string instead of
+    // a record: envelope-only validation would have accepted this.
+    writeFileSync(
+      join(dir, TOMBSTONE_FILENAME),
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            hash: 'a'.repeat(64),
+            kind: 'person',
+            keyVersion: 'abcdef01',
+            status: 'completed',
+            steps: [],
+            counts: 'not-a-record',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+      }),
+    );
+    const store = new TombstoneStore({ dir, keys: keysWith(TEST_KEY), logger: testLogger });
+    expect(store.tombstoneFileState()).toBe('corrupt');
+    expect(store.canPublish()).toBe(false);
+    expect(store.listEntries()).toEqual([]);
+  });
+
+  it('a corrupt store refuses every write: the corrupt file is never overwritten', () => {
+    const { store, dir } = makeTestTombstones();
+    writeFileSync(join(dir, TOMBSTONE_FILENAME), '{not json');
+    const corrupt = new TombstoneStore({ dir, keys: keysWith(TEST_KEY), logger: testLogger });
+    expect(corrupt.tombstoneFileState()).toBe('corrupt');
+    const { hash, keyVersion } = store.computeHash('person', TARGET);
+    expect(() =>
+      corrupt.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow(ConfigError);
+    // The corrupt bytes are still there — nothing overwrote them.
+    expect(readFileSync(join(dir, TOMBSTONE_FILENAME), 'utf8')).toBe('{not json');
+  });
+
+  it('an injected write failure throws and mutates neither the cache nor the file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    const failingFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      writeFileSync: () => {
+        throw new Error('simulated disk failure');
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: failingFs,
+    });
+    const { hash, keyVersion } = store.computeHash('person', TARGET);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow('simulated disk failure');
+    expect(store.listEntries()).toEqual([]);
+    expect(store.tombstoneFileState()).toBe('missing');
+    expect(existsSync(join(dir, TOMBSTONE_FILENAME))).toBe(false);
+  });
+
+  it('a lying disk — the readback does not match what was written — fails the write', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // The disk accepts the write but stores something else: the
+    // post-write readback must catch it, not the in-memory cache.
+    const lyingFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      writeFileSync: (fd) => {
+        nodeWriteFileSync(fd, '{}');
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: lyingFs,
+    });
+    const { hash, keyVersion } = store.computeHash('person', TARGET);
+    expect(() =>
+      store.writeEntry({
+        hash,
+        kind: 'person',
+        keyVersion,
+        status: 'in-progress',
+        steps: [],
+        counts: {},
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ).toThrow();
+    // The cache was not mutated by the failed save.
+    expect(store.listEntries()).toEqual([]);
   });
 });

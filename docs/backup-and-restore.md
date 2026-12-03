@@ -98,7 +98,7 @@ into a clean directory, checks integrity, and compares row counts
 against the source — and manually on the VPS once per quarter. A backup
 that has never been restored is treated as no backup.
 
-## Monthly backup verification (Slice 5, P1-26)
+## Monthly backup verification (Slice 5, P1-26; Issue #12, P1-R23)
 
 Once a month, the operator verifies rotation is actually running —
 a purge reply's age-out date is only assured while backups run, so a
@@ -117,6 +117,35 @@ stalled rotation must be caught here, not at purge time:
    deletion has ever run (`deletion-tombstones.json` in the data
    volume) — it is never part of a backup payload, so a restore must
    never be expected to bring it back.
+4. **Verify actual expiry, not just the date (Issue #12, P1-R23).**
+   For every completed deletion, the tombstone entry records which
+   backups existed at purge time (`backupsAtPurge`). A date passing
+   is a prediction; the check is that those exact files are really
+   gone from the backup inventory. Until the bot exposes this as a
+   command, verify by listing the backup directory and confirming
+   none of the recorded filenames remain; if a recorded file is still
+   present past its age-out date, rotation has stalled — investigate
+   before the next purge. If the inventory cannot be read at all, the
+   expiry state is **unknown**, never verified: fix backup access
+   first and promise no age-out date until then.
+
+## Backup / purge coordination (Issue #12, P1-R23, D-P1-53)
+
+A backup taken while a purge is mid-flight could capture pre-purge
+data, so the two are serialized:
+
+- The nightly backup job checks the tombstone ledger before it
+  starts. While any deletion is unfinished, or the ledger is corrupt
+  or lost (missing file with a standing
+  `deletion-tombstones.established` sentinel), the run **defers**:
+  no backup file is written, the outcome is recorded as a failure
+  (`purge-in-progress` or `tombstone-unreadable`), and the operator's
+  scheduler retries it. Previous verified backups are untouched.
+- Rotation deletes nothing while the backup inventory is unreadable
+  — an unknown inventory is never treated as empty.
+- A purge records the backups that existed at purge time on its
+  tombstone entry, so the monthly verification (above) can confirm
+  those exact files aged out.
 
 ## Deletion tombstone key — generation, rotation, recovery (Slice 5, D-P1-04)
 
@@ -149,6 +178,10 @@ reports `Tombstone key: MISSING`. There is no default and no fallback.
    its tombstones exist. A tombstone entry becomes removable once
    every backup that could contain its identifier has aged out
    (7 days after the newest such backup); until then, keep the key.
+   A purge that started under the old key still completes after the
+   rotation: the entry's identity is its stored hash, verified
+   against any loaded key (Issue #12, P1-R20) — it is never
+   recomputed under the new key.
 4. Verify with `/status`: `Tombstone key: ok`, no unverifiable
    entries. If `/status` shows `LOST`, a retired key is missing —
    restore it to the retired list.
@@ -163,6 +196,11 @@ reports `Tombstone key: MISSING`. There is no default and no fallback.
 acknowledged — old tombstones unverifiable`. Old entries stay in
    the file, marked unverifiable — they are never deleted and never
    re-verified. New purges work normally under the current key.
+   Acknowledgement does NOT complete an unfinished purge recorded
+   under a lost key: resume still fails closed for those entries
+   (Issue #12, P1-R20), and a restore does not clear its marker while
+   any entry is unverifiable. Acknowledgement is an explicit owner
+   decision to run again, not proof that a deletion finished.
 3. Understand what was lost: a future restore cannot re-apply the old
    deletions automatically (their identifiers cannot be matched
    without the key). If a restore is ever needed after a key loss,

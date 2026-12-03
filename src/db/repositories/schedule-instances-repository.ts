@@ -186,13 +186,15 @@ export class ScheduleInstancesRepository {
     return result.changes > 0;
   }
 
-  /** Search for any instance naming an identifier (deletion verification, R2-006). */
+  /** Search for any instance naming an identifier (deletion verification, R2-006). Covers the attribution column, the note, AND the rendered title/category (P1-R22): a title or category naming the identifier is published on the dashboard every render until scrubbed. */
   countNaming(identifier: string): number {
+    const like = `%${escapeLike(identifier)}%`;
     const row = this.db
       .prepare(
-        'SELECT COUNT(*) AS n FROM schedule_instances WHERE created_by = ? OR note LIKE ? ESCAPE ?',
+        `SELECT COUNT(*) AS n FROM schedule_instances
+         WHERE created_by = ? OR note LIKE ? ESCAPE ? OR title LIKE ? ESCAPE ? OR category LIKE ? ESCAPE ?`,
       )
-      .get(identifier, `%${escapeLike(identifier)}%`, '\\') as { n: number };
+      .get(identifier, like, '\\', like, '\\', like, '\\') as { n: number };
     return row.n;
   }
 
@@ -213,6 +215,41 @@ export class ScheduleInstancesRepository {
    * identifier in passing keep their text with the ID replaced,
    * instead of losing the whole note. Returns the rows changed.
    */
+
+  /**
+   * Purge step (P1-27, P1-R22): replace the identifier inside the
+   * rendered title/category of every instance naming it — the same
+   * treatment as notes, for the same reason: either field is
+   * published on the dashboard. Returns the rows changed.
+   */
+  scrubTitles(identifier: string, now = Date.now()): number {
+    const rows = this.db
+      .prepare(
+        'SELECT id, title, category FROM schedule_instances WHERE title LIKE ? ESCAPE ? OR category LIKE ? ESCAPE ?',
+      )
+      .all(`%${escapeLike(identifier)}%`, '\\', `%${escapeLike(identifier)}%`, '\\') as {
+      id: number;
+      title: string;
+      category: string | null;
+    }[];
+    const update = this.db.prepare(
+      'UPDATE schedule_instances SET title = ?, category = ?, updated_at = ? WHERE id = ?',
+    );
+    let changed = 0;
+    for (const row of rows) {
+      const title = row.title.includes(identifier)
+        ? row.title.split(identifier).join(ANONYMIZED_ACTOR)
+        : row.title;
+      const category =
+        row.category !== null && row.category.includes(identifier)
+          ? row.category.split(identifier).join(ANONYMIZED_ACTOR)
+          : row.category;
+      if (title === row.title && category === row.category) continue;
+      update.run(title, category, now, row.id);
+      changed += 1;
+    }
+    return changed;
+  }
   scrubNotes(identifier: string, now = Date.now()): number {
     const rows = this.db
       .prepare('SELECT id, note FROM schedule_instances WHERE note LIKE ? ESCAPE ?')

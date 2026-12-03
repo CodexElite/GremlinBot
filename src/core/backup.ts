@@ -13,6 +13,7 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { backupDatabaseSync, checkIntegrity, openDatabase } from '../db/connection.js';
 import type { Logger } from './logger.js';
+import { tombstoneLedgerState } from './tombstones.js';
 
 /**
  * Nightly WAL-safe backup (Spec §10, T1; Addendum R2 §A8, R2-008.3).
@@ -49,6 +50,9 @@ export const MIN_FREE_SPACE_BYTES = 10 * 1024 * 1024;
 /** Backups kept in rotation (Spec §7). */
 export const BACKUP_RETENTION_COUNT = 7;
 
+/** A backup is "still running" when the last successful run is at most this old (P1-26). */
+export const BACKUP_STALL_MS = 48 * 60 * 60 * 1000;
+
 /** Nonsecret reason codes for a failed backup run. */
 export type BackupFailureReason =
   | 'backup-dir-not-writable'
@@ -57,7 +61,11 @@ export type BackupFailureReason =
   | 'integrity-check-failed'
   | 'source-db-missing'
   | 'source-db-open-failed'
-  | 'backup-failed';
+  | 'backup-failed'
+  /** A purge is mid-flight: the backup is deferred, not taken, so it cannot capture pre-purge data (P1-R23, D-P1-53). */
+  | 'purge-in-progress'
+  /** The tombstone ledger could not be read, so a mid-flight purge cannot be ruled out (P1-R23, D-P1-53). */
+  | 'tombstone-unreadable';
 
 /** Durable, nonsecret record of one backup run. */
 export interface BackupOutcome {
@@ -278,22 +286,78 @@ export function verifyBackupFile(path: string, logger: Logger): boolean {
 }
 
 /**
+ * What the backup directory holds (P1-R23, D-P1-53). `ok` means the
+ * directory was read and the list is complete; `unknown` means it
+ * could not be read at all — the caller must NOT treat that as "no
+ * backups", because an unreadable directory cannot prove the absence
+ * of a backup that could contain a deleted identifier. Callers that
+ * used to read an empty list as "no backups" must handle `unknown`
+ * explicitly.
+ */
+export interface BackupInventory {
+  state: 'ok' | 'unknown';
+  backups: Array<{ name: string; mtime: number }>;
+  /** The read error, when the inventory is unknown. */
+  error?: string;
+}
+
+/**
  * List backup files in a directory, newest first by modification
  * time. Exported for the purge service (Slice 5, P1-26): the
  * age-out date is computed from the newest backup that could
  * contain a deleted identifier, and from whether backups are still
- * running. A missing directory reads as no backups — the caller
- * reports that plainly rather than treating it as an error.
+ * running. A missing directory reads as an EMPTY inventory (no
+ * backups exist there yet — the first backup creates it); any other
+ * read failure is UNKNOWN, never empty.
  */
-export function listBackups(backupDir: string): Array<{ name: string; mtime: number }> {
+export function listBackups(backupDir: string): BackupInventory {
+  let names: string[];
   try {
-    return readdirSync(backupDir)
+    names = readdirSync(backupDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { state: 'ok', backups: [] };
+    return {
+      state: 'unknown',
+      backups: [],
+      error: error instanceof Error ? error.message : 'unknown error',
+    };
+  }
+  try {
+    const backups = names
       .filter((name) => name.startsWith('saber-lounge-') && name.endsWith('.db'))
       .map((name) => ({ name, mtime: statSync(join(backupDir, name)).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime);
-  } catch {
-    return [];
+    return { state: 'ok', backups };
+  } catch (error) {
+    return {
+      state: 'unknown',
+      backups: [],
+      error: error instanceof Error ? error.message : 'unknown error',
+    };
   }
+}
+
+/**
+ * Whether the backup job itself is demonstrably healthy (P1-R23,
+ * D-P1-53): the last recorded run succeeded recently. A recent
+ * newest-backup mtime alone cannot prove the job is running — a
+ * file can be recent because it was copied, not because the job
+ * ran — so the age-out assurance reads the job's own status record
+ * (`backup-status.json` beside the database), not just the files.
+ * Never-run, corrupt, or unavailable status is NOT healthy.
+ */
+export function readBackupJobHealth(
+  statusDir: string,
+  now: number,
+): { healthy: boolean; lastSuccessAt: number | null } {
+  const read = readBackupStatus(statusDir);
+  if (read.state !== 'ok') return { healthy: false, lastSuccessAt: null };
+  if (read.outcome.outcome !== 'success') return { healthy: false, lastSuccessAt: null };
+  return {
+    healthy: now - read.outcome.at <= BACKUP_STALL_MS,
+    lastSuccessAt: read.outcome.at,
+  };
 }
 
 /**
@@ -347,6 +411,25 @@ export function runBackup(
     logger.fatal(
       { dbFile: basename(dbPath) },
       'source database is missing; backup aborted without creating an empty database',
+    );
+    writeBackupStatus(statusDir, outcome, logger);
+    return outcome;
+  }
+
+  // Backup/purge coordination (P1-R23, D-P1-53): a backup taken
+  // while a purge is mid-flight could capture pre-purge data, so
+  // the run defers instead of snapshotting. An unreadable tombstone
+  // ledger cannot prove no purge is running, so it defers too —
+  // fail closed, with a distinct reason code. The deferral is a
+  // failure outcome (exit 1) so the operator's scheduler retries
+  // it; the previous verified backups are untouched.
+  const ledgerState = tombstoneLedgerState(statusDir);
+  if (ledgerState === 'unfinished' || ledgerState === 'unknown') {
+    const reason = ledgerState === 'unfinished' ? 'purge-in-progress' : 'tombstone-unreadable';
+    const outcome = failure(reason, null, null, null);
+    logger.fatal(
+      { reason },
+      'backup deferred: a deletion purge may be in flight or the tombstone ledger is unreadable',
     );
     writeBackupStatus(statusDir, outcome, logger);
     return outcome;
@@ -406,12 +489,19 @@ export function runBackup(
 
         // Rotation: keep the last 7 (Spec §7). Runs only on success, and
         // a cleanup failure here must not fail an otherwise good backup.
-        for (const old of listBackups(backupDir).slice(BACKUP_RETENTION_COUNT)) {
-          try {
-            rmSync(join(backupDir, old.name), { force: true });
-            logger.info({ file: old.name }, 'rotated old backup');
-          } catch (error) {
-            logger.warn({ file: old.name, error }, 'could not rotate old backup');
+        // An unreadable inventory is never treated as empty: rotation
+        // deletes nothing it cannot list (P1-R23).
+        const inventory = listBackups(backupDir);
+        if (inventory.state === 'unknown') {
+          logger.warn('backup inventory unreadable; rotation skipped, no old backup deleted');
+        } else {
+          for (const old of inventory.backups.slice(BACKUP_RETENTION_COUNT)) {
+            try {
+              rmSync(join(backupDir, old.name), { force: true });
+              logger.info({ file: old.name }, 'rotated old backup');
+            } catch (error) {
+              logger.warn({ file: old.name, error }, 'could not rotate old backup');
+            }
           }
         }
 

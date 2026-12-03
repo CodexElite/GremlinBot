@@ -315,6 +315,19 @@ export class DashboardDispatcher {
         // publish, so it checks first.
         if (!(await this.ensurePublishable())) return;
         try {
+          // Gate re-check immediately before the publish-driving
+          // call (P1-R24): the cycle-entry check ran earlier in this
+          // same executor turn, but this is the point where
+          // publishing actually starts — re-checking here means the
+          // refusal is decided as close to the publish as the
+          // dispatcher can get it. The lifecycle still re-checks
+          // immediately before each Discord call as the last line
+          // of defence; this check closes the window between cycle
+          // entry and the lifecycle call.
+          if (!this.deps.tombstones.canPublish()) {
+            this.deps.logger.warn('dashboard tick refused: tombstone gate closed');
+            return;
+          }
           const result = await this.deps.lifecycle.ensureDashboard();
           this.surfaceDiagnostics(result.diagnostics);
           // Terminal loss check after the last call (P1-R14).
@@ -543,6 +556,19 @@ export class DashboardDispatcher {
     }
     let result: EnsureResult;
     try {
+      // Gate re-check inside the executor turn, immediately before
+      // the publish-driving call (P1-R24): the cycle-entry check
+      // ran when the job was read, and the claim has happened since
+      // — a purge cannot interleave between this check and the
+      // publish, because the purge needs this same executor. A
+      // closed gate parks the job as 'tombstone-gate' (non-blocking:
+      // the refusal is transient by design) instead of publishing
+      // past it. The lifecycle re-checks immediately before each
+      // Discord call as the last line of defence.
+      if (!this.deps.tombstones.canPublish()) {
+        this.park(job, 'tombstone-gate');
+        return 'done';
+      }
       result = await this.deps.lifecycle.ensureDashboard();
     } catch (error) {
       if (error instanceof LockLostError) {

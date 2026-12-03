@@ -1,14 +1,14 @@
 import { createHash, createHmac } from 'node:crypto';
 import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
+  closeSync as nodeCloseSync,
+  existsSync as nodeExistsSync,
+  fsyncSync as nodeFsyncSync,
+  mkdirSync as nodeMkdirSync,
+  openSync as nodeOpenSync,
+  readFileSync as nodeReadFileSync,
+  renameSync as nodeRenameSync,
+  rmSync as nodeRmSync,
+  writeFileSync as nodeWriteFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import type { Logger } from './logger.js';
@@ -16,7 +16,8 @@ import { ConfigError } from './errors.js';
 
 /**
  * Deletion tombstones (Phase 1, Slice 5; Spec §7, Addendum A6/R2-006,
- * plan P1-12/P1-25/P1-33/P1-34, D-P1-04).
+ * plan P1-12/P1-25/P1-33/P1-34, D-P1-04; Issue #12 corrective P1-R20,
+ * P1-R21).
  *
  * A tombstone is the durable, owner-only record that an identifier was
  * deleted — and, while a purge is in progress, the purge's own state.
@@ -50,9 +51,34 @@ import { ConfigError } from './errors.js';
  * until the owner explicitly acknowledges the loss (see
  * `DELETION_TOMBSTONE_KEYS_LOST`); old entries are then kept but
  * marked unverifiable, never deleted, never re-verified.
+ *
+ * Entry identity across rotation (P1-R20, D-P1-47): a tombstone's
+ * identity is its STORED hash, not a hash recomputed under the
+ * current key. Resume, re-application, and re-execution resolve an
+ * existing entry by verifying the identifier against the stored
+ * entries with ANY loaded key (current + retired) — never by
+ * recomputing under the current key, which would strand an entry
+ * created under a retired key as a second, parallel deletion that
+ * never completes. An entry whose key version matches no loaded key
+ * is unverifiable, and an unverifiable entry is NEVER completed on
+ * the basis of "no candidate matched": a missing key is not proof
+ * that nothing is left to delete.
+ *
+ * Durable persistence (P1-R21, D-P1-49): every write is verified by
+ * reading the file back FROM DISK and validating it — the in-memory
+ * cache is never the proof that a write landed. The cache mutates
+ * only after a successful save + readback. Entries are fully
+ * validated on read (shape, not just the envelope). A corrupt store
+ * is never overwritten: writes refuse while the store is corrupt.
+ * A missing ledger is distinguished from a never-established one by
+ * a durable sentinel file created on the first successful write —
+ * if the sentinel stands but the ledger is gone, that is loss, not
+ * an empty store, and the bot fails closed.
  */
 
 export const TOMBSTONE_FILENAME = 'deletion-tombstones.json';
+/** Sentinel proving a ledger was once established (P1-R21, D-P1-48). */
+export const TOMBSTONE_SENTINEL_FILENAME = 'deletion-tombstones.established';
 export const RESTORE_MARKER_FILENAME = 'restore-pending.json';
 export const TOMBSTONE_FILE_VERSION = 1;
 /** Minimum HMAC key length (same bar as TOKEN_ENCRYPTION_KEY). */
@@ -120,6 +146,23 @@ export interface TombstoneStep {
   counts: Record<string, number>;
 }
 
+/** A live dashboard message that still needs manual deletion after a
+ * guild purge (P1-R22, D-P1-52): persisted on the entry so a crash
+ * cannot lose it, retried on resume, cleared once deleted. */
+export interface ManualDeleteLocation {
+  channelId: string;
+  messageId: string;
+}
+
+/** One backup file recorded at purge time (P1-R23, D-P1-53): the
+ * backups that could contain the identifier, for later verification
+ * that they have actually aged out (been removed), not just that
+ * the newest backup is recent. */
+export interface BackupSnapshotEntry {
+  name: string;
+  mtime: number;
+}
+
 /** One tombstone entry: a deletion, and (while in-progress) the purge
  * procedure's own durable state (P1-33). No raw identifier anywhere. */
 export interface TombstoneEntry {
@@ -143,6 +186,10 @@ export interface TombstoneEntry {
   error?: string;
   /** True when no loaded key verifies this entry's key version. */
   unverifiable?: boolean;
+  /** Guild purge only: a live dashboard message still awaiting manual deletion. */
+  manualDelete?: ManualDeleteLocation | undefined;
+  /** Backups present when the purge completed — the files whose removal proves actual expiry. */
+  backupsAtPurge?: BackupSnapshotEntry[];
 }
 
 /** On-disk shape: a version tag plus the entries. */
@@ -175,32 +222,220 @@ export class TombstoneKeyError extends ConfigError {
 }
 
 /**
+ * Filesystem operations the tombstone store needs, injectable so
+ * tests can simulate disk failures (P1-R21). Production uses
+ * node:fs directly; the store never touches the real filesystem
+ * except through this interface.
+ */
+export interface TombstoneFs {
+  readFileSync(path: string, encoding: 'utf8'): string;
+  writeFileSync(fd: number, data: string): void;
+  openSync(path: string, flags: string, mode?: number): number;
+  closeSync(fd: number): void;
+  fsyncSync(fd: number): void;
+  renameSync(oldPath: string, newPath: string): void;
+  rmSync(path: string, opts?: { force?: boolean }): void;
+  existsSync(path: string): boolean;
+  mkdirSync(path: string, opts?: { recursive?: boolean }): void;
+}
+
+export const nodeTombstoneFs: TombstoneFs = {
+  readFileSync: (path, encoding) => nodeReadFileSync(path, encoding),
+  writeFileSync: (fd, data) => nodeWriteFileSync(fd, data),
+  openSync: (path, flags, mode) => nodeOpenSync(path, flags, mode),
+  closeSync: (fd) => nodeCloseSync(fd),
+  fsyncSync: (fd) => nodeFsyncSync(fd),
+  renameSync: (oldPath, newPath) => nodeRenameSync(oldPath, newPath),
+  rmSync: (path, opts) => nodeRmSync(path, opts),
+  existsSync: (path) => nodeExistsSync(path),
+  mkdirSync: (path, opts) => nodeMkdirSync(path, opts),
+};
+
+// -- entry validation (P1-R21) -------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isCounts(value: unknown): value is Record<string, number> {
+  if (!isRecord(value)) return false;
+  return Object.values(value).every((entry) => typeof entry === 'number');
+}
+
+function isHex(value: unknown, length: number): value is string {
+  return typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value);
+}
+
+/**
+ * A digit-string identifier as handed back by the gateway layer.
+ * Deliberately looser than a snowflake: the manual-delete location
+ * is only ever passed back to the gateway for a retry delete (a
+ * 404 means already gone) or shown to the owner for a hand delete,
+ * so it must accept whatever ID the gateway assigned — including
+ * the short sequential IDs the test fake uses. Real Discord IDs
+ * are snowflakes; nothing here treats the value as proof of
+ * anything.
+ */
+function isDigitString(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,20}$/.test(value);
+}
+
+/**
+ * Validate one parsed entry's full shape — not just that the file
+ * parses. A malformed entry makes the whole store corrupt: a
+ * half-valid ledger is worse than a refused one, because a purge
+ * that trusts it could complete on entries it cannot verify.
+ * Unknown extra fields are ignored (forward compatibility); every
+ * known field must have the right shape.
+ */
+export function validateTombstoneEntry(value: unknown): TombstoneEntry | null {
+  if (!isRecord(value)) return null;
+  if (!isHex(value['hash'], 64)) return null;
+  if (value['kind'] !== 'person' && value['kind'] !== 'guild') return null;
+  if (!isHex(value['keyVersion'], 8)) return null;
+  if (
+    value['status'] !== 'in-progress' &&
+    value['status'] !== 'completed' &&
+    value['status'] !== 'failed'
+  ) {
+    return null;
+  }
+  if (!Array.isArray(value['steps'])) return null;
+  for (const step of value['steps'] as unknown[]) {
+    if (!isRecord(step)) return null;
+    if (typeof step['name'] !== 'string') return null;
+    if (typeof step['at'] !== 'number') return null;
+    if (!isCounts(step['counts'])) return null;
+  }
+  if (!isCounts(value['counts'])) return null;
+  if (typeof value['createdAt'] !== 'number' || typeof value['updatedAt'] !== 'number') {
+    return null;
+  }
+  if (value['completedAt'] !== undefined && typeof value['completedAt'] !== 'number') return null;
+  if (value['ageOutAt'] !== undefined && typeof value['ageOutAt'] !== 'number') return null;
+  if (value['ageOutAssured'] !== undefined && typeof value['ageOutAssured'] !== 'boolean') {
+    return null;
+  }
+  if (value['error'] !== undefined && typeof value['error'] !== 'string') return null;
+  if (value['unverifiable'] !== undefined && typeof value['unverifiable'] !== 'boolean') {
+    return null;
+  }
+  if (value['manualDelete'] !== undefined) {
+    if (!isRecord(value['manualDelete'])) return null;
+    const manual = value['manualDelete'];
+    if (!isDigitString(manual['channelId']) || !isDigitString(manual['messageId'])) return null;
+  }
+  if (value['backupsAtPurge'] !== undefined) {
+    if (!Array.isArray(value['backupsAtPurge'])) return null;
+    for (const snapshot of value['backupsAtPurge'] as unknown[]) {
+      if (!isRecord(snapshot)) return null;
+      if (typeof snapshot['name'] !== 'string' || typeof snapshot['mtime'] !== 'number') {
+        return null;
+      }
+    }
+  }
+  return value as unknown as TombstoneEntry;
+}
+
+/** Validate a parsed file: version tag plus every entry. */
+export function validateTombstoneFile(value: unknown): TombstoneFile | null {
+  if (!isRecord(value)) return null;
+  if (value['version'] !== TOMBSTONE_FILE_VERSION) return null;
+  if (!Array.isArray(value['entries'])) return null;
+  const entries: TombstoneEntry[] = [];
+  for (const raw of value['entries'] as unknown[]) {
+    const entry = validateTombstoneEntry(raw);
+    if (entry === null) return null;
+    entries.push(entry);
+  }
+  return { version: TOMBSTONE_FILE_VERSION, entries };
+}
+
+/** Canonical JSON for comparison: keys sorted recursively, so a
+ * readback that reorders keys still compares equal. */
+export function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(',')}}`;
+}
+
+/**
+ * Whether a data directory holds an unfinished tombstone entry —
+ * the backup/purge coordination check (P1-R23, D-P1-53). Reads the
+ * file directly, without keys: the question is only whether a purge
+ * is mid-flight. `unknown` covers a corrupt or unreadable file —
+ * the caller must defer (fail closed), because an unreadable ledger
+ * cannot prove no purge is running.
+ */
+export function tombstoneLedgerState(dir: string): 'none' | 'unfinished' | 'unknown' {
+  let raw: string;
+  try {
+    raw = nodeReadFileSync(join(dir, TOMBSTONE_FILENAME), 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      // A missing file is "no ledger" only when no ledger was ever
+      // established: if the sentinel stands, the ledger was lost
+      // (P1-R21, D-P1-48), and a backup must not proceed on the
+      // assumption that no purge is in flight.
+      return nodeExistsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME)) ? 'unknown' : 'none';
+    }
+    return 'unknown';
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return 'unknown';
+  }
+  const file = validateTombstoneFile(parsed);
+  if (file === null) return 'unknown';
+  return file.entries.some((entry) => entry.status !== 'completed') ? 'unfinished' : 'none';
+}
+
+/**
  * Owner-only tombstone store on the data volume. Reads the file once
  * at construction and keeps entries in memory, writing through on
- * every mutation (atomic temp + fsync + rename, mode 0600). Only
- * this store writes the file — nothing else in the bot touches it.
+ * every mutation (atomic temp + fsync + rename, mode 0600, verified
+ * by reading the file back from disk). Only this store writes the
+ * file — nothing else in the bot touches it.
+ *
+ * Durability contract (P1-R21, D-P1-49): the in-memory cache is a
+ * read model, never the proof of a write. `writeEntry` /
+ * `updateEntry` build the next entry list, persist it, verify the
+ * on-disk readback matches the intended list, and only then swap
+ * the cache in. A failed save leaves the cache — and the file —
+ * exactly as they were. A corrupt store refuses every write.
  */
 export class TombstoneStore {
   readonly dir: string;
   readonly filePath: string;
+  private readonly sentinelPath: string;
   private readonly keys: TombstoneKeySet;
   private readonly logger: Logger;
+  private readonly fs: TombstoneFs;
   private entriesCache: TombstoneEntry[];
   private fileState: TombstoneFileState;
+  private ledgerEstablished: boolean;
 
-  constructor(opts: { dir: string; keys: TombstoneKeySet; logger: Logger }) {
+  constructor(opts: { dir: string; keys: TombstoneKeySet; logger: Logger; fs?: TombstoneFs }) {
     this.dir = opts.dir;
     this.filePath = join(opts.dir, TOMBSTONE_FILENAME);
+    this.sentinelPath = join(opts.dir, TOMBSTONE_SENTINEL_FILENAME);
     this.keys = opts.keys;
     this.logger = opts.logger;
-    mkdirSync(opts.dir, { recursive: true });
+    this.fs = opts.fs ?? nodeTombstoneFs;
+    this.fs.mkdirSync(opts.dir, { recursive: true });
     const loaded = this.readFile();
     this.entriesCache = loaded.entries;
     this.fileState = loaded.state;
+    this.ledgerEstablished = loaded.established;
     if (this.fileState === 'corrupt') {
       this.logger.fatal(
         { file: TOMBSTONE_FILENAME },
-        'deletion tombstone file is corrupt; publishing and purge refused until it is repaired',
+        'deletion tombstone file is corrupt or lost; publishing and purge refused until it is repaired',
       );
     }
   }
@@ -229,6 +464,13 @@ export class TombstoneStore {
   /** File health: `missing` until the first tombstone is written. */
   tombstoneFileState(): TombstoneFileState {
     return this.fileState;
+  }
+
+  /** Whether a ledger was ever established (a tombstone was written
+   * at least once). A missing file while this is true means the
+   * ledger was lost, not that no deletions ever happened. */
+  isLedgerEstablished(): boolean {
+    return this.ledgerEstablished;
   }
 
   /** Whether publishing may proceed for this guild: a usable key,
@@ -285,6 +527,49 @@ export class TombstoneStore {
     );
   }
 
+  /** True when some loaded key (current or retired) could have
+   * produced this entry's hash — i.e. the entry's key is still
+   * available for verification. An unverifiable entry must never
+   * be completed on the basis of "no candidate matched" (P1-R20):
+   * a missing key is not proof that nothing is left to delete. */
+  isVerifiable(entry: TombstoneEntry): boolean {
+    const knownVersions = new Set([
+      ...(this.keys.current === undefined ? [] : [keyVersionOf(this.keys.current)]),
+      ...this.keys.retired.map((key) => keyVersionOf(key)),
+    ]);
+    return knownVersions.has(entry.keyVersion);
+  }
+
+  /**
+   * Find the stored entry for an identifier, verifying against ALL
+   * loaded keys (current + retired) — the entry's identity is its
+   * stored hash, never a hash recomputed under the current key
+   * (P1-R20, D-P1-47). A purge created under a retired key is found
+   * here and resumed under its original hash; recomputing would
+   * strand it as a second, parallel entry that never completes.
+   * Returns undefined when no stored entry verifies for the
+   * identifier — which is also the answer when the entry's key is
+   * gone: callers must treat that as "cannot establish identity",
+   * not "no entry exists" (see `hasUnverifiableUnfinished`).
+   */
+  findEntryForIdentifier(kind: TombstoneKind, identifier: string): TombstoneEntry | undefined {
+    return this.listEntries().find(
+      (entry) => entry.kind === kind && this.verifyCandidate(kind, identifier, entry),
+    );
+  }
+
+  /** Unfinished entries whose key version matches no loaded key.
+   * While any exist, no new purge may start: a parallel entry for
+   * the same identifier would orphan the unverifiable one (P1-R20).
+   * The purge service refuses with a `TombstoneKeyError` in that
+   * state; the owner restores the retired key or acknowledges the
+   * loss explicitly (never implicitly, never automatically). */
+  hasUnverifiableUnfinished(): boolean {
+    return this.entriesCache.some(
+      (entry) => entry.status !== 'completed' && !this.isVerifiable(entry),
+    );
+  }
+
   /** All entries (a copy — callers must use `writeEntry` /
    * `updateEntry` to mutate). */
   listEntries(): TombstoneEntry[] {
@@ -292,6 +577,10 @@ export class TombstoneStore {
       ...entry,
       steps: entry.steps.map((step) => ({ ...step, counts: { ...step.counts } })),
       counts: { ...entry.counts },
+      ...(entry.manualDelete === undefined ? {} : { manualDelete: { ...entry.manualDelete } }),
+      ...(entry.backupsAtPurge === undefined
+        ? {}
+        : { backupsAtPurge: entry.backupsAtPurge.map((snapshot) => ({ ...snapshot })) }),
     }));
   }
 
@@ -315,29 +604,38 @@ export class TombstoneStore {
 
   /**
    * Append a new entry and persist it. The entry is written (and
-   * re-read for verification) BEFORE any row is purged — a purge
-   * that crashes after this point is resumable from the entry
-   * itself (P1-33). Throws when an entry with the same hash already
-   * exists: callers resume the existing entry instead.
+   * verified by reading the file back FROM DISK) BEFORE any row is
+   * purged — a purge that crashes after this point is resumable
+   * from the entry itself (P1-33). Throws when an entry with the
+   * same hash already exists (callers resume the existing entry
+   * instead) and when the store is corrupt (a corrupt store is
+   * never overwritten — fail closed). The cache mutates only after
+   * the disk write + readback succeed.
    */
   writeEntry(entry: TombstoneEntry): void {
+    this.assertWritable();
+    if (validateTombstoneEntry(entry) === null) {
+      throw new ConfigError('Refusing to write a malformed tombstone entry.');
+    }
     if (this.entriesCache.some((existing) => existing.hash === entry.hash)) {
       throw new ConfigError('A tombstone entry with this hash already exists.');
     }
-    this.entriesCache = [...this.entriesCache, { ...entry }];
-    this.save();
-    const reread = this.getEntry(entry.hash);
-    if (reread === undefined || reread.hash !== entry.hash) {
-      throw new ConfigError('Tombstone entry could not be verified after writing.');
-    }
+    const next = [...this.entriesCache, { ...entry }];
+    this.save(next);
+    this.entriesCache = next;
+    this.fileState = 'ok';
+    this.ledgerEstablished = true;
   }
 
   /**
    * Merge a patch into an entry (status, steps, counts, completion)
    * and persist it. Steps are appended, never rewritten — the entry
-   * is the audit trail of the purge itself.
+   * is the audit trail of the purge itself. Refuses when the store
+   * is corrupt; the cache mutates only after the disk write +
+   * readback succeed.
    */
   updateEntry(hash: string, patch: Partial<TombstoneEntry>): void {
+    this.assertWritable();
     const index = this.entriesCache.findIndex((entry) => entry.hash === hash);
     if (index === -1) {
       throw new ConfigError('No tombstone entry with this hash exists.');
@@ -351,12 +649,28 @@ export class TombstoneStore {
       counts: { ...existing.counts, ...(patch.counts ?? {}) },
       updatedAt: patch.updatedAt ?? Date.now(),
     };
-    this.entriesCache = [
+    if (validateTombstoneEntry(updated) === null) {
+      throw new ConfigError('Refusing to write a malformed tombstone entry.');
+    }
+    const next = [
       ...this.entriesCache.slice(0, index),
       updated,
       ...this.entriesCache.slice(index + 1),
     ];
-    this.save();
+    this.save(next);
+    this.entriesCache = next;
+    this.fileState = 'ok';
+  }
+
+  /** A corrupt store refuses every write (P1-R21): overwriting it
+   * could destroy the only record of deletions that already
+   * happened. Repair is an operator action + restart. */
+  private assertWritable(): void {
+    if (this.fileState === 'corrupt') {
+      throw new ConfigError(
+        'The deletion tombstone file is corrupt or lost; refusing to overwrite it.',
+      );
+    }
   }
 
   /** Mark entries whose key version matches no loaded key as
@@ -373,7 +687,7 @@ export class TombstoneStore {
 
   /** Whether the restore marker stands (see `restoreMarkerPresent`). */
   restoreMarkerPresent(): boolean {
-    return existsSync(join(this.dir, RESTORE_MARKER_FILENAME));
+    return this.fs.existsSync(join(this.dir, RESTORE_MARKER_FILENAME));
   }
 
   /** Read the restore marker's content, or null when absent/corrupt.
@@ -381,7 +695,7 @@ export class TombstoneStore {
   readRestoreMarker(): Record<string, unknown> | null {
     const path = join(this.dir, RESTORE_MARKER_FILENAME);
     try {
-      const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+      const parsed: unknown = JSON.parse(this.fs.readFileSync(path, 'utf8'));
       if (typeof parsed !== 'object' || parsed === null) return null;
       return parsed as Record<string, unknown>;
     } catch {
@@ -393,67 +707,124 @@ export class TombstoneStore {
    * successfully re-applied (P1-25). Clearing it early would let
    * publishing resume over unrestored data. */
   clearRestoreMarker(): void {
-    rmSync(join(this.dir, RESTORE_MARKER_FILENAME), { force: true });
+    this.fs.rmSync(join(this.dir, RESTORE_MARKER_FILENAME), { force: true });
   }
 
-  /** Read the file. A missing file is an empty store; a corrupt
-   * file is reported (never silently treated as empty — an empty
-   * store would claim no deletions ever happened). */
-  private readFile(): { entries: TombstoneEntry[]; state: TombstoneFileState } {
+  /**
+   * Read the file. A missing file is an empty store ONLY when no
+   * ledger was ever established (no sentinel): if the sentinel
+   * stands but the file is gone, the ledger was lost — that is
+   * corruption, not emptiness (P1-R21, D-P1-48). A file that exists
+   * but fails full entry validation is corrupt, never silently
+   * treated as empty — an empty store would claim no deletions ever
+   * happened.
+   */
+  private readFile(): {
+    entries: TombstoneEntry[];
+    state: TombstoneFileState;
+    established: boolean;
+  } {
     let raw: string;
     try {
-      raw = readFileSync(this.filePath, 'utf8');
+      raw = this.fs.readFileSync(this.filePath, 'utf8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return { entries: [], state: 'missing' };
-      return { entries: [], state: 'corrupt' };
+      if (code === 'ENOENT') {
+        // Missing file: established only if the sentinel stands.
+        const established = this.fs.existsSync(this.sentinelPath);
+        return { entries: [], state: established ? 'corrupt' : 'missing', established };
+      }
+      return { entries: [], state: 'corrupt', established: true };
     }
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (
-        typeof parsed !== 'object' ||
-        parsed === null ||
-        (parsed as TombstoneFile).version !== TOMBSTONE_FILE_VERSION ||
-        !Array.isArray((parsed as TombstoneFile).entries)
-      ) {
-        return { entries: [], state: 'corrupt' };
-      }
-      return { entries: (parsed as TombstoneFile).entries, state: 'ok' };
+      const file = validateTombstoneFile(parsed);
+      if (file === null) return { entries: [], state: 'corrupt', established: true };
+      return { entries: file.entries, state: 'ok', established: true };
     } catch {
-      return { entries: [], state: 'corrupt' };
+      return { entries: [], state: 'corrupt', established: true };
     }
   }
 
   /**
-   * Persist the cached entries atomically: write a temp file in the
-   * same directory, fsync it, rename over the live file, and fsync
-   * the directory entry. A crash mid-write leaves either the old
-   * file or the new one — never a torn half. Mode 0600: tombstones
-   * are owner-only (the hashes are not secrets, but the file is a
-   * deletion record and has no business being world-readable).
+   * Persist the given entry list atomically and verify it from disk
+   * (P1-R21, D-P1-49): write a temp file in the same directory,
+   * fsync it, rename over the live file, fsync the directory entry,
+   * then read the live file back from disk, validate it, and compare
+   * it with what was intended. A mismatch or any failure throws —
+   * the caller keeps its old cache, so a failed save changes
+   * nothing in memory and nothing the bot will act on. The sentinel
+   * is created after the first verified write, so a later missing
+   * file is provably a loss.
    */
-  private save(): void {
+  private save(nextEntries: TombstoneEntry[]): void {
     const tmpPath = `${this.filePath}.tmp-${process.pid}`;
-    const payload: TombstoneFile = { version: TOMBSTONE_FILE_VERSION, entries: this.entriesCache };
-    const fd = openSync(tmpPath, 'w', 0o600);
+    // Normalize through a JSON round-trip first: a cleared optional
+    // field (e.g. manualDelete set to undefined) must not survive as
+    // a key in memory while vanishing from the file — otherwise the
+    // readback comparison below would see a difference that is not
+    // one. The file is the canonical form; the cache follows it.
+    const payload: TombstoneFile = JSON.parse(
+      JSON.stringify({ version: TOMBSTONE_FILE_VERSION, entries: nextEntries }),
+    ) as TombstoneFile;
+    const intended = stableStringify(payload);
     try {
-      writeFileSync(fd, JSON.stringify(payload, null, 2));
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmpPath, this.filePath);
-    try {
-      const dirFd = openSync(this.dir, 'r');
+      const fd = this.fs.openSync(tmpPath, 'w', 0o600);
       try {
-        fsyncSync(dirFd);
+        this.fs.writeFileSync(fd, JSON.stringify(payload, null, 2));
+        this.fs.fsyncSync(fd);
       } finally {
-        closeSync(dirFd);
+        this.fs.closeSync(fd);
       }
-    } catch {
-      // Directory fsync is best effort (some filesystems refuse it);
-      // the file fsync + rename already gives the atomicity.
+      this.fs.renameSync(tmpPath, this.filePath);
+      try {
+        const dirFd = this.fs.openSync(this.dir, 'r');
+        try {
+          this.fs.fsyncSync(dirFd);
+        } finally {
+          this.fs.closeSync(dirFd);
+        }
+      } catch {
+        // Directory fsync is best effort (some filesystems refuse it);
+        // the file fsync + rename already gives the atomicity.
+      }
+    } catch (error) {
+      try {
+        this.fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort cleanup; the save error below is the signal.
+      }
+      throw new ConfigError(
+        `Tombstone write failed; the previous ledger is unchanged: ${error instanceof Error ? error.message : 'unknown error'}`,
+      );
     }
-    this.fileState = 'ok';
+    // Verify from disk: the proof a write landed is the file, not
+    // the cache. Re-read, validate, and compare with what was
+    // intended — a torn or foreign write must not pass silently.
+    let readBack: TombstoneFile | null;
+    try {
+      const raw = this.fs.readFileSync(this.filePath, 'utf8');
+      readBack = validateTombstoneFile(JSON.parse(raw));
+    } catch {
+      readBack = null;
+    }
+    if (readBack === null || stableStringify(readBack) !== intended) {
+      throw new ConfigError(
+        'Tombstone write could not be verified from disk; the previous ledger is unchanged.',
+      );
+    }
+    // The ledger is now established: record the sentinel so a later
+    // missing file is recognised as loss, not emptiness. The
+    // sentinel write is part of the save — if it fails, the save
+    // fails, because establishment without a sentinel is a lie.
+    if (!this.ledgerEstablished) {
+      const fd = this.fs.openSync(this.sentinelPath, 'w', 0o600);
+      try {
+        this.fs.writeFileSync(fd, JSON.stringify({ version: 1, createdAt: Date.now() }));
+        this.fs.fsyncSync(fd);
+      } finally {
+        this.fs.closeSync(fd);
+      }
+    }
   }
 }
