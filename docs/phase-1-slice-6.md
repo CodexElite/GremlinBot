@@ -407,3 +407,110 @@ baseline; Issue #14 stays open for Rune's review.
    baseline commit) and in `docs/phase-1-report.md` §7. A single
    spurious edit during the idle wait is a B5 failure — do not
    mark it passed.
+
+### Follow-up — Issue #14 (Rune review of 148656a, comment 7395533732)
+
+Rune independently reviewed corrective commit `148656a` and
+verified CI run #41 (47226050610) green. The primary correction
+(D-P1-64/D-P1-65) is satisfactory. One remaining semantic-hash
+concern stayed open, in two parts. No runtime behaviour besides
+the fetched-hash comparison changes in this round; the live retest
+instructions above are unchanged, and redeployment remains held
+pending this review.
+
+#### 1. Outer container `spoiler: true` was ignored by the hash
+
+**Concern.** `hashFetchedDashboard` projects the fetched container
+to `{ accent_color, components: stable }` — the container's own
+`spoiler` field never enters the hash. A fetched message whose
+outer container is spoilered (`spoiler: true`) would still hash
+equal to the built payload, even though the normalisation contract
+says a `true` value is a real semantic difference. The existing
+regression tested a NESTED spoiler normalisation
+(`normalizeFetchedComponent` on a nested type-17 node), not the
+actual outer container hash.
+
+**Verification first.** The builder never sets `spoiler` on the
+container: `buildDashboardPayload` builds it with `new
+ContainerBuilder().setAccentColor(accentColor)` and nothing else,
+and a search of `src/` finds `spoiler` only in the normaliser
+itself. The built hash is therefore `payloadHash({ accent_color,
+components: stable })` with no spoiler key. So the correct shape
+is asymmetric: include `spoiler` in the FETCHED projection only
+when it is `true`; `false`/absent stay equivalent to the built
+payload. Changing the built hash instead would have changed
+`last_payload_hash` semantics and the create nonce (which derives
+from `built.hash`) for no benefit.
+
+**Fix.** `hashFetchedDashboard` now builds the projection as
+`{ accent_color, components: stable }` and adds `spoiler: true`
+only when `container['spoiler'] === true`. Fetched `spoiler:
+true` now hashes different from the intended payload; `false`
+and absent hash equal.
+
+#### 2. Normalisation scoped to actual component fields
+
+**Concern.** The D-P1-64 `normalizeFetchedComponent` recursively
+stripped `id` from EVERY nested object and dropped
+`disabled: false` / `spoiler: false` wherever they appeared. A
+nested `id` or default field could be semantic somewhere it is
+not a Discord-assigned component id or a component default — the
+concrete case is an emoji object, whose `id` names a custom emoji.
+
+**Fix.** Drops are now gated on the node being normalised: `id`
+is stripped only on nodes that ARE components (a numeric `type`,
+the component discriminator); `disabled: false` is dropped only
+on buttons (type 2); `spoiler: false` only on containers (type
+17). A non-component record keeps every field, so a semantic
+difference there fails closed as a spurious edit instead of being
+normalised away. Recursion into nested component trees
+(`components` arrays, accessories) stays; the gating is on the
+node itself. The fake's `toDiscordResponseShape` was verified
+(not assumed) to be consistent with the scoped rule: it assigns
+`id` only when the node has a numeric `type`, `disabled: false`
+only on type 2, and `spoiler: false` only on type 17.
+
+#### Regression tests (5 new; 16 in the file)
+
+In `test/unit/dashboard-reconciliation.test.ts`, all exercised
+through `hashFetchedDashboard` on realistic Discord-shaped
+fetched messages (not just the normaliser in isolation):
+
+- Outer container `spoiler: true` differs from the intended
+  payload.
+- Outer container `spoiler: false` hashes equal (with the
+  materialised-`false` precondition asserted).
+- Outer container with no `spoiler` field hashes equal.
+- A button emoji object's `id` is kept (semantic), while the
+  button's own `id` and `disabled: false` are still dropped.
+- A non-component record keeps `id`, `disabled: false`, and
+  `spoiler: false` untouched.
+
+Negative control (verified by running the file with
+`src/modules/dashboard/payload.ts` stashed): exactly the three
+tests that assert the NEW behaviour fail without the fix
+(outer-spoiler-true differs; emoji `id` kept; non-component
+fields kept), while the two equivalence tests (spoiler `false` /
+absent) pass either way — they guard the other direction.
+
+#### Gates after the follow-up
+
+- `npm test`: **30 files, 544 tests, all passing** (was 30 files /
+  539 tests; +5).
+- `npx tsc --noEmit`, `npx eslint src test`, `npx prettier
+--check .`, `npm run build`: all clean.
+- Migration 001, `docs/schema.md`, and `docs/phase-1-plan.md`
+  untouched; no schema change, no Phase 2 work, no production
+  deployment. B5 stays FAILED and Issue #14 stays open until the
+  live retest passes.
+
+#### Files changed (Issue #14 follow-up)
+
+- `src/modules/dashboard/payload.ts` — outer `spoiler: true`
+  in the fetched-hash projection; normaliser drops scoped to
+  component nodes.
+- `test/unit/dashboard-reconciliation.test.ts` — 5 new tests.
+- `docs/phase-1-report.md` — CI #41 recorded for `148656a`;
+  completed owner prerequisite (owner pulled `148656a` clean;
+  rebuild held); test count 544.
+- `docs/phase-1-slice-6.md` — this section.

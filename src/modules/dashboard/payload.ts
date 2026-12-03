@@ -256,24 +256,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * hash sorts keys but drops nothing, so those response-only fields
  * made every fetched hash differ from the built hash on every
  * reattach — and every 5-minute tick PATCHed an unchanged dashboard.
- * Normalization strips exactly the response-only fields: `id`
- * everywhere, and `disabled`/`spoiler` when exactly `false` (their
- * documented defaults, equivalent to absent — the builder never emits
- * them). A `true` value is KEPT: a disabled button or a spoilered
- * container is a real semantic difference from the intended payload
- * (the bot never sets either), so it must still trigger an edit.
- * Unknown fields are kept, not dropped — only the documented
+ * Normalization strips exactly the response-only fields, scoped to
+ * actual component fields: `id` only on nodes that ARE components
+ * (a numeric `type`, the component discriminator), and
+ * `disabled`/`spoiler` when exactly `false` only on buttons (type
+ * 2) / containers (type 17) — their documented defaults, equivalent
+ * to absent, which the builder never emits. A non-component record
+ * keeps every field: e.g. an emoji object, whose `id` names a custom
+ * emoji, is semantic — dropping it would normalise away a real
+ * difference. A `true` value is KEPT: a disabled button or a
+ * spoilered container is a real semantic difference from the intended
+ * payload (the bot never sets either), so it must still trigger an
+ * edit. Unknown fields are kept, not dropped — only the documented
  * response-only fields are stripped, so a future semantic difference
  * cannot be normalised away silently.
  */
 export function normalizeFetchedComponent(value: unknown): unknown {
   if (Array.isArray(value)) return value.map((item) => normalizeFetchedComponent(item));
   if (!isRecord(value)) return value;
+  // Drops are scoped to the node itself (P1-R25 follow-up): only a
+  // node that IS a component can carry a Discord-assigned `id`, and
+  // the defaulted booleans belong to specific component types.
+  // Recursion into nested component trees (`components` arrays,
+  // accessories) stays; the gating is on the node being normalised,
+  // so a semantic field on a non-component record fails closed as a
+  // difference (a spurious edit) instead of being dropped silently.
+  const isComponent = typeof value['type'] === 'number';
+  const isButton = value['type'] === 2;
+  const isContainer = value['type'] === 17;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(value)) {
-    if (key === 'id') continue;
-    if (key === 'disabled' && value[key] === false) continue;
-    if (key === 'spoiler' && value[key] === false) continue;
+    if (key === 'id' && isComponent) continue;
+    if (key === 'disabled' && value[key] === false && isButton) continue;
+    if (key === 'spoiler' && value[key] === false && isContainer) continue;
     out[key] = normalizeFetchedComponent(value[key]);
   }
   return out;
@@ -288,7 +303,11 @@ export function normalizeFetchedComponent(value: unknown): unknown {
  * to the outbound semantic shape first (P1-R25: Discord-assigned `id`s
  * and materialised defaults stripped — see
  * normalizeFetchedComponent), so an unchanged live message hashes
- * equal to the built payload. Returns null when the message is not a
+ * equal to the built payload. The container's own `spoiler` is
+ * included only when it is `true` (P1-R25 follow-up): the builder
+ * never sets it, so `false`/absent are equivalent to the intended
+ * payload, while a spoilered outer container is a real semantic
+ * difference and must hash different. Returns null when the message is not a
  * recognisable dashboard message — the caller treats that as
  * "cannot compare", never as "equal".
  *
@@ -322,7 +341,17 @@ export function hashFetchedDashboard(message: {
   // Compare on equal terms (P1-R25): the fetched components are
   // normalised to the outbound semantic shape first — Discord-assigned
   // `id`s and materialised defaults are response-only, not content.
-  return payloadHash({ accent_color: accent, components: stable.map(normalizeFetchedComponent) });
+  // The outer container's own `spoiler` is not part of the built hash
+  // (the builder never sets it — see buildDashboardPayload), so it is
+  // included here only when it is `true` (P1-R25 follow-up): a
+  // spoilered outer container must hash different from the intended
+  // payload, while `false`/absent remain equivalent to it.
+  const projected: Record<string, unknown> = {
+    accent_color: accent,
+    components: stable.map(normalizeFetchedComponent),
+  };
+  if (container['spoiler'] === true) projected['spoiler'] = true;
+  return payloadHash(projected);
 }
 
 const DAY_MS = 86400000;

@@ -171,6 +171,35 @@ describe('hashFetchedDashboard — Discord response shape (P1-R25)', () => {
     expect(hashFetchedDashboard({ components: shaped } as never)).not.toBe(built.hash);
   });
 
+  it('an outer container with spoiler: true hashes different from the intended payload (P1-R25 follow-up)', () => {
+    const built = builtPayload();
+    const shaped = toDiscordResponseShape(built.message.components) as Record<string, unknown>[];
+    const container = shaped[0] as Record<string, unknown>;
+    container['spoiler'] = true;
+    expect(hashFetchedDashboard({ components: shaped } as never)).not.toBe(built.hash);
+  });
+
+  it('an outer container with spoiler: false hashes equal (equivalent to absent)', () => {
+    const built = builtPayload();
+    const shaped = toDiscordResponseShape(built.message.components) as Record<string, unknown>[];
+    const container = shaped[0] as Record<string, unknown>;
+    // The Discord response shape materialises spoiler: false on the
+    // container; assert the precondition, then the equivalence.
+    expect(container['spoiler']).toBe(false);
+    expect(hashFetchedDashboard({ components: shaped } as never)).toBe(built.hash);
+  });
+
+  it('an outer container with no spoiler field hashes equal', () => {
+    const built = builtPayload();
+    const shaped = toDiscordResponseShape(built.message.components) as Record<string, unknown>[];
+    const container = Object.fromEntries(
+      Object.entries(shaped[0] as Record<string, unknown>).filter(([key]) => key !== 'spoiler'),
+    );
+    expect(hashFetchedDashboard({ components: [container, ...shaped.slice(1)] } as never)).toBe(
+      built.hash,
+    );
+  });
+
   it('unverifiable fetched messages still return null, never a match', () => {
     expect(hashFetchedDashboard({} as never)).toBeNull();
     expect(hashFetchedDashboard({ components: [] } as never)).toBeNull();
@@ -213,6 +242,44 @@ describe('hashFetchedDashboard — Discord response shape (P1-R25)', () => {
         },
         { type: 17, spoiler: true, components: [] },
       ],
+    });
+  });
+
+  it('normalizeFetchedComponent keeps semantic fields on non-component records (P1-R25 follow-up)', () => {
+    // An emoji object's `id` names a custom emoji — it is semantic,
+    // not a Discord-assigned component id, so the scoped rule keeps
+    // it (the old indiscriminate rule would have stripped it). The
+    // button's own `id` and its `disabled: false` default are still
+    // dropped, because the button IS a component.
+    const normalized = normalizeFetchedComponent({
+      type: 2,
+      id: 9,
+      style: 5,
+      label: 'Go',
+      url: 'https://example.test',
+      disabled: false,
+      emoji: { name: 'saber', id: '123456789012345678', animated: false },
+    });
+    expect(normalized).toEqual({
+      type: 2,
+      style: 5,
+      label: 'Go',
+      url: 'https://example.test',
+      emoji: { name: 'saber', id: '123456789012345678', animated: false },
+    });
+  });
+
+  it('normalizeFetchedComponent does not drop id/defaults on non-component records', () => {
+    const normalized = normalizeFetchedComponent({
+      type: 10,
+      id: 1,
+      content: 'x',
+      meta: { id: 'abc', disabled: false, spoiler: false },
+    });
+    expect(normalized).toEqual({
+      type: 10,
+      content: 'x',
+      meta: { id: 'abc', disabled: false, spoiler: false },
     });
   });
 });
