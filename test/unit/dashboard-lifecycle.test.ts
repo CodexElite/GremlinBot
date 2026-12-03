@@ -699,7 +699,7 @@ describe('dashboard lifecycle — Issue #9 channel-change extras cleanup', () =>
     expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
   });
 
-  it('a failed extras search fails closed with the setting unchanged; the retry cleans up', async () => {
+  it('a failed extras search fails closed with nothing deleted; the dashboard stays live and the retry succeeds', async () => {
     const { lifecycle, gateway, settings, owner } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
@@ -712,13 +712,19 @@ describe('dashboard lifecycle — Issue #9 channel-change extras cleanup', () =>
     const failed = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
     expect(failed).toEqual({ outcome: 'needs-review', reason: 'search-failed' });
     expect(settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
-    // The stored message was already deleted before the search ran;
-    // the extra remains, and no dashboard exists in the new channel.
-    expect(gateway.messagesIn(CHANNEL_ID).map((m) => m.id)).toEqual(['seed-stale']);
+    // The search runs BEFORE the first deletion (D-P1-14), so a
+    // known failed search costs nothing: the stored dashboard and
+    // the extra are both still there, and no dashboard exists in
+    // the new channel.
+    expect(gateway.messagesIn(CHANNEL_ID).map((m) => m.id)).toEqual(['1000', 'seed-stale']);
     expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
     expect(gateway.callsOf('send')).toHaveLength(1);
-    // Retry: the stored fetch is authoritative absence, the extras
-    // search now succeeds, and the move completes.
+    expect(gateway.callsOf('delete')).toHaveLength(0);
+    // An intervening recovery cycle is a plain no-op — the dashboard
+    // never went down, so there is nothing to adopt.
+    const recovered = await lifecycle.ensureDashboard();
+    expect(recovered).toEqual({ outcome: 'delivered', action: 'no-op', messageId: '1000' });
+    // Retry: the extras search now succeeds, and the move completes.
     const retried = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
     expect(retried.outcome).toBe('changed');
     expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);

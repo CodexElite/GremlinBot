@@ -546,27 +546,36 @@ is a resolution, not a relaxation of P1-22: the copies are stale
 by definition once the dashboard moves away, and each deletion
 is individually confirmed before the setting moves.
 
-Failure atomicity note: in the stored-ID path the stored message
-is deleted before the extras search runs. If that search then
-fails, the move fails closed with the setting unchanged — but the
-old dashboard is already gone. The next cycle self-heals: state
-still holds the deleted ID, so recovery searches the old channel
-and adopts an extra copy if one exists (the dashboard lives
-again in the old channel), and the admin retry then deletes the
-extras and completes the move. A test covers exactly this
-sequence.
+CORRECTION (Rune review of 55830d2, comment 7364458931): the
+fix above changed approved policy without explicit owner
+approval — the plan reserved multi-candidate deletion for
+explicit rebuild (P1-32) and required ambiguous channel moves
+to fail closed. The owner has now APPROVED the change (Dec 2,
+2026; recorded as D-P1-14 in the plan §5 and decision 5 in §9,
+and as a note amending P1-32 in §3). The review also required
+two corrections, both made in the revision below: (1) the
+complete old-channel search must finish BEFORE the first
+deletion, so a known incomplete or failed search never costs the
+active dashboard; (2) the report's claim that a recovery-adopt
+sequence was tested was wrong — the test retried the admin move
+directly with no intervening recovery cycle. Under the new
+ordering that sequence is moot: a failed search deletes
+nothing, so the intervening cycle is a no-op, not an adopt —
+and the test now proves exactly that.
 
 Tests (+4 new, 1 updated; `test/unit/dashboard-lifecycle.test.ts`,
 new describe "Issue #9 channel-change extras cleanup"):
 
 - No-stored-ID, two copies: updated from fail-closed to both
   deleted and the move proceeding (the old
-  `'multiple-candidates'` expectation is superseded by this fix).
+  `'multiple-candidates'` expectation is superseded by this fix,
+  now owner-approved as D-P1-14).
 - Stored-ID + extra copy + human message: stored and extra
   deleted, the human message survives, the move proceeds.
-- Extras search failure after the stored delete: needs-review
-  `'search-failed'`, setting unchanged, extra remains; the retry
-  completes the move.
+- Extras search failure: needs-review `'search-failed'`, setting
+  unchanged, NOTHING deleted (search-before-delete, D-P1-14);
+  an intervening recovery cycle is a no-op on the still-live
+  stored message; the retry completes the move.
 - Extras deletion failure (stored already gone): needs-review
   `'delete-failed'`, extra remains, setting unchanged; the retry
   finishes.
@@ -585,6 +594,48 @@ change) delete on search results.
 
 - `npm test`: **22 files, 329 tests, all passing** (was 22 files /
   325 tests; +4 new).
+- `tsc --noEmit`, `eslint src test`, `prettier --check .`,
+  `npm run build`: all clean.
+- Migration 001 untouched; frozen schema unchanged.
+
+### Revision — owner decision D-P1-14, search-before-delete, report correction
+
+Rune's review of 55830d2 (Issue #9 comment 7364458931) accepted
+the extras defect as addressed and CI #28 as green, but held
+Slice 3 on three points, all addressed here:
+
+1. **Owner decision (D-P1-14).** The multi-candidate deletion
+   in channel change changed approved policy without explicit
+   owner approval. The owner APPROVED it Dec 2, 2026: an
+   explicit channel change may delete all positively identified
+   old-channel copies. Recorded in `docs/phase-1-plan.md` §5
+   (D-P1-14), §9 (decision 5), §6 gate 3c (now decisions 1–5),
+   and as a note amending P1-32 in §3. The P1-32 table row
+   itself is untouched: editing it would reflow the whole
+   traceability table for one sentence.
+2. **Search before first deletion.** `deleteExtraCopies` is
+   split into `findExtraCopies` (search only, no deletion) and
+   `deleteCopies` (delete a collected list, each confirmed).
+   The stored-ID path now runs the complete old-channel search
+   BEFORE deleting the stored message; a failed or incomplete
+   search returns needs-review with nothing deleted and the
+   setting unchanged. The no-stored-ID path is unchanged in
+   shape (find-then-delete via `deleteExtraCopies`).
+3. **Report/test correction.** The 55830d2 summary claimed a
+   recovery-adopt sequence was tested; it was not — the test
+   retried the admin move directly. Under the new ordering the
+   claim is also moot: a failed search deletes nothing, so the
+   intervening recovery cycle is a no-op on the still-live stored
+   message, and the test now asserts exactly that (no deletes,
+   both messages still present, recovery returns no-op, retry
+   succeeds). The incorrect "Failure atomicity note" above is
+   superseded by this section; the 55830d2 summary comment on
+   Issue #9 stands corrected by the follow-up comment below.
+
+## Gates after the revision commit
+
+- `npm test`: **22 files, 329 tests, all passing** (no count
+  change; one test rewritten to the new ordering).
 - `tsc --noEmit`, `eslint src test`, `prettier --check .`,
   `npm run build`: all clean.
 - Migration 001 untouched; frozen schema unchanged.

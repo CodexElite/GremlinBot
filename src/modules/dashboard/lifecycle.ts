@@ -782,12 +782,14 @@ export class DashboardLifecycle {
    * moving without checking it would duplicate across channels; a
    * fetched old message is identity-validated before deletion. And
    * when a stored ID does exist, the old channel is searched for
-   * ADDITIONAL dashboard copies after the stored message is
-   * deleted (Issue #9 follow-up): recovery adopts the newest copy
-   * and never deletes the rest, so extras can accumulate beside the
-   * stored message — leaving them behind would keep stale dashboards
-   * live in the abandoned channel. Every extra is deleted with a
-   * confirmed deletion, same as the stored message.
+   * ADDITIONAL dashboard copies BEFORE the stored message is
+   * deleted (D-P1-14): recovery adopts the newest copy and never
+   * deletes the rest, so extras can accumulate beside the stored
+   * message — leaving them behind would keep stale dashboards
+   * live in the abandoned channel. Searching first means a known
+   * incomplete or failed search never costs the active dashboard.
+   * Every extra is deleted with a confirmed deletion, same as the
+   * stored message.
    *
    * Order note: the setting is updated BEFORE the create, not after.
    * If the create then fails, the next cycle finds the stored message
@@ -846,6 +848,15 @@ export class DashboardLifecycle {
     if (state?.message_id !== null && state?.message_id !== undefined) {
       const oldChannelId = state.channel_id ?? (configured.ok ? configured.channelId : undefined);
       if (oldChannelId !== undefined) {
+        // D-P1-14: the complete old-channel search finishes BEFORE
+        // the first deletion. If the search is incomplete or fails,
+        // the active dashboard must not already be gone — nothing
+        // is deleted and the setting stays put.
+        const found = await this.findExtraCopies(oldChannelId, state.message_id);
+        if (!('copies' in found)) {
+          this.verifyEpoch();
+          return found;
+        }
         const deleted = await this.deleteStoredMessage(oldChannelId, state.message_id);
         if (deleted !== null) {
           this.verifyEpoch();
@@ -854,11 +865,11 @@ export class DashboardLifecycle {
         // Additional copies left by an earlier duplicate create
         // (adopted but never cleaned — recovery adopts the newest and
         // parks, it never deletes the rest) must not survive the
-        // move: delete every other dashboard-shaped message in the
-        // old channel, each deletion confirmed, before the setting
-        // moves. A failure here fails closed with the setting
-        // unchanged, exactly like a failed stored deletion.
-        const extras = await this.deleteExtraCopies(oldChannelId, state.message_id);
+        // move: delete every copy the search found, each deletion
+        // confirmed, before the setting moves. A failure here fails
+        // closed with the setting unchanged, exactly like a failed
+        // stored deletion.
+        const extras = await this.deleteCopies(oldChannelId, found.copies);
         if (extras !== null) {
           this.verifyEpoch();
           return extras;
@@ -981,21 +992,19 @@ export class DashboardLifecycle {
   }
 
   /**
-   * Delete every bot-authored dashboard-shaped message in a channel
-   * except `excludeMessageId` (the stored message, already deleted
-   * by the caller), each deletion confirmed before proceeding.
-   * Returns a needs-review result when the move must stop (cannot
-   * read history, search failed/incomplete, deletion failed), null
-   * when the channel is confirmed clear of dashboard copies and the
-   * move may proceed. Messages already deleted stay deleted; a
-   * partial failure is cleaned up by the next admin retry. This is
-   * the same pattern as rebuild's extras cleanup (P1-32), applied
-   * to the channel the dashboard is leaving.
+   * Search a channel for additional bot-authored dashboard-shaped
+   * messages, except `excludeMessageId` (the stored message, still
+   * live at search time). Returns the candidates newest-first, or a
+   * needs-review result when the channel cannot be searched
+   * completely. Nothing is deleted by this method — callers delete
+   * from the returned list only after the search has completed, so
+   * a known incomplete or failed search never costs the active
+   * dashboard (D-P1-14).
    */
-  private async deleteExtraCopies(
+  private async findExtraCopies(
     channelId: string,
     excludeMessageId?: string,
-  ): Promise<ChangeChannelResult | null> {
+  ): Promise<{ copies: ApiMessageShape[] } | ChangeChannelResult> {
     const searchable = await this.assertSearchable(channelId);
     if (searchable !== null) {
       return { outcome: 'needs-review', reason: searchable.reason ?? 'cannot-read-history' };
@@ -1012,27 +1021,59 @@ export class DashboardLifecycle {
     if (!search.complete) {
       return this.needsReviewChange('search-incomplete');
     }
-    const extras = sortCandidatesNewestFirst(
-      search.messages.filter(
-        (m) =>
-          m.id !== excludeMessageId &&
-          isDashboardMessage(m, this.deps.gateway.botUserId, channelId),
+    return {
+      copies: sortCandidatesNewestFirst(
+        search.messages.filter(
+          (m) =>
+            m.id !== excludeMessageId &&
+            isDashboardMessage(m, this.deps.gateway.botUserId, channelId),
+        ),
       ),
-    );
-    for (const extra of extras) {
+    };
+  }
+
+  /**
+   * Delete the given dashboard copies, each deletion confirmed
+   * (10008 = already gone). Returns a needs-review result when a
+   * deletion fails ambiguously, null when all are confirmed gone.
+   * Copies already deleted stay deleted; a partial failure is
+   * cleaned up by the next admin retry.
+   */
+  private async deleteCopies(
+    channelId: string,
+    copies: ApiMessageShape[],
+  ): Promise<ChangeChannelResult | null> {
+    for (const copy of copies) {
       this.verifyEpoch();
       try {
-        await this.deps.gateway.deleteMessage(channelId, extra.id);
+        await this.deps.gateway.deleteMessage(channelId, copy.id);
       } catch (error) {
         this.rethrowIfLockLost(error);
         if (isUnknownMessage(error)) continue; // already gone — confirmed absence
         return this.needsReviewChange('delete-failed', {
           error: describeDiscordError(error),
-          messageId: extra.id,
+          messageId: copy.id,
         });
       }
     }
     return null;
+  }
+
+  /**
+   * Delete every bot-authored dashboard-shaped message in a channel
+   * except `excludeMessageId`, each deletion confirmed — the
+   * find-then-delete pair above, for the no-stored-ID path, where
+   * there is no live stored message for the search to protect.
+   * This is the same pattern as rebuild's extras cleanup (P1-32),
+   * applied to the channel the dashboard is leaving.
+   */
+  private async deleteExtraCopies(
+    channelId: string,
+    excludeMessageId?: string,
+  ): Promise<ChangeChannelResult | null> {
+    const found = await this.findExtraCopies(channelId, excludeMessageId);
+    if (!('copies' in found)) return found;
+    return this.deleteCopies(channelId, found.copies);
   }
 
   // ---- Rebuild (P1-32, P1-R12) ----

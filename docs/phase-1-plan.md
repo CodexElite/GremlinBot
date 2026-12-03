@@ -109,6 +109,11 @@ it feeds.
 | P1-33 | Purge is a durable, resumable, idempotent multi-step procedure whose state lives in the tombstone file — no new database table and no schema change. The tombstone entry is written first with status in-progress, the steps completed, and counts so far; each step is idempotent (deleting already-deleted rows, scrubbing already-scrubbed payloads, re-checking logs are no-ops). The purge is complete only when the post-purge verification search (R2-006.2) returns zero AND the entry is marked completed. On startup, and before any dispatch for the affected guild, the bot checks for in-progress tombstone entries and resumes them                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Addendum A6, R2-006.2; Issue 6 interrupted-purge clarification                 | 5              | Integration: crash simulated at each step boundary (after tombstone, after rows, after jobs, after logs) → restart resumes and converges to zero-search + completed; re-running a completed purge is a no-op that returns the same counts                                                          |
 | P1-34 | While a tombstone entry is in-progress, the identifier is treated as deleted for dispatch: dispatch completion re-checks tombstones (including in-progress ones) and refuses to publish the identifier, and per-guild purge/dispatch serialization blocks new dispatch for the guild until the purge completes or is resumed. The purge reply is sent only after completion is verified; if the process died before the reply, the owner re-runs the purge command idempotently — it resumes/completes and then sends the confirmation (counts + age-out date). Completion is recorded in the audit log (tombstone hash only) so the owner can confirm without re-running                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Addendum A6, R2-006; final review F-3; Issue 6 interrupted-purge clarification | 5              | Integration: purge interrupted after rows deleted but before jobs scrubbed → no post-interruption publication of the identifier; resume scrubs jobs before dispatch resumes; reply sent only after verification                                                                                    |
 
+Note: D-P1-14 (owner-approved Dec 2, 2026) amends P1-32 above —
+an explicit channel change may likewise delete all positively
+identified old-channel copies, each deletion confirmed, with the
+complete old-channel search finishing before the first deletion.
+
 ## 4. Proposed work sequence
 
 Six slices, in dependency order. Each slice ends with its own tests
@@ -476,6 +481,22 @@ Phase 1 report like a review finding.
   P1-34). No new table, no schema change: the state lives in the
   tombstone file. Specified here for reviewer confirmation at final
   plan acceptance.
+- **D-P1-14 — Explicit channel change may delete all positively
+  identified old-channel copies — APPROVED by the Product Owner
+  Dec 2, 2026 (Issue #9, Rune review of 55830d2).** Extends
+  D-P1-12 / P1-32: the approved plan reserved multi-candidate
+  deletion for explicit rebuild, but the owner now approves the
+  same treatment for an explicit channel change — it may delete
+  every positively identified (author + channel + V2 container +
+  fixed marker, P1-31) dashboard copy in the old channel, each
+  deletion confirmed (10008 = already gone), before the setting
+  moves. Two conditions from that review: (1) the complete
+  old-channel search finishes BEFORE the first deletion, so a
+  known incomplete or failed search never costs the active
+  dashboard; (2) genuinely ambiguous cases — unreadable history,
+  a failed or incomplete search, a deletion that fails
+  ambiguously — still fail closed with the setting unchanged.
+  Recovery adopt still never deletes on a guess (P1-32).
 - **D-P1-08 — Multi-guild is out of scope.** R2-007's uniqueness rule
   is per-kind, single-guild MVP. The code is written per-guild
   (F-5 serialization is keyed by guild) so a second guild later is a
@@ -505,8 +526,9 @@ not sufficient — the Phase 1-gated R2/F items are part of the gate.
    gate including guild purge (P1-25), age-based backup expiration
    verification (P1-26), full identifier-field coverage with no raw
    identifier in the purge audit/log/reply (P1-27).
-   3c. Owner decisions 1–4 in §9 are recorded as approved Dec 2, 2026
-   (anonymization, privacy host, /owner scoping, tombstone key).
+   3c. Owner decisions 1–5 in §9 are recorded as approved Dec 2, 2026
+   (anonymization, privacy host, /owner scoping, tombstone key,
+   channel-change multi-copy deletion).
    3d. Dashboard-uniqueness tests pass (P1-31, P1-32), including the
    negative acceptance tests: deletion error/timeout → no create,
    needs_review, old message still active, channel setting unchanged;
@@ -614,6 +636,14 @@ one, and everything is restylable through configuration afterwards.
    not deviation: `/owner` in Phase 1 is purge only; token, mention,
    backup-trigger, and instance-control subcommands wait for the
    phases whose features they govern (Phase 2 for tokens/mentions).
+8. **Channel change may delete all identified old-channel copies —
+   decision 5 — APPROVED Dec 2, 2026 (D-P1-14).** The owner
+   approved extending the rebuild-only multi-candidate deletion
+   rule to an explicit channel change: it may delete every
+   positively identified dashboard copy in the old channel, each
+   deletion confirmed, with the complete old-channel search
+   finishing before the first deletion. Ambiguous cases still fail
+   closed with the setting unchanged.
 
 ## 10. Risks and mitigations
 
