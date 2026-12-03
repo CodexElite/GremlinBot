@@ -390,11 +390,14 @@ unverifiable purge — acknowledgement is not proof.
 > refused while any entry is unverifiable, acknowledged or not.
 > `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` is now a marker only
 > (visible in /status as `lost-acknowledged`); publishing resumes only
-> when the keys are recovered, or after the deliberate owner reset
-> procedure in docs/backup-and-restore.md that destroys the deletion
-> record. The code, the runbook, and the privacy statement were
-> updated with it — see the second Issue #12 corrective section
-> below.
+> when the keys are recovered. (Correction, Issue #12 follow-up:
+> this note originally also named a deliberate owner reset as a way
+> back — that was never authorized. D-P1-55 authorized fail closed,
+> NOT a destructive reset; there is no reset procedure, and any
+> other recovery requires a separate explicit owner authorization,
+> which has not been granted. The code, the runbook, and the privacy
+> statement were updated with it — see the third Issue #12
+> corrective section below.)
 
 ### P1-R21 — durable persistence verification
 
@@ -835,10 +838,9 @@ marker the owner set (visible in /status as acknowledged), and
 publishing stays refused while any entry is unverifiable. The
 runbook documents recovery honestly: publishing resumes only when
 the keys are recovered (e.g. from the owner's secure copy of the
-deployment env); if the keys are truly unrecoverable, the only way
-back is a deliberate, documented owner reset procedure that
-destroys the deletion record — stated plainly, never silent or
-automatic. This supersedes the Slice 5 D-P1-36 behaviour where
+deployment env); if the keys are truly unrecoverable, publishing
+stays refused — there is no reset procedure (see the correction in
+the third Issue #12 corrective section below). This supersedes the Slice 5 D-P1-36 behaviour where
 acknowledgement re-opened publishing; the D-P1-36 and D-P1-47
 decision entries and the P1-R20 paragraph above carry
 supersession notes. The fail-closed parts that needed no owner
@@ -852,9 +854,13 @@ acknowledged state; purge still fails closed.
 
 - **D-P1-55 (owner, Dec 2, 2026) — keep publishing refused on
   key loss.** Acknowledgement is a marker only; publishing
-  resumes only on key recovery, otherwise only via the documented
-  owner reset that destroys the deletion record. Supersedes
-  D-P1-36.
+  resumes only on key recovery. No destructive reset is authorized:
+  if the keys are truly unrecoverable, publishing stays refused,
+  and any other recovery requires a separate explicit owner
+  authorization, which has not been granted. Supersedes D-P1-36.
+  (Correction, Issue #12 follow-up: the original entry named a
+  documented owner reset as the fallback — that language is
+  withdrawn; see the third Issue #12 corrective section.)
 - **D-P1-56 — cross-process backup/purge exclusion.** One shared
   kernel-flock lock file beside the database, held across the
   backup snapshot-through-rename window and the purge
@@ -977,10 +983,213 @@ acknowledged state; purge still fails closed.
   the key-scheme bullet, D-P1-36, D-P1-47, and the P1-R20
   paragraph above (supersession notes).
 - `docs/backup-and-restore.md` — lock protocol for external
-  backups; D-P1-55 recovery + owner reset procedure.
+  backups; D-P1-55 recovery (fail closed; no reset procedure).
 - `docs/privacy.md` — key-loss paragraph (D-P1-55); age-out
   wording is now "predicted".
 - `.env.example` — acknowledgement comment (D-P1-55).
 - Tests: `test/helpers.ts` (`holdLockFromChild` /
   `waitUntilLockHeld` / `releaseLockChild`), plus the seven test
   files listed above.
+
+## Corrective follow-up — Issue #12 (Rune review of 7cf9a95)
+
+Rune reviewed follow-up commit `7cf9a95` and verified CI run #35
+(run 47074263715). The shared kernel lock, guild gate recheck,
+prediction wording, and acknowledged-loss runtime gate were accepted
+in principle. Four narrow corrections remained; Slice 6 stays on hold
+until this round is accepted.
+
+### (1) D-P1-55 authorized fail closed, NOT a destructive reset (D-P1-60)
+
+**Finding.** The runbook carried an executable ledger/sentinel
+deletion procedure as the way back from total key loss, and
+env/slice language treated a reset as approved. The owner
+authorized fail closed — publishing stays refused — not a
+destructive reset.
+
+**Fix (D-P1-60).** The reset procedure is removed, not rewritten:
+the runbook no longer contains any instruction to delete
+`deletion-tombstones.json` or `deletion-tombstones.established`,
+and the env comment, the privacy statement, the tombstone module
+header, and the D-P1-55 decision entry no longer treat a reset as
+approved. What stands: publishing resumes only when the keys are
+recovered from the owner's secure copy; if they are truly
+unrecoverable, publishing stays refused; any other recovery
+requires a separate explicit owner authorization, which has not
+been granted. No old-backup resurrection: a restore re-applies the
+tombstones through the restore gate, and no backup contains the
+ledger — an old backup must never be used to bring back deleted
+data.
+
+**Code check (by inspection, recorded here because a grep-level
+assertion alone would not prove it).** No code path deletes the
+ledger or the sentinel. The complete inventory of deletion calls
+in the tombstone/backup/purge code:
+
+- `src/core/tombstones.ts` `clearRestoreMarker()` — deletes only
+  `restore-pending.json`, the restore gate marker, and only after
+  tombstones were successfully re-applied. It is the gate, not the
+  ledger.
+- `src/core/tombstones.ts` `save()` pre-rename cleanup — deletes
+  only the temp file `${filePath}.tmp-${pid}` on a pre-rename
+  failure. The live ledger is untouched on that path.
+- `src/core/backup.ts` staging cleanup, preflight probe removal,
+  and rotation — delete staging/probe files and old finalized
+  backup files in the backup directory. None touches the data
+  volume's ledger or sentinel.
+- There is no `unlinkSync` anywhere in `src/`, no
+  `removeEntry`/`deleteEntry` API on the tombstone store, and no
+  reset command, script, or helper.
+
+### (2) Backup rechecks the ledger after acquiring the lock (D-P1-61)
+
+**Finding.** The early clean check followed by a purge crash (or
+failure) releasing the lock leaves an unfinished ledger, and the
+backup then snapshots anyway: the lock excludes a live purge, but
+not a dead one that already wrote its entry.
+
+**Fix (D-P1-61).** `runBackup` re-reads the tombstone ledger state
+after acquiring the backup/purge lock and before the `VACUUM INTO`
+snapshot. An unfinished or unknown ledger releases the lock and
+defers with the same reasons as the early check
+(`purge-in-progress` / `tombstone-unreadable`). The early check
+stays as a cheap preflight with a specific reason; the lock is the
+serialization; the recheck closes the crash window between them.
+`BackupOptions` gains a test-only `onBeforeLock` hook, invoked
+after the early check and preflight and immediately before lock
+acquisition, so a test can simulate a purge crashing in exactly
+that window. Production callers never set it.
+
+**Test.** `test/integration/backup.test.ts`: clean ledger at the
+early check → the hook writes an unfinished entry (the crashed
+purge) → the backup defers `purge-in-progress` with no snapshot
+file → completing the purge lets the same run succeed. The
+interleaving is deterministic: the hook runs inside `runBackup`,
+so no wall-clock timing is involved.
+
+### (3) Tombstone rename directory fsync is strict, not best-effort (D-P1-62)
+
+**Finding.** The directory fsync after the rename was swallowed as
+best-effort, which is unsafe for durable intent before a database
+mutation: the rename gives atomicity, only a successful fsync
+gives durability. `ensureSentinel` returned early when the file
+existed, even after a prior directory-fsync failure, so recovery
+could clear the latch without ever proving the entry durable.
+
+**Fix (D-P1-62).** The directory fsync in `save()` is now strict:
+it runs in its own step after the rename, and a failure latches
+degraded exactly like a readback failure — the error no longer
+claims the ledger is unchanged, and `lastIntended` stays set so
+recovery can tell the intended write from the pre-save state.
+`ensureSentinel` now verifies the sentinel (readable JSON, version
+1; a torn or foreign file is rewritten, not trusted) and fsyncs
+the directory strictly on EVERY call, including when the file
+already exists — so a prior creation whose directory fsync failed
+is retried, and `attemptRecovery()` retries it before clearing
+the latch (it calls `ensureSentinel` when the on-disk file is
+valid). The constructor migration path gets the same retry: a
+pre-sentinel ledger whose sentinel creation fails its directory
+fsync latches degraded instead of running without one. Comments
+that conflated atomicity (rename) with durability (fsync) are
+corrected in `fsyncDir`, `save()`, and the degraded-latch field
+comment: the tombstone must be durable BEFORE the database
+mutation that deletes rows.
+
+**Tests.** `test/unit/tombstones.test.ts`, new describe "tombstone
+directory fsync is strict", four tests, all deterministic (a fake
+fs fails directory fsync on the Nth call; file fsyncs are never
+affected):
+
+- Ledger directory fsync fails after the rename → latches
+  degraded, error names the directory fsync and never claims the
+  ledger is unchanged, the renamed file on disk holds the entry
+  (proving the failure was post-rename and ambiguous), recovery
+  adopts the intended write and the store is writable again.
+- Sentinel directory fsync fails (second directory fsync in the
+  save) → latches with a sentinel error, the sentinel file exists
+  but unproven; recovery retries the fsync for the existing
+  sentinel and clears the latch.
+- Pre-sentinel ledger migration with a failing directory fsync →
+  latches on load; recovery retries the fsync and clears it.
+- Directory fsync that keeps failing → the save latches and
+  recovery stays degraded.
+
+### (4) Runbook ledger recovery requires a separately protected copy (D-P1-63)
+
+**Finding.** The runbook said to restore a corrupt or truncated
+ledger from the newest verified backup, despite database backups
+excluding the ledger — the instruction could not have worked, and
+following it would have replaced the ledger with nothing.
+
+**Fix (D-P1-63).** Ledger recovery requires a separately
+protected, verified copy of the ledger — `deletion-tombstones.json`
+together with `deletion-tombstones.established` — kept outside the
+database backups (for example, copied to the same protected
+off-host location as the backups, but as its own files), refreshed
+after every purge and at the monthly verification. Recovery is:
+stop the bot, copy the protected ledger file AND the sentinel into
+the data volume, start the bot (it validates the file on load with
+full entry validation), and confirm the copy covers the latest
+purge by comparing the newest entry's timestamps against the last
+purge. A copy that predates the last purge is missing newer
+entries and must NOT be used — the deletions it lacks would read
+as "never happened". If no protected copy exists, or the only copy
+is stale, fail closed: do not restore from a database backup (it
+has no ledger), do not delete the ledger or the sentinel, do not
+hand-edit entries, and do not restore an old backup to bring back
+deleted data. Publishing stays refused while the ledger is corrupt
+or lost. The monthly verification now refreshes the protected copy.
+
+### Decisions (D-P1-60 – D-P1-63)
+
+- **D-P1-60 — no destructive reset.** D-P1-55 authorized fail
+  closed, not a reset. No procedure deletes the ledger or
+  sentinel; keys unrecoverable means publishing stays refused;
+  any other recovery needs a separate explicit owner
+  authorization, which has not been granted; no old-backup
+  resurrection.
+- **D-P1-61 — backup post-lock ledger recheck.** After acquiring
+  the exclusion lock and before the snapshot, re-read the ledger;
+  unfinished or unknown defers with `purge-in-progress` /
+  `tombstone-unreadable`. Test-only `onBeforeLock` hook simulates
+  the purge crash in the window.
+- **D-P1-62 — strict directory fsync.** Rename is atomicity,
+  fsync is durability; a directory-fsync failure after the rename
+  latches degraded. `ensureSentinel` verifies the sentinel and
+  retries the directory fsync on every call; recovery retries it
+  before clearing the latch.
+- **D-P1-63 — ledger recovery from a separately protected copy
+  only.** A database backup never restores the ledger. The copy
+  must be verified and must cover the latest purge (no missing
+  newer entries); otherwise fail closed.
+
+### Gates after the follow-up commit
+
+- `npm test`: **29 files, 528 tests, all passing** (was 29 files /
+  523 tests; +5).
+- `npx tsc --noEmit`, `npx eslint src test`, `npx prettier
+--check .`, `npm run build`: all clean.
+- Migration 001 and `docs/schema.md` untouched; no schema change,
+  no Phase 2 work, no production deployment.
+
+### Files changed (Issue #12 second follow-up)
+
+- `src/core/tombstones.ts` — strict post-rename directory fsync
+  in `save()`; `ensureSentinel` verifies the sentinel and fsyncs
+  the directory strictly on every call; atomicity/durability
+  comments corrected; D-P1-55 header language (no reset).
+- `src/core/backup.ts` — `BackupOptions.onBeforeLock` test hook;
+  post-lock ledger recheck before the snapshot.
+- `docs/backup-and-restore.md` — reset procedure removed (D-P1-60);
+  ledger recovery from a separately protected copy (D-P1-63);
+  post-lock recheck in the coordination section; monthly
+  verification refreshes the protected ledger copy.
+- `docs/privacy.md` — key-loss paragraph (no reset, no
+  old-backup resurrection).
+- `.env.example` — acknowledgement comment (no reset).
+- `docs/phase-1-slice-5.md` — this section; D-P1-55 language
+  corrected in the correction note, the P1-R20 paragraph, and the
+  D-P1-55 decision entry (supersession notes, not silent rewrites).
+- Tests: `test/unit/tombstones.test.ts` (+4 directory-fsync
+  tests), `test/integration/backup.test.ts` (+1 post-lock recheck
+  interleaving test).

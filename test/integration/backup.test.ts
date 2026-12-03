@@ -587,4 +587,55 @@ describe('backup/purge exclusion lock (P1-R23 follow-up, D-P1-56)', () => {
     const after = runBackup(dbPath, backupDir, testLogger);
     expect(after.outcome).toBe('success');
   });
+
+  it('defers when a purge crashes between the early check and the lock: the post-lock recheck catches it', () => {
+    const dir = tempDir();
+    const { dbPath } = buildSourceDb(dir);
+    const backupDir = join(dir, 'backups');
+    mkdirSync(backupDir, { recursive: true });
+    // Clean ledger at the early check: no tombstone file, no
+    // sentinel — so the early check passes and only the post-lock
+    // recheck can save this run.
+    const store = new TombstoneStore({
+      dir,
+      keys: loadTombstoneKeys({
+        ...process.env,
+        DELETION_TOMBSTONE_KEY: 'test-only-tombstone-key-for-slice-5-tests',
+      }),
+      logger: testLogger,
+    });
+    let entryHash = '';
+    // The crash, simulated by the test hook: between the early
+    // ledger check and the lock acquisition, a purge writes its
+    // unfinished entry and dies — its lock is released with it
+    // (nothing holds the lock here), but the unfinished ledger
+    // remains. Without the post-lock recheck the backup would
+    // acquire the free lock and snapshot pre-purge rows.
+    const outcome = runBackup(dbPath, backupDir, testLogger, {
+      onBeforeLock: () => {
+        const { hash, keyVersion } = store.computeHash('person', '555555555555555555');
+        entryHash = hash;
+        store.writeEntry({
+          hash,
+          kind: 'person',
+          keyVersion,
+          status: 'in-progress',
+          steps: [],
+          counts: {},
+          createdAt: 1,
+          updatedAt: 1,
+        });
+      },
+    });
+    expect(outcome.outcome).toBe('failure');
+    expect(outcome.reason).toBe('purge-in-progress');
+    expect(outcome.backupFile).toBeNull();
+    expect(listBackupFiles(backupDir)).toEqual([]);
+    // Once the purge completes, the same run succeeds — the
+    // deferral left nothing behind and the lock was released.
+    store.updateEntry(entryHash, { status: 'completed', completedAt: 1 });
+    const after = runBackup(dbPath, backupDir, testLogger);
+    expect(after.outcome).toBe('success');
+    expect(after.backupFile).not.toBeNull();
+  });
 });

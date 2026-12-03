@@ -147,9 +147,11 @@ key cannot be finished until the owner restores the key. The bot will
 not report such a deletion complete, and will not publish while it
 stands — an acknowledged loss only records that the owner knows the
 key is gone; it never lets the bot publish again. Publishing resumes
-only when the keys are recovered. If they are truly unrecoverable, the
-only way back is a deliberate owner reset that destroys the deletion
-record (see the runbook) — it is never done silently or automatically.
+only when the keys are recovered. If they are truly unrecoverable,
+publishing stays refused: there is no reset procedure, and no old
+backup is ever restored to bring back deleted data. Any other
+recovery would need a separate explicit owner authorization, which
+has not been granted.
 
 ## Questions
 

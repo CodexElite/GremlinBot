@@ -1,5 +1,7 @@
 import {
+  closeSync as nodeCloseSync,
   existsSync,
+  fsyncSync as nodeFsyncSync,
   mkdtempSync,
   openSync as nodeOpenSync,
   readFileSync,
@@ -650,5 +652,200 @@ describe('tombstone degraded latch and verified recovery (P1-R21 follow-up, D-P1
     expect(migrated.tombstoneFileState()).toBe('ok');
     expect(migrated.isDegraded()).toBe(true);
     expect(migrated.canPublish()).toBe(false);
+  });
+});
+
+describe('tombstone directory fsync is strict (Issue #12 follow-up, R21)', () => {
+  function entryFor(store: TombstoneStore): { hash: string; keyVersion: string } {
+    return store.computeHash('person', TARGET);
+  }
+
+  function writeInProgress(store: TombstoneStore): void {
+    const { hash, keyVersion } = entryFor(store);
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+  }
+
+  /**
+   * A fake fs that fails directory fsync on the Nth call. Directory
+   * fds are identified by tracking openSync on the data dir itself
+   * — the only directory the store ever opens — so file fsyncs are
+   * never affected. The rename gives atomicity; only the directory
+   * fsync gives durability, and the tests below prove a failure
+   * latches degraded instead of being swallowed as best-effort.
+   */
+  function dirFsyncFailingFs(dir: string, failOnCall: number): TombstoneFs {
+    const dirFds = new Set<number>();
+    let calls = 0;
+    return {
+      ...nodeTombstoneFs,
+      openSync: (path, flags, mode) => {
+        const fd = nodeOpenSync(path, flags, mode);
+        if (path === dir) dirFds.add(fd);
+        return fd;
+      },
+      closeSync: (fd) => {
+        dirFds.delete(fd);
+        nodeCloseSync(fd);
+      },
+      fsyncSync: (fd) => {
+        if (dirFds.has(fd)) {
+          calls += 1;
+          if (calls === failOnCall) throw new Error('simulated directory fsync failure');
+        }
+        nodeFsyncSync(fd);
+      },
+    };
+  }
+
+  it('a directory fsync failure after the rename latches degraded; verified recovery adopts the intended write', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // Fail the ledger's own directory fsync — the first directory
+    // fsync in the save, right after the rename.
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: dirFsyncFailingFs(dir, 1),
+    });
+    let message = '';
+    try {
+      writeInProgress(store);
+    } catch (error) {
+      message = error instanceof Error ? error.message : '';
+    }
+    expect(message).toMatch(/directory fsync/);
+    // The error must NOT claim the ledger is unchanged: the rename
+    // landed, so the disk may hold the new state.
+    expect(message).not.toMatch(/unchanged/);
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
+    expect(store.listEntries()).toEqual([]);
+    // The rename did land — the ledger file on disk holds the
+    // entry, which is exactly why the failure was ambiguous.
+    expect(JSON.parse(readFileSync(join(dir, TOMBSTONE_FILENAME), 'utf8')).entries).toHaveLength(1);
+    // Verified recovery: the disk matches the intended write, and
+    // the retry of the directory fsync (via ensureSentinel) now
+    // succeeds, so the latch clears and the entry is adopted.
+    expect(store.attemptRecovery()).toBe(true);
+    expect(store.isDegraded()).toBe(false);
+    expect(store.listEntries()).toHaveLength(1);
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    expect(store.isLedgerEstablished()).toBe(true);
+    // And the store is writable again.
+    const { hash: hash2, keyVersion: keyVersion2 } = store.computeHash(
+      'person',
+      FIXTURES.moderatorId,
+    );
+    store.writeEntry({
+      hash: hash2,
+      kind: 'person',
+      keyVersion: keyVersion2,
+      status: 'in-progress',
+      steps: [],
+      counts: {},
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(store.listEntries()).toHaveLength(2);
+  });
+
+  it('a sentinel directory fsync failure latches, and recovery retries the fsync for the existing sentinel', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // Fail the SECOND directory fsync: the ledger's own fsync (call
+    // 1) succeeds, the readback verifies, and the sentinel's
+    // fsync (call 2) fails — the sentinel file exists on disk but
+    // its directory entry is not proven durable.
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: dirFsyncFailingFs(dir, 2),
+    });
+    expect(() => writeInProgress(store)).toThrow(/sentinel/);
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
+    expect(store.listEntries()).toEqual([]);
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, TOMBSTONE_FILENAME), 'utf8')).entries).toHaveLength(1);
+    // Verified recovery must retry the directory fsync for the
+    // already-existing sentinel before clearing the latch — the old
+    // ensureSentinel returned early on "exists" and would have
+    // cleared it without ever proving the entry durable.
+    expect(store.attemptRecovery()).toBe(true);
+    expect(store.isDegraded()).toBe(false);
+    expect(store.listEntries()).toHaveLength(1);
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    expect(store.isLedgerEstablished()).toBe(true);
+  });
+
+  it('a failed sentinel migration on load latches, and recovery retries the directory fsync', () => {
+    const { store, dir } = makeTestTombstones();
+    writeInProgress(store);
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    // Simulate a deployment that predates the sentinel: the ledger
+    // exists, the marker does not.
+    rmSync(join(dir, TOMBSTONE_SENTINEL_FILENAME));
+    // The migration's directory fsync fails once.
+    const migrated = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: dirFsyncFailingFs(dir, 1),
+    });
+    expect(migrated.tombstoneFileState()).toBe('ok');
+    expect(migrated.isDegraded()).toBe(true);
+    expect(migrated.canPublish()).toBe(false);
+    expect(migrated.listEntries()).toHaveLength(1);
+    // The sentinel file was created before the fsync failed.
+    expect(existsSync(join(dir, TOMBSTONE_SENTINEL_FILENAME))).toBe(true);
+    // Recovery retries the directory fsync for the existing
+    // sentinel and clears the latch.
+    expect(migrated.attemptRecovery()).toBe(true);
+    expect(migrated.isDegraded()).toBe(false);
+    expect(migrated.isLedgerEstablished()).toBe(true);
+    expect(migrated.listEntries()).toHaveLength(1);
+  });
+
+  it('a directory fsync that keeps failing keeps the store degraded', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
+    // Fail every directory fsync: the save latches, and recovery
+    // cannot clear it because the retry fails too.
+    const dirFds = new Set<number>();
+    const alwaysFailingFs: TombstoneFs = {
+      ...nodeTombstoneFs,
+      openSync: (path, flags, mode) => {
+        const fd = nodeOpenSync(path, flags, mode);
+        if (path === dir) dirFds.add(fd);
+        return fd;
+      },
+      closeSync: (fd) => {
+        dirFds.delete(fd);
+        nodeCloseSync(fd);
+      },
+      fsyncSync: (fd) => {
+        if (dirFds.has(fd)) throw new Error('simulated directory fsync failure');
+        nodeFsyncSync(fd);
+      },
+    };
+    const store = new TombstoneStore({
+      dir,
+      keys: keysWith(TEST_KEY),
+      logger: testLogger,
+      fs: alwaysFailingFs,
+    });
+    expect(() => writeInProgress(store)).toThrow(/directory fsync/);
+    expect(store.isDegraded()).toBe(true);
+    expect(store.attemptRecovery()).toBe(false);
+    expect(store.isDegraded()).toBe(true);
+    expect(store.canPublish()).toBe(false);
   });
 });

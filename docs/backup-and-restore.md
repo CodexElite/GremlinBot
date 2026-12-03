@@ -117,7 +117,11 @@ time:
 3. Confirm the tombstone file exists beside the database if any
    deletion has ever run (`deletion-tombstones.json` in the data
    volume) — it is never part of a backup payload, so a restore must
-   never be expected to bring it back.
+   never be expected to bring it back. Refresh the separately
+   protected ledger copy (ledger file + sentinel — see "Ledger
+   recovery" below) so a recovery never has to reach for a stale
+   one: a copy that predates the last purge is missing newer
+   entries and cannot be used.
 4. **Verify actual expiry, not just the date (Issue #12, P1-R23).**
    For every completed deletion, the tombstone entry records which
    backups existed at purge time (`backupsAtPurge`). A date passing
@@ -151,7 +155,11 @@ data, so the two are serialized — by a lock, not just by a check:
   completion snapshot. Whoever takes it first wins; the other
   defers (`backup-in-progress`) or fails closed and retries. The
   lock file is never deleted — every process contends on the same
-  inode.
+  inode. After acquiring the lock, the backup re-reads the ledger
+  before snapshotting: a purge that started after the early check,
+  wrote an unfinished entry, and crashed (releasing the lock) would
+  otherwise be snapshotted over — the recheck defers instead
+  (Issue #12 follow-up, R23).
 - **External backups must take the same lock.** Any live-database
   reader that is not the bot's own backup job — a volume snapshot,
   a direct `VACUUM INTO`, a `sqlite3` backup, or any other script
@@ -192,11 +200,41 @@ state); a restart does the same. If `/status` still shows
 DEGRADED after a restart, the file itself needs operator
 attention: inspect `deletion-tombstones.json` beside the database
 — if it is valid JSON with the expected entries, a restart should
-already have recovered it; if it is corrupt or truncated, restore
-it from the newest verified backup taken after the last purge and
-restart. Never hand-edit entries, and never delete the file to
-clear the latch: the file is the only record that deletions
-happened.
+already have recovered it. Never hand-edit entries, and never
+delete the file to clear the latch: the file is the only record
+that deletions happened.
+
+### Ledger recovery — a separately protected copy only (Issue #12 follow-up, R21)
+
+A database backup can never restore the ledger: the tombstone file
+is never inside a backup payload, so the newest verified backup
+contains no ledger at all. Ledger recovery requires a separately
+protected, verified copy of the ledger — `deletion-tombstones.json`
+together with `deletion-tombstones.established` — kept outside the
+database backups (for example, copied to the same protected
+off-host location as the backups, but as its own files), refreshed
+after every purge and at the monthly verification. To recover:
+
+1. Stop the bot.
+2. Copy the protected ledger file AND the sentinel into the data
+   volume beside the database, replacing whatever is there.
+3. Start the bot. It validates the file on load (full entry
+   validation, not just the envelope) and reports the entries in
+   `/status` with no DEGRADED.
+4. Confirm the copy covers the latest purge: the newest entry's
+   timestamps must be at least as new as the last purge (compare
+   against the purge reply or the audit log). A copy that predates
+   the last purge is missing newer entries and must NOT be used —
+   the deletions it lacks would read as "never happened", and a
+   future restore could bring that data back with nothing to
+   re-apply.
+
+If no protected copy exists, or the only copy is stale (missing
+newer entries), fail closed: do not restore from a database backup
+(it has no ledger), do not delete the ledger or the sentinel, do
+not hand-edit entries, and do not restore an old backup to bring
+back deleted data. Publishing stays refused while the ledger is
+corrupt or lost.
 
 ## Deletion tombstone key — generation, rotation, recovery (Slice 5, D-P1-04)
 
@@ -260,35 +298,23 @@ tombstones unverifiable, publishing refused`. It never completes
    while any entry is unverifiable. Acknowledgement is a marker that
    the loss is known, not proof that a deletion finished and not a
    way back to publishing.
-4. **If the keys are truly unrecoverable, the only way back is a
-   deliberate owner reset that destroys the deletion record.**
-   This is a manual procedure, by hand, with the bot stopped — it
-   must never happen silently or automatically, and it must be
-   recorded (deployment notes) when it happens:
-   1. Stop the bot.
-   2. Delete BOTH `deletion-tombstones.json` AND
-      `deletion-tombstones.established` from the data volume (the
-      sentinel must go too: a missing file with a standing sentinel
-      is treated as a lost ledger and the bot will refuse to start).
-      Remove `DELETION_TOMBSTONE_KEYS_LOST=acknowledged` from the
-      environment — it no longer means anything once the record is
-      gone.
-   3. Restart and verify with `/status`: no deletions recorded,
-      `Tombstone key: ok` (with a fresh key configured, or `MISSING`
-      until one is set — publishing still refuses without a key).
-   4. **Understand what was destroyed, plainly:** the tombstone
-      file was the only record that deletions happened and the only
-      thing the restore gate could re-apply. After the reset, every
-      completed deletion is unverifiable and unrecoverable; a future
-      restore of an old backup can bring back deleted data and the
-      bot will have nothing to detect or re-purge it with — the bot
-      behaves as if no deletions ever happened. Old backups that
-      could contain deleted identifiers must be treated as
-      unexpired and handled by hand (delete them, or keep them under
-      the operator's off-host retention with that knowledge). The
-      anonymized audit rows survive (they were scrubbed, not
-      deleted), but the proof that a deletion completed does not.
-5. Understand what was lost even before a reset: a future restore
+4. **If the keys are truly unrecoverable, publishing stays refused.**
+   D-P1-55 authorized fail closed, NOT a destructive reset: there
+   is no procedure in this runbook to delete the tombstone file or
+   the sentinel to get publishing back, and no approved way to
+   destroy the deletion record. Any other recovery requires a
+   separate explicit owner authorization, which has not been
+   granted — do not improvise one. Do not restore an old backup to
+   bring back deleted data: a restore re-applies the tombstones
+   through the restore gate (above), and no backup contains the
+   ledger — an old backup must never be used to resurrect deleted
+   identifiers.
+5. Understand what was lost: a future restore cannot re-apply the
+   old deletions automatically (their identifiers cannot be matched
+   without the key). If a restore is ever needed after a key loss,
+   treat every old tombstone as a manual review item: check the
+   restored database for the deleted persons' data by hand before
+   publishing resumes.
    cannot re-apply the old deletions automatically (their
    identifiers cannot be matched without the key). If a restore is
    ever needed after a key loss, treat every old tombstone as a

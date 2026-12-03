@@ -53,10 +53,13 @@ import { ConfigError } from './errors.js';
  * behaviour where `DELETION_TOMBSTONE_KEYS_LOST=acknowledged`
  * re-opened publishing). The env var is now only a marker that the
  * owner knows the loss, visible in /status as `lost-acknowledged`;
- * publishing resumes only when the keys are recovered, or after the
- * deliberate owner reset procedure in docs/backup-and-restore.md
- * that destroys the deletion record. Old entries are kept but
- * marked unverifiable, never deleted, never re-verified.
+ * publishing resumes only when the keys are recovered. If they are
+ * truly unrecoverable, publishing stays refused: D-P1-55 authorized
+ * fail closed, NOT a destructive reset — there is no approved
+ * procedure to delete the ledger or sentinel to get publishing
+ * back, and any other recovery requires a separate explicit owner
+ * authorization, which has not been granted. Old entries are kept
+ * but marked unverifiable, never deleted, never re-verified.
  *
  * Entry identity across rotation (P1-R20, D-P1-47): a tombstone's
  * identity is its STORED hash, not a hash recomputed under the
@@ -441,14 +444,14 @@ export class TombstoneStore {
   private ledgerEstablished: boolean;
   /**
    * Degraded latch (P1-R21 follow-up, D-P1-58): once a save fails
-   * ambiguously — after the rename, at readback or sentinel
-   * creation — the on-disk state is UNKNOWN, not "unchanged", so the
-   * store stops trusting its cache. While latched, every write is
-   * refused and publishing is refused, until `attemptRecovery()`
-   * re-reads the file from disk and confirms it matches either the
-   * intended state or the pre-save state. A failure before the
-   * rename does not latch: the live file was never touched, so the
-   * old state is provably intact.
+   * ambiguously — after the rename, at directory fsync, readback,
+   * or sentinel creation — the on-disk state is UNKNOWN, not
+   * "unchanged", so the store stops trusting its cache. While
+   * latched, every write is refused and publishing is refused,
+   * until `attemptRecovery()` re-reads the file from disk and
+   * confirms it matches either the intended state or the pre-save
+   * state. A failure before the rename does not latch: the live
+   * file was never touched, so the old state is provably intact.
    */
   private degraded = false;
   /**
@@ -547,9 +550,12 @@ export class TombstoneStore {
    * when the cache is also empty — a first write that never
    * landed; a missing file against a non-empty cache is a loss,
    * never a recovery. On success the cache is adopted from disk,
-   * the sentinel is ensured when a ledger exists, and the latch
-   * clears. Never throws for a merely unreadable file — that is a
-   * failed recovery, not a crash.
+   * the sentinel is ensured when a ledger exists — which retries
+   * the strict directory fsync (Issue #12 follow-up, R21), so a
+   * latch caused by a failed directory fsync clears only once the
+   * fsync is proven to work — and the latch clears. Never throws
+   * for a merely unreadable file — that is a failed recovery, not a
+   * crash.
    */
   attemptRecovery(): boolean {
     const onDisk = this.readFile();
@@ -617,33 +623,51 @@ export class TombstoneStore {
   }
 
   /**
-   * Create the establishment sentinel if it is missing, and fsync
-   * the DIRECTORY strictly afterwards: the sentinel's durability
+   * Create the establishment sentinel if it is missing, verify it,
+   * and fsync the DIRECTORY strictly afterwards — on EVERY call,
+   * even when the file already exists. The sentinel's durability
    * is the directory entry, not just the file bytes (P1-R21
    * follow-up, D-P1-58) — a file fsync alone does not prove the
-   * name survives a crash. Throws when the sentinel cannot be
-   * created or durably recorded; callers latch degraded on that.
-   * A no-op when the sentinel already exists.
+   * name survives a crash. A prior creation whose directory fsync
+   * failed may have left the file present but not durable, so
+   * returning early on "exists" would leave that unproven forever:
+   * the directory fsync is retried here, and recovery
+   * (`attemptRecovery()`) retries it before clearing the latch by
+   * calling this method. A sentinel that exists but is unreadable
+   * or malformed is rewritten, not trusted — a torn write is not
+   * proof of establishment. Throws when the sentinel cannot be
+   * created, verified, or durably recorded; callers latch degraded
+   * on that.
    */
   private ensureSentinel(): void {
-    if (this.fs.existsSync(this.sentinelPath)) return;
-    const fd = this.fs.openSync(this.sentinelPath, 'w', 0o600);
+    let valid = false;
     try {
-      this.fs.writeFileSync(fd, JSON.stringify({ version: 1, createdAt: Date.now() }));
-      this.fs.fsyncSync(fd);
-    } finally {
-      this.fs.closeSync(fd);
+      const parsed: unknown = JSON.parse(this.fs.readFileSync(this.sentinelPath, 'utf8'));
+      valid = isRecord(parsed) && parsed.version === 1;
+    } catch {
+      valid = false;
+    }
+    if (!valid) {
+      const fd = this.fs.openSync(this.sentinelPath, 'w', 0o600);
+      try {
+        this.fs.writeFileSync(fd, JSON.stringify({ version: 1, createdAt: Date.now() }));
+        this.fs.fsyncSync(fd);
+      } finally {
+        this.fs.closeSync(fd);
+      }
     }
     this.fsyncDir();
   }
 
   /**
    * Fsync the data directory so a rename or a new file name is
-   * durable. Throws on failure: callers decide whether that is
-   * best-effort (the tombstone file's own directory fsync, where
-   * the file fsync + rename already give the atomicity) or strict
-   * (the sentinel, whose durability IS the directory entry —
-   * P1-R21 follow-up, D-P1-58).
+   * durable. Throws on failure. The rename gives ATOMICITY only —
+   * the new file appears whole or not at all — while only a
+   * successful fsync gives DURABILITY, i.e. proof the rename
+   * survives a crash. The two must not be conflated: a tombstone
+   * must be durable BEFORE the database mutation that deletes rows,
+   * so a directory-fsync failure is a durability failure, never
+   * best-effort — callers must latch degraded on it (see `save()`).
    */
   private fsyncDir(): void {
     const dirFd = this.fs.openSync(this.dir, 'r');
@@ -954,12 +978,17 @@ export class TombstoneStore {
    * Failure semantics, and why they differ by step (P1-R21
    * follow-up): a failure BEFORE the rename leaves the live file
    * untouched, so the error may honestly say the previous ledger
-   * is unchanged and the store does NOT latch. A failure AT
-   * readback or sentinel creation happens AFTER the rename — the
-   * disk may hold the new state, the old state, or neither — so
-   * the error must NOT claim the ledger is unchanged: the store
-   * latches degraded, refuses further writes and publishing, and
-   * waits for `attemptRecovery()` to establish what is on disk.
+   * is unchanged and the store does NOT latch. A failure AT the
+   * directory fsync, readback, or sentinel creation happens AFTER
+   * the rename — the disk may hold the new state, the old state,
+   * or neither — so the error must NOT claim the ledger is
+   * unchanged: the store latches degraded, refuses further writes
+   * and publishing, and waits for `attemptRecovery()` to establish
+   * what is on disk. The rename gives atomicity; only the
+   * directory fsync gives durability, and the tombstone must be
+   * durable before the database mutation that deletes rows — so
+   * the directory fsync is strict, never best-effort (Issue #12
+   * follow-up, R21).
    */
   private save(nextEntries: TombstoneEntry[]): void {
     const tmpPath = `${this.filePath}.tmp-${process.pid}`;
@@ -982,12 +1011,6 @@ export class TombstoneStore {
         this.fs.closeSync(fd);
       }
       this.fs.renameSync(tmpPath, this.filePath);
-      try {
-        this.fsyncDir();
-      } catch {
-        // Directory fsync is best effort (some filesystems refuse it);
-        // the file fsync + rename already gives the atomicity.
-      }
     } catch (error) {
       // Before the rename: the live file was never touched, so the
       // previous ledger IS unchanged and no latch is needed.
@@ -999,6 +1022,23 @@ export class TombstoneStore {
       }
       throw new ConfigError(
         `Tombstone write failed; the previous ledger is unchanged: ${error instanceof Error ? error.message : 'unknown error'}`,
+      );
+    }
+    // Post-rename directory fsync is STRICT: the rename alone only
+    // proves the new file appears atomically, not that it survives
+    // a crash. A failure here is ambiguous — the disk may hold the
+    // new state or the old one — so latch degraded exactly as a
+    // readback failure would, and do NOT clear `lastIntended`:
+    // recovery needs it to tell the two states apart.
+    try {
+      this.fsyncDir();
+    } catch (error) {
+      this.latchDegraded(
+        'Tombstone directory fsync failed after rename; the on-disk ledger state is unknown. The store is latched degraded and publishing is refused until the ledger is verified.',
+        error,
+      );
+      throw new ConfigError(
+        'Tombstone directory fsync failed after rename; the on-disk ledger state is unknown. The store is latched degraded and publishing is refused until the ledger is verified.',
       );
     }
     // Verify from disk: the proof a write landed is the file, not

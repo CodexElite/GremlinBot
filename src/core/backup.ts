@@ -112,6 +112,15 @@ export interface BackupOptions {
   verify?: (db: Database.Database) => boolean;
   /** Injectable clock for tests. */
   now?: () => number;
+  /**
+   * Test-only hook, invoked after the early ledger check and
+   * preflight, immediately before the exclusion lock is acquired.
+   * It exists so a test can simulate a purge crashing in exactly
+   * that window (write an unfinished tombstone entry, release the
+   * lock) and prove the post-lock recheck below defers instead of
+   * snapshotting. Production callers never set it.
+   */
+  onBeforeLock?: () => void;
 }
 
 /** Directory holding the status file: beside the database, on the data volume. */
@@ -384,7 +393,10 @@ export function readBackupJobHealth(
  * good backup. The snapshot-through-rename window is serialized
  * against purges by the backup/purge exclusion lock (P1-R23
  * follow-up, D-P1-56) — the ledger check before it is only an early
- * deferral, not the serialization.
+ * deferral, not the serialization — and the ledger is re-read after
+ * the lock is acquired, so a purge that crashed after the early
+ * check still defers instead of snapshotting (Issue #12 follow-up,
+ * R23).
  *
  * Never throws for a backup failure; the caller decides the process exit
  * code from the returned outcome.
@@ -434,7 +446,9 @@ export function runBackup(
   // it; the previous verified backups are untouched. This ledger
   // check is only a cheap early deferral with a specific reason —
   // it is NOT the serialization (a check-then-act race remains
-  // between it and the snapshot). The lock below is.
+  // between it and the snapshot). The lock below is the
+  // serialization, and the recheck after it covers a purge that
+  // started after this check and crashed before the lock was taken.
   const ledgerState = tombstoneLedgerState(statusDir);
   if (ledgerState === 'unfinished' || ledgerState === 'unknown') {
     const reason = ledgerState === 'unfinished' ? 'purge-in-progress' : 'tombstone-unreadable';
@@ -483,6 +497,11 @@ export function runBackup(
   // file after the rename cannot resurrect deleted data in a
   // purge's snapshot (a file the snapshot lists and rotation then
   // deletes reads as "gone", i.e. verified).
+  //
+  // Test-only hook: a purge crashing between the early check and
+  // the lock acquisition is simulated by writing an unfinished
+  // entry here (see `BackupOptions.onBeforeLock`).
+  options.onBeforeLock?.();
   const backupPurgeLock = new FileLock(join(statusDir, BACKUP_PURGE_LOCK_FILENAME));
   let lockHeld: boolean;
   try {
@@ -521,6 +540,36 @@ export function runBackup(
     logger.fatal(
       { reason },
       'backup deferred: the backup/purge exclusion lock is held by another process',
+    );
+    writeBackupStatus(statusDir, outcome, logger);
+    return outcome;
+  }
+
+  // Post-lock recheck (Issue #12 follow-up, R23): the early check
+  // above is a preflight, and the lock is the serialization — but
+  // the lock alone does not cover a purge that already crashed. A
+  // purge can start after the early check, write an unfinished
+  // entry, and crash (the kernel releases its lock on death),
+  // leaving an unfinished ledger behind; this backup then acquires
+  // the free lock and would snapshot pre-purge rows if it trusted
+  // the early check. So the ledger is re-read AFTER the lock is
+  // held and BEFORE the snapshot: an unfinished or unknown ledger
+  // releases the lock and defers, with the same reasons as the
+  // early check. A purge still running holds the lock, so it can
+  // never be the one that left the ledger in this state.
+  const rechecked = tombstoneLedgerState(statusDir);
+  if (rechecked === 'unfinished' || rechecked === 'unknown') {
+    const reason = rechecked === 'unfinished' ? 'purge-in-progress' : 'tombstone-unreadable';
+    backupPurgeLock.release();
+    const outcome = failure(
+      reason,
+      preflight.dbBytes,
+      preflight.freeBytes,
+      preflight.requiredBytes,
+    );
+    logger.fatal(
+      { reason },
+      'backup deferred: the tombstone ledger changed after the early check; a deletion purge may be in flight or the ledger is unreadable',
     );
     writeBackupStatus(statusDir, outcome, logger);
     return outcome;
