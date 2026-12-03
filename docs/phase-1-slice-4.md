@@ -203,6 +203,10 @@ Spec §3 command table; Spec §7 permission controls).
   settings service's write path for a window measured in
   microseconds; the tick already exists as the demonstrably
   recoverable fallback for exactly this case.
+  **Superseded by D-P1-26** (Issue #11 corrective, owner-approved
+  Dec 2, 2026): set + audit + render enqueue are now atomic in one
+  transaction. The 5-minute tick remains a fallback for other
+  failure modes; it is no longer the cover for this window.
 - **D-P1-22 — `/dashboard refresh` is a new facade, not a reuse of
   `reattach`.** Rationale: `reattach` is startup semantics (recover
   an unknown state after a restart); refresh is an explicit operator
@@ -316,21 +320,255 @@ Spec §3 command table; Spec §7 permission controls).
   definitions, that real interaction payloads parse the same way,
   or that the real gateway's REST calls behave like the fake. The
   first real exercise is the Slice 6 test-guild run.
-- **`/status` replies do not set `allowedMentions`.** Its replies
-  render only fixed status text (no user-controlled content can
-  carry a mention), so this was left untouched as out of scope.
-  If Rune wants strict P1-30 uniformity there, it is a two-line
-  change in `src/discord/client.ts`.
+- **`/status` replies now set `allowedMentions`.** Fixed in the
+  Issue #11 corrective (P1-R19): all five reply sites in
+  `src/discord/client.ts` set `allowedMentions: { parse: [] }`,
+  with assertions in `test/unit/discord-client.test.ts`. The
+  original reason for leaving it out (fixed status text only) still
+  holds; uniformity was the point, not a vulnerability.
 - **No way to clear a setting value via `/config set`.** The
   settings service rejects empty strings, so a branding value (for
   example) cannot be unset from Discord — it can only be replaced.
   An unset mechanism needs an owner decision (a `/config unset`
   subcommand, or an explicit sentinel) in a later slice.
-- **`privileged_role_ids` has no defined meaning.** It is an
-  R2-002.3 minimum key that nothing in the code consults. If it was
-  meant to confer a tier, that needs a plan correction (D-P1-15
-  notes this for Rune).
+- **`privileged_role_ids` grants nothing.** It is an R2-002.3
+  minimum key that nothing in the code consults. The owner accepted
+  this in the Issue #11 corrective: the key is inert for this
+  private deployment; if it was meant to confer a tier, that needs
+  a plan correction (D-P1-15 notes this for Rune).
 - **Registration re-PUTs the whole command set on every start.**
   Discord allows 200 command creations per day; a restart storm
   could in theory approach that, but the PUT is idempotent and
   startup is the only caller.
+
+## Corrective review — Issue #11 (P1-R15–P1-R19)
+
+Rune reviewed Slice 4 at `cf84353` (CI run #30 green) and opened
+Issue #11 with five findings. All five are addressed here; Slice 5
+remains on hold, and no schema change, Phase 2 work, or production
+deployment is included. The plan's traceability tables were not
+touched (Prettier reflow); new decisions are recorded here only.
+
+### P1-R15 — Defer before slow work (D-P1-28)
+
+Discord requires an interaction acknowledgement within 3 s, but
+`/dashboard refresh`, `/dashboard rebuild`, and the
+`dashboard_channel_id` channel move can await a 1000-message search,
+deletions, and the serialized executor before replying. The router
+now defers ephemeral **after authorization, before dispatch** for
+those commands, and answers by `editReply` thereafter; every other
+command still answers with a single direct reply. The deferral is
+deliberate in its placement: authorizing first keeps a denial a
+single ephemeral reply (no deferral spent on a caller who was never
+allowed in), and deferring before dispatch keeps the 3 s budget
+independent of how slow the dashboard work is. A failed deferral
+logs a warning and falls back to a direct reply — Discord will
+reject the second attempt if the deferral actually landed, so the
+fallback is best-effort by design and the log is the audit trail.
+Tests assert the deferral's invocation order precedes the first
+Discord call, that a failure after defer surfaces via exactly one
+`editReply`, that a failure before defer is a single reply, and
+that a throwing deferral falls back to a single direct reply.
+
+### P1-R16 — Bound all replies to 2000 UTF-16 units (D-P1-29)
+
+List truncation capped lines at 50 but never enforced Discord's
+2000 UTF-16 content limit, and the service permits 4000-char values,
+so `/config view` and `/config set` could exceed it. Every reply now
+passes through one bounded `respond()` path: `truncateText` with a
+2000-unit budget, code-point safe (a surrogate pair is never split;
+a grapheme cluster may be — the budget is in UTF-16 units because
+that is what Discord counts). `truncateLines` drops whole lines
+from the end first and truncates only a single over-long line, so
+omission counts stay exact: kept lines + omitted lines = the total
+in the window. `/config view` (all keys) caps each value at 100
+chars before the line budget applies; `/config set` confirms a
+value longer than 200 chars without echoing it. Bounding happens
+before the edit is attempted, so a committed mutation can never
+report false failure because its confirmation was too long to send.
+Tests cover a 4000-char single-key view, a 15-broadcast emoji list
+with an exact omission count and no split surrogates, and a
+4000-char set that still stores.
+
+### P1-R17 — Fail closed on guild and member (D-P1-30)
+
+Two holes: `resolveActorTier` could grant moderator when the guild
+had no owner (`guildOwnerId === null`) and the caller held a
+matching role, and the router never checked
+`interaction.guildId` against `ctx.guildId`. A null guild owner now
+resolves to member immediately, before any role check — roles
+without a guild prove nothing. A foreign guild is denied and
+audited with reason `foreign-guild` before the tier gate runs. And
+malformed option extraction can no longer bypass the denial audit:
+the router determines the required tier and writes the denial audit
+with non-throwing option reads first; strict option parsing happens
+only after authorization passes. A member with broken options is
+denied and audited with the command falling back to its bare name;
+an owner with broken options gets the generic safe error and no
+denial row. Tests cover all four cases.
+
+### P1-R18 — Strict validation in the shared service (D-P1-31)
+
+`validateConfigValue` lived only in the slash handler, so any other
+writer could store an unvalidated value. It moved to
+`src/config/settings-validation.ts` as `validateSettingValue` and
+the service is now the single enforcement point: `set`,
+`setWithRenderEnqueue`, and `authorizeAndValidate` all run it, with
+authorization checked **before** validation (a member with a bad
+value gets a denial, not a validation hint). The strict rules cover
+`branding_color` (hex `#rrggbb` only — the renderer's
+`parseAccentColor` is deliberately lenient and falls back to a
+default, so it cannot be the validator), plus the existing
+URL/timezone/integer/boolean/JSON rules. Malformed actors are
+rejected safely (`requireWriter`: audited as `'unknown'`,
+`NotAuthorizedError`). Audit entries never carry the value, and
+validation errors name the key and the rule, never the rejected
+value — including the timezone error, which no longer echoes its
+input. The strict per-key rules run before the generic shape
+checks, so the more specific error wins (an empty branding name is
+"1–100 characters", not "non-empty").
+
+### P1-R18 atomicity — D-P1-26 (owner-approved Dec 2, 2026; supersedes D-P1-21)
+
+The owner chose atomic: the settings write, its audit entry, and
+the dashboard-edit enqueue land in **one transaction**. The seam is
+`SettingsService.setWithRenderEnqueue(key, value, actor, enqueue)`:
+the service opens one `db.transaction`, applies the write and its
+audit inside it, then runs the caller-supplied enqueue step inside
+the same transaction. better-sqlite3 nests transactions as
+savepoints, so an enqueue step that opens its own transaction still
+holds — and a throwing enqueue rolls the setting and its audit
+entry back. The service does not know about the outbox; the handler
+supplies the step and wakes the dispatcher only after the
+transaction commits, never inside it. The 5-minute tick remains a
+fallback for other failure modes (a lost wake, a crashed dispatch);
+it is no longer the cover for this window. A regression test proves
+both directions: a throwing enqueue leaves the old value, no new
+audit row, and no job; the happy path enqueues exactly one job
+with reason `config:<key>`.
+
+### P1-R19 — Partial moves and the refresh gate (D-P1-27)
+
+A channel move could commit the setting before the destination
+create failed, yet the reply always said the setting was unchanged.
+`changeChannel` now returns `partialMove: true` on that path
+(setting moved, old dashboard deleted, destination create failed),
+and the reply says so — naming the new channel and pointing at
+`/dashboard rebuild` to finish the move — instead of claiming
+nothing changed. The durable barrier
+(`change-channel-delete-in-progress`) stands, so nothing automatic
+will create in the new channel until an admin resolves it.
+
+Refresh's adminRetry semantics were the second half of the finding.
+`refresh()` now calls `ensureDashboard()` with **no** adminRetry
+(D-P1-27): a refresh never bypasses an unresolved ambiguous
+create/destructive barrier to post a fresh message. Verified
+outcomes still resolve create-intent gates — a fetched-hash no-op
+proves the stored dashboard is live, and a single-candidate adopt
+is a verified recovery — but anything else reports needs-review
+`review-gate` and leaves the barrier in place. A rebuild, as a
+deliberate admin operation, is the path that finishes a partial
+move or clears a destructive barrier. `/status` replies set
+`allowedMentions: { parse: [] }` at all five reply sites for
+uniformity with the admin suite.
+
+### Decisions added
+
+- **D-P1-26 — Atomic set + audit + render enqueue.** Owner-approved
+  Dec 2, 2026. Supersedes D-P1-21. See above.
+- **D-P1-27 — Refresh never bypasses the review gate for creates.**
+  `refresh()` calls `ensureDashboard()` with no adminRetry; verified
+  outcomes (fetched-hash no-op, single-candidate adopt) still clear
+  create-intent gates. Rationale: refresh is an operator's "make it
+  current" action, not a recovery decision — letting it create over
+  an unresolved ambiguity would silently choose a dashboard state
+  nobody verified, and could resurrect a duplicate after a partial
+  move.
+- **D-P1-28 — Defer ephemeral after authorization, before dispatch.**
+  Rationale: see P1-R15 — the deferral must be independent of the
+  work's duration, and a denial must stay a single reply.
+- **D-P1-29 — 2000 UTF-16 reply bound on one path.** Rationale: a
+  bound enforced in each handler would drift; one `respond()` path
+  makes the limit structural, and bounding before the edit keeps a
+  committed mutation from reporting false failure.
+- **D-P1-30 — Fail closed on missing guild/member and foreign guild.**
+  Rationale: a null guild owner means "no guild context", not "no
+  owner to compare against" — treating it as a pass would let role
+  membership alone confer a tier.
+- **D-P1-31 — Strict validation in the shared settings service.**
+  Rationale: the service is the only writer every path shares; a
+  rule that lives in one handler is a rule the next writer bypasses.
+
+### Owner acceptances recorded
+
+- **Moderator-only `/privacy` accepted** for the current private
+  deployment (confirms D-P1-23). The privacy statement, retention,
+  and deletion requirements remain in scope for Slice 5.
+- **Role mapping D-P1-15 accepted** (guild owner = owner;
+  admin/moderator role holders = moderator; no Discord permission
+  grants a tier).
+- **No `/config unset` for now.** A setting can only be replaced,
+  not cleared, from Discord.
+- **`privileged_role_ids` grants nothing.** The key is inert; if it
+  was meant to confer a tier, that needs a plan correction.
+
+### Tests (Issue #11)
+
+- `test/unit/settings.test.ts` — 7 new tests: authorize-before-
+  validation, malformed actor (5 shapes), `branding_color` strict
+  accept/reject, sensitive-value audit carries no value, atomicity
+  (throwing enqueue rolls back setting + audit; happy path enqueues
+  exactly one job and wakes the dispatcher).
+- `test/unit/admin-tiers.test.ts` — 1 new test: null guild owner +
+  both role IDs resolves to member.
+- `test/integration/admin-commands.test.ts` — 16 new tests: deferral
+  order (rebuild before first send, refresh before edit), failure
+  after defer (one `editReply`), failure before defer (single
+  reply), failed deferral fallback; 4000-char view bound with the
+  setting intact; emoji list bound with exact omission count and no
+  split surrogates; foreign guild denied + audited
+  (`foreign-guild`); null guild owner denied; malformed options for
+  member (denied + audited) and owner (safe error, no denial row);
+  `branding_color` set/reject; sensitive-key set never echoes the
+  value; handler-level atomicity (throwing outbox stub rolls the
+  setting and audit back; happy path enqueues exactly one
+  `config:branding_name` job); partial move (setting moved, old
+  dashboard deleted, barrier stands; refresh reports `review-gate`
+  and leaves the barrier; rebuild finishes the move). 7 existing
+  tests converted to the deferral contract (4 dashboard
+  refresh/rebuild, 3 channel move).
+- `test/unit/dashboard-lifecycle.test.ts` — 4 new tests: refresh
+  does not bypass a create barrier (no second send, barrier
+  stands); refresh with a verified live dashboard clears a stale
+  create barrier; refresh does not clear a rebuild-delete barrier
+  (rebuild still resolves it); destination-create failure is a
+  partial move with the setting moved.
+- `test/unit/discord-client.test.ts` — `allowedMentions` assertions
+  added to the `/status` success and denial tests.
+- Two existing render-diagnostics tests now write the invalid Twitch
+  URL through `SettingsRepository` directly: the service rejects it
+  at write time, so the only way such a value can be stored is one
+  that predates strict validation — and the renderer's lenient path
+  still has to handle it.
+
+### Gates
+
+- `npm test`: **24 files, 412 tests, all passing** (was 384; +28).
+- `npx tsc --noEmit`: clean.
+- `npx eslint src test`: clean.
+- `npx prettier --check .`: clean.
+- `npm run build`: clean.
+- Migration 001 and `docs/schema.md` untouched (verified with
+  `git status` / `git diff` before reporting).
+
+### Open items
+
+- **CI evidence is the parent's job.** The subagent cannot run the
+  live-browser CI check; run #31 (or the next run on this branch)
+  needs verification before Rune's review.
+- **No live Discord verification** — Slice 6 test-guild run, as
+  before.
+- **The executor `stop()` timing test flaked once** under full-suite
+  load (5/10/30 ms sleeps) and passed 3/3 when run alone. The
+  executor was not touched by this corrective; treated as a
+  pre-existing load flake, not a regression.

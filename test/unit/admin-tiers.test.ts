@@ -29,6 +29,7 @@ const ADMIN_ROLE_ID = '888888888888888888';
 function buildSettings() {
   const db = createTestDb();
   const settings = new SettingsService(
+    db,
     new SettingsRepository(db),
     new AuditRepository(db),
     testLogger,
@@ -108,6 +109,7 @@ describe('resolveActorTier (D-P1-15)', () => {
   it('an unset role key grants nothing', () => {
     const db = createTestDb();
     const settings = new SettingsService(
+      db,
       new SettingsRepository(db),
       new AuditRepository(db),
       testLogger,
@@ -125,6 +127,19 @@ describe('resolveActorTier (D-P1-15)', () => {
     expect(resolveActorTier({ userId: MEMBER_ID, guildOwnerId: null, roleIds: [] }, settings)).toBe(
       'member',
     );
+  });
+
+  it('a null guild owner with matching roles is still member (P1-R17)', () => {
+    const settings = buildSettings();
+    // Roles without a guild prove nothing: even a caller carrying
+    // both configured role IDs must not be promoted when there is
+    // no guild owner to compare against.
+    expect(
+      resolveActorTier(
+        { userId: MODERATOR_ID, guildOwnerId: null, roleIds: [MOD_ROLE_ID, ADMIN_ROLE_ID] },
+        settings,
+      ),
+    ).toBe('member');
   });
 });
 

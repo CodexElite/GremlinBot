@@ -121,12 +121,20 @@ export interface EnsureResult {
  * and the dashboard was delivered in the new channel. `no-op` means
  * the dashboard was already in the requested channel. `needs-review`
  * means the move stopped safely — the setting is unchanged and the
- * old dashboard stays active. */
+ * old dashboard stays active — UNLESS `partialMove` is set: then the
+ * setting DID move and the old dashboard WAS deleted, but the
+ * destination create failed (P1-R19). The partial state is durable
+ * (the `change-channel-delete-in-progress` barrier stays engaged)
+ * and only a `/dashboard rebuild` finishes it. */
 export interface ChangeChannelResult {
   outcome: 'changed' | 'no-op' | 'needs-review';
   messageId?: string;
   reason?: string;
   diagnostics?: LinkDiagnostic[];
+  /** Present only when true: the setting moved but the destination
+   * create failed. Absent on every clean failure, so existing
+   * exact-shape assertions keep passing. */
+  partialMove?: boolean;
 }
 
 /** Dependencies for the dashboard lifecycle. The lifecycle owns no
@@ -792,16 +800,19 @@ export class DashboardLifecycle {
    * stored message.
    *
    * Order note: the setting is updated BEFORE the create, not after.
-   * If the create then fails, the next cycle finds the stored message
-   * missing and recovers into the new channel (the setting already
-   * points there) — the failure self-heals instead of stranding a
-   * second dashboard in the new channel with state pointing at the
-   * old one. The setting update and the state write are deliberately
-   * not one transaction: the Discord create sits between them, and a
-   * failed local transaction after a successful create is the
-   * stranding case this order avoids. The setting write is
-   * epoch-fenced (P1-R14): verifyEpoch runs immediately before it,
-   * with no await in between.
+   * If the create then fails, the setting already points at the new
+   * channel and the stored message is gone, so the next cycle would
+   * recover into the new channel — but the `change-channel-delete-
+   * in-progress` barrier blocks automatic creates until an admin
+   * rebuilds (P1-R19, D-P1-27). That is deliberate: an automatic
+   * create after a failed destination create could duplicate the
+   * dashboard if the failed send actually landed beyond the
+   * recovery search's view. The setting write is epoch-fenced
+   * (P1-R14): verifyEpoch runs immediately before it, with no await
+   * in between. The setting update and the state write are
+   * deliberately not one transaction: the Discord create sits
+   * between them, and a failed local transaction after a successful
+   * create is the stranding case this order avoids.
    */
   async changeChannel(newChannelId: string, actor: unknown): Promise<ChangeChannelResult> {
     this.requireModerator(actor, 'dashboard.channel.change');
@@ -900,9 +911,18 @@ export class DashboardLifecycle {
         ...diagnostics,
       });
     }
+    // P1-R19 — partial move: the setting committed and the old
+    // dashboard is gone, but the destination create failed. The
+    // result says so (`partialMove`), the barrier recorded above
+    // stays engaged (only a rebuild resolves it), and the next
+    // cycle recovers into the new channel once an admin rebuilds —
+    // a refresh cannot finish it, because the barrier blocks
+    // automatic creates (D-P1-27). Never report this as "the setting
+    // was not changed": it was.
     return this.completeChange({
       outcome: 'needs-review',
       reason: result.reason ?? result.outcome,
+      partialMove: true,
       ...diagnostics,
     });
   }
@@ -1201,17 +1221,25 @@ export class DashboardLifecycle {
   /**
    * Admin refresh (Slice 4, `/dashboard refresh`): regenerate the
    * dashboard and edit it in place when it changed. This is the
-   * admin-facing equivalent of the dispatcher's tick path, but with
-   * adminRetry semantics — an explicit refresh by a moderator resolves
-   * a blocking review gate for a create, the same way rebuild and
-   * channel change do. It never bypasses ownership fencing:
-   * ensureDashboard verifies the epoch before every Discord call.
-   * It is deliberately separate from `reattach` (startup semantics):
-   * reattach recovers an unknown state after a restart, while refresh
-   * is an operator's explicit "make it match the database now".
+   * admin-facing equivalent of the dispatcher's tick path, but it is
+   * deliberately NOT an adminRetry operation (P1-R19, D-P1-27): a
+   * refresh must never bypass an unresolved ambiguous-create or
+   * destructive barrier to post a fresh message. When the live
+   * dashboard is verified (fetched hash matches, or a found
+   * candidate is adopted) the outcome itself resolves the
+   * create-intent gates; when no stored message exists, no
+   * candidate is found, and a barrier is engaged, refresh reports
+   * needs-review (`review-gate`) and leaves the barrier in place —
+   * only rebuild or a channel change, which re-verify by searching
+   * and confirming deletions, may create then. It never bypasses
+   * ownership fencing: ensureDashboard verifies the epoch before
+   * every Discord call. It is deliberately separate from `reattach`
+   * (startup semantics): reattach recovers an unknown state after a
+   * restart, while refresh is an operator's explicit "make it match
+   * the database now" — without creating anything unresolved.
    */
   async refresh(actor: unknown): Promise<EnsureResult> {
     this.requireModerator(actor, 'dashboard.refresh');
-    return this.ensureDashboard({ adminRetry: true });
+    return this.ensureDashboard();
   }
 }

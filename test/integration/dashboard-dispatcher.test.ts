@@ -29,7 +29,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 function buildHarness(opts: { channelConfigured?: boolean; ready?: boolean } = {}) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
-  const settings = new SettingsService(new SettingsRepository(db), audit, testLogger);
+  const settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
   const lock = new InstanceLock(db, 60, testLogger);
   expect(lock.acquire()).toBe(true);
   const gateway = new FakeDashboardGateway(BOT_ID);
@@ -406,8 +406,11 @@ describe('dashboard dispatcher — Issue #9 corrective (P1-R10, P1-R11, P1-R14)'
   });
 
   it('render diagnostics surface on the dispatcher for /status', async () => {
-    const { dispatcher, settings, owner } = buildHarness();
-    settings.set('twitch_channel_url', 'not-a-url', owner);
+    const { db, dispatcher, owner } = buildHarness();
+    // Repository write: the service rejects an invalid URL at write
+    // time (P1-R18); this value predates strict validation, and the
+    // renderer must still diagnose it leniently instead of failing.
+    new SettingsRepository(db).upsert('twitch_channel_url', 'not-a-url', owner.id);
     dispatcher.start();
     await dispatcher.poll();
     expect(dispatcher.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'invalid-url' }]);

@@ -76,8 +76,11 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
       weekday: 'short',
     });
   } catch {
+    // The rejected value is never echoed: a validation message
+    // names the rule, not the input (P1-R18 — the same discipline
+    // as the settings validator).
     throw new ValidationError(
-      `Unknown timezone: "${timeZone}". Use an IANA timezone name such as America/New_York.`,
+      'Unknown timezone. Use an IANA timezone name such as America/New_York.',
     );
   }
   formatterCache.set(timeZone, created);

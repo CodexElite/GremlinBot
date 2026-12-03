@@ -5,12 +5,7 @@
  * service layer stays the enforcement point (P1-28) — this module
  * never grants a tier, it only reads it from the interaction.
  */
-export {
-  handleAdminCommand,
-  validateConfigValue,
-  type AdminActor,
-  type AdminCommandContext,
-} from './commands.js';
+export { handleAdminCommand, type AdminActor, type AdminCommandContext } from './commands.js';
 export {
   actorFromInteraction,
   memberRoleIds,

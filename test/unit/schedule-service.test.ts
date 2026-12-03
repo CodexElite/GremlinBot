@@ -40,7 +40,7 @@ describe('ScheduleService (Slice 1)', () => {
     nowMs = MON_DEC_7_NOON_EST;
     const clock = { now: () => nowMs };
     const audit = new AuditRepository(db);
-    settings = new SettingsService(new SettingsRepository(db), audit, testLogger);
+    settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
     outbox = new OutboxRepository(db);
     service = new ScheduleService(db, {
       slots: new ScheduleSlotsRepository(db),

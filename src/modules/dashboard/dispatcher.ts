@@ -350,9 +350,10 @@ export class DashboardDispatcher {
    * Admin refresh (Slice 4, `/dashboard refresh`): regenerate and
    * edit-if-changed through the shared serialized executor, with the
    * same readiness gate, diagnostics surfacing, and terminal-loss
-   * handling as rebuild. The lifecycle call carries adminRetry
-   * semantics, so an explicit refresh resolves a blocking review
-   * gate for a create — exactly like rebuild and channel change.
+   * handling as rebuild. The lifecycle call does NOT carry adminRetry
+   * semantics (P1-R19, D-P1-27): a refresh never bypasses an
+   * unresolved barrier to create — it reports needs-review unless
+   * the live outcome is verified.
    */
   async refresh(actor: unknown): Promise<EnsureResult> {
     if (!this.ready) return { outcome: 'needs-review', reason: 'not-ready' };

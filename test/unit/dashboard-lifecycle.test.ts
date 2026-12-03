@@ -35,7 +35,7 @@ const NOW = Date.UTC(2026, 11, 7, 17, 0);
 function buildHarness(opts: { channelConfigured?: boolean } = {}) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
-  const settings = new SettingsService(new SettingsRepository(db), audit, testLogger);
+  const settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
   const lock = new InstanceLock(db, 60, testLogger);
   expect(lock.acquire()).toBe(true);
   const gateway = new FakeDashboardGateway(BOT_ID);
@@ -548,8 +548,13 @@ describe('dashboard lifecycle — Issue #9 corrective (P1-R12, P1-R13, P1-R14)',
   });
 
   it('render diagnostics are surfaced on the result (invalid optional link)', async () => {
-    const { lifecycle, settings, owner } = buildHarness();
-    settings.set('twitch_channel_url', 'not-a-url', owner);
+    const { db, lifecycle, owner } = buildHarness();
+    // Written through the repository, not the service: the service
+    // now rejects an invalid URL at write time (P1-R18), so the only
+    // way a bad value can be stored is one that predates strict
+    // validation. The renderer's lenient path still has to handle
+    // it — that is what this test proves.
+    new SettingsRepository(db).upsert('twitch_channel_url', 'not-a-url', owner.id);
     const result = await lifecycle.ensureDashboard();
     expect(result.outcome).toBe('delivered');
     expect(result.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'invalid-url' }]);
@@ -780,5 +785,85 @@ describe('dashboard lifecycle — Issue #9 channel-change extras cleanup', () =>
     // 10008 without removing it) — in production a 10008 means the
     // message is already gone server-side, so no assertion on the
     // old channel's contents is made here.
+  });
+});
+
+describe('dashboard lifecycle — Issue #11 corrective (P1-R19 refresh gate, partial move)', () => {
+  it('refresh does not bypass a create barrier to post a fresh message', async () => {
+    const { lifecycle, gateway, outbox, owner } = buildHarness();
+    // Ambiguous create: the send fails after the barrier is recorded.
+    gateway.failNext('send', new Error('send boom'));
+    const first = await lifecycle.ensureDashboard();
+    expect(first).toEqual({ outcome: 'needs-review', reason: 'create-failed' });
+    expect(
+      outbox
+        .listNeedsReviewDashboardEdits()
+        .some((job) => job.parkedReason === 'create-in-progress'),
+    ).toBe(true);
+    // A refresh must not create while the barrier is engaged: it
+    // reports needs-review and leaves the barrier in place.
+    const refreshed = await lifecycle.refresh(owner);
+    expect(refreshed).toEqual({ outcome: 'needs-review', reason: 'review-gate' });
+    // Only the one failed send attempt — refresh made no second one.
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(
+      outbox
+        .listNeedsReviewDashboardEdits()
+        .some((job) => job.parkedReason === 'create-in-progress'),
+    ).toBe(true);
+  });
+
+  it('refresh with a verified live dashboard clears a stale create barrier', async () => {
+    const { lifecycle, gateway, outbox, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    // A barrier left over from an earlier ambiguous create, with the
+    // dashboard since verified live: refresh proves the stored
+    // message still exists (fetched-hash no-op) and clears the gate.
+    outbox.recordReviewBarrier(GUILD_ID, 'create-in-progress', NOW);
+    const refreshed = await lifecycle.refresh(owner);
+    expect(refreshed).toEqual({ outcome: 'delivered', action: 'no-op', messageId: '1000' });
+    expect(gateway.callsOf('send')).toHaveLength(1);
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+
+  it('refresh does not clear a rebuild-delete barrier', async () => {
+    const { lifecycle, gateway, outbox, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    outbox.recordReviewBarrier(GUILD_ID, 'rebuild-delete-in-progress', NOW);
+    // The stored message was deleted out from under the bot: refresh
+    // would have to create, but the destructive barrier blocks it.
+    await gateway.deleteMessage(CHANNEL_ID, '1000');
+    const refreshed = await lifecycle.refresh(owner);
+    expect(refreshed).toEqual({ outcome: 'needs-review', reason: 'review-gate' });
+    expect(
+      outbox
+        .listNeedsReviewDashboardEdits()
+        .some((job) => job.parkedReason === 'rebuild-delete-in-progress'),
+    ).toBe(true);
+    // A rebuild still resolves it — the barrier blocks automatic
+    // creates, not a deliberate admin rebuild.
+    const rebuilt = await lifecycle.rebuild(owner);
+    expect(rebuilt.outcome).toBe('delivered');
+    expect(outbox.listNeedsReviewDashboardEdits()).toEqual([]);
+  });
+
+  it('a destination-create failure is a partial move with the setting moved', async () => {
+    const { lifecycle, gateway, settings, outbox, owner } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.failNext('send', new Error('send boom'));
+    const result = await lifecycle.changeChannel(OTHER_CHANNEL_ID, owner);
+    expect(result.outcome).toBe('needs-review');
+    expect(result.partialMove).toBe(true);
+    expect(result.reason).toBe('create-failed');
+    // The setting DID move and the old dashboard is gone — the only
+    // missing piece is the new message.
+    expect(settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    expect(
+      outbox
+        .listNeedsReviewDashboardEdits()
+        .some((job) => job.parkedReason === 'change-channel-delete-in-progress'),
+    ).toBe(true);
   });
 });

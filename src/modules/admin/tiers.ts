@@ -41,9 +41,15 @@ export interface InteractionActor {
  * Resolve the actor tier. An unset role key grants nothing (fail
  * closed): until the owner configures `admin_role_id` /
  * `moderator_role_id`, only the guild owner holds a tier above member.
+ * A null guild owner means the interaction is not in a guild (a DM,
+ * or a member object with no guild behind it): it resolves to
+ * `member` BEFORE any role is consulted (P1-R17) — roles without a
+ * guild prove nothing, so a matching role ID must never promote a
+ * non-guild caller.
  */
 export function resolveActorTier(actor: InteractionActor, settings: SettingsService): ActorTier {
-  if (actor.guildOwnerId !== null && actor.userId === actor.guildOwnerId) {
+  if (actor.guildOwnerId === null) return 'member';
+  if (actor.userId === actor.guildOwnerId) {
     return 'owner';
   }
   const adminRoleId = settings.get('admin_role_id');

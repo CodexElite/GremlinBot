@@ -114,6 +114,7 @@ async function main(): Promise<void> {
     }
 
     const settingsService = new SettingsService(
+      db,
       new SettingsRepository(db),
       new AuditRepository(db),
       logger,

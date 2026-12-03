@@ -113,9 +113,14 @@ describe('handleStatus — denial logging and no status disclosure (P0-R12)', ()
     const { interaction, replies } = fakeInteraction({ userId: FIXTURES.ownerId });
     await handleStatus(interaction, () => STATUS, logger);
     expect(replies).toHaveLength(1);
-    const reply = replies[0] as { content: string; flags: number };
+    const reply = replies[0] as {
+      content: string;
+      flags: number;
+      allowedMentions: { parse: string[] };
+    };
     expect(reply.content).toContain('Saber Lounge Bot — status');
     expect(reply.flags).toBe(MessageFlags.Ephemeral);
+    expect(reply.allowedMentions).toEqual({ parse: [] });
     expect(warns).toHaveLength(0);
   });
 
@@ -137,9 +142,14 @@ describe('handleStatus — denial logging and no status disclosure (P0-R12)', ()
     const { interaction, replies } = fakeInteraction({ permissions: [] });
     await handleStatus(interaction, () => STATUS, logger);
     expect(replies).toHaveLength(1);
-    const reply = replies[0] as { content: string; flags: number };
+    const reply = replies[0] as {
+      content: string;
+      flags: number;
+      allowedMentions: { parse: string[] };
+    };
     expect(reply.content).toBe('You are not authorized to use /status.');
     expect(reply.flags).toBe(MessageFlags.Ephemeral);
+    expect(reply.allowedMentions).toEqual({ parse: [] });
     expect(reply.content).not.toContain('Uptime:');
     expect(reply.content).not.toContain('Discord:');
     expect(warns).toHaveLength(1);

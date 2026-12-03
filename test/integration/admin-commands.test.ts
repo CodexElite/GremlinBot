@@ -38,7 +38,7 @@ const NOW = Date.UTC(2026, 11, 7, 17, 0);
 function buildHarness(opts: { channelConfigured?: boolean } = {}) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
-  const settings = new SettingsService(new SettingsRepository(db), audit, testLogger);
+  const settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
   const lock = new InstanceLock(db, 60, testLogger);
   expect(lock.acquire()).toBe(true);
   const gateway = new FakeDashboardGateway(BOT_ID);
@@ -130,54 +130,78 @@ function fakeInteraction(opts: {
   commandName: string;
   userId: string;
   guildOwnerId?: string | null;
+  guildId?: string | null;
   roleIds?: string[];
   options?: FakeOptions;
-}): { interaction: ChatInputCommandInteraction; reply: Mock } {
+  /** Every option getter throws — a malformed interaction (P1-R17). */
+  brokenOptions?: boolean;
+}): {
+  interaction: ChatInputCommandInteraction;
+  reply: Mock;
+  deferReply: Mock;
+  editReply: Mock;
+} {
   const reply = vi.fn(async () => undefined);
+  const deferReply = vi.fn(async () => undefined);
+  const editReply = vi.fn(async () => undefined);
   const subcommand = opts.options?.subcommand ?? null;
   const subcommandGroup = opts.options?.subcommandGroup ?? null;
   const strings = opts.options?.strings ?? {};
   const integers = opts.options?.integers ?? {};
   const inGuild = opts.guildOwnerId !== null && opts.guildOwnerId !== undefined;
+  // An explicit guildId overrides the derived one, so tests can put
+  // an owner-tier caller in a foreign guild (P1-R17).
+  const guildId = opts.guildId !== undefined ? opts.guildId : inGuild ? GUILD_ID : null;
+  const throwBroken = (): never => {
+    throw new Error('malformed interaction options');
+  };
   const interaction = {
     commandName: opts.commandName,
     user: { id: opts.userId },
-    guild: inGuild ? { id: GUILD_ID, ownerId: opts.guildOwnerId } : null,
-    member: inGuild
-      ? {
-          roles: {
-            cache: new Map(
-              (opts.roleIds ?? []).map((id) => [id, { id }] as [string, { id: string }]),
-            ),
-          },
-        }
-      : null,
+    guildId,
+    guild: guildId !== null ? { id: guildId, ownerId: opts.guildOwnerId ?? null } : null,
+    member:
+      guildId !== null
+        ? {
+            roles: {
+              cache: new Map(
+                (opts.roleIds ?? []).map((id) => [id, { id }] as [string, { id: string }]),
+              ),
+            },
+          }
+        : null,
     options: {
       getSubcommand: (required?: boolean) => {
+        if (opts.brokenOptions === true) throwBroken();
         if (subcommand === null && required) throw new Error('subcommand is required');
         return subcommand;
       },
       getSubcommandGroup: (required?: boolean) => {
+        if (opts.brokenOptions === true) throwBroken();
         if (subcommandGroup === null && required) {
           throw new Error('subcommand group is required');
         }
         return subcommandGroup;
       },
       getString: (name: string, required?: boolean) => {
+        if (opts.brokenOptions === true) throwBroken();
         const value = strings[name] ?? null;
         if (value === null && required) throw new Error(`string option ${name} is required`);
         return value;
       },
       getInteger: (name: string, required?: boolean) => {
+        if (opts.brokenOptions === true) throwBroken();
         const value = integers[name] ?? null;
         if (value === null && required) throw new Error(`integer option ${name} is required`);
         return value;
       },
     },
     reply,
+    deferReply,
+    editReply,
     isRepliable: () => true,
   } as unknown as ChatInputCommandInteraction;
-  return { interaction, reply };
+  return { interaction, reply, deferReply, editReply };
 }
 
 const OWNER_CALL = { userId: FIXTURES.ownerId, guildOwnerId: FIXTURES.ownerId };
@@ -198,15 +222,39 @@ const DM_CALL = { userId: FIXTURES.memberId, guildOwnerId: null };
 async function invoke(
   harness: Harness,
   opts: Parameters<typeof fakeInteraction>[0],
-): Promise<{ reply: Mock; content: string }> {
-  const { interaction, reply } = fakeInteraction(opts);
+): Promise<{ reply: Mock; deferReply: Mock; editReply: Mock; content: string }> {
+  const { interaction, reply, deferReply, editReply } = fakeInteraction(opts);
   await handleAdminCommand(interaction, harness.ctx);
+  // A read-only command never defers; a failure before defer is a reply.
+  expect(deferReply).not.toHaveBeenCalled();
+  expect(editReply).not.toHaveBeenCalled();
   expect(reply).toHaveBeenCalledTimes(1);
   const call = reply.mock.calls[0]?.[0] as
     | { content: string; flags: number; allowedMentions: { parse: string[] } }
     | undefined;
   expect(call).toBeDefined();
-  return { reply, content: call!.content };
+  return { reply, deferReply, editReply, content: call!.content };
+}
+
+/**
+ * Run one slow command (dashboard refresh/rebuild, dashboard channel
+ * move) and assert the deferral contract: exactly one ephemeral defer,
+ * exactly one edit, no direct reply (P1-R15).
+ */
+async function invokeDeferred(
+  harness: Harness,
+  opts: Parameters<typeof fakeInteraction>[0],
+): Promise<{ reply: Mock; deferReply: Mock; editReply: Mock; content: string }> {
+  const { interaction, reply, deferReply, editReply } = fakeInteraction(opts);
+  await handleAdminCommand(interaction, harness.ctx);
+  expect(deferReply).toHaveBeenCalledTimes(1);
+  const deferCall = deferReply.mock.calls[0]?.[0] as { flags?: number } | undefined;
+  expect(deferCall?.flags).toBe(MessageFlags.Ephemeral);
+  expect(editReply).toHaveBeenCalledTimes(1);
+  expect(reply).not.toHaveBeenCalled();
+  const editCall = editReply.mock.calls[0]?.[0] as { content?: string } | undefined;
+  const content = editCall?.content ?? '';
+  return { reply, deferReply, editReply, content };
 }
 
 /** Assert the reply was ephemeral with no mentions parsed; return its text. */
@@ -481,7 +529,9 @@ describe('admin commands — validation and ephemeral errors (P1-06)', () => {
         strings: { key: 'no_such_key', value: 'x' },
       },
     });
-    expect(expectEphemeral(unknown.reply)).toBe('Setting "no_such_key" is not registered.');
+    expect(expectEphemeral(unknown.reply)).toBe(
+      'Setting "no_such_key" is not registered and cannot be written.',
+    );
     const empty = await invoke(harness, {
       ...MODERATOR_CALL,
       commandName: 'config',
@@ -705,12 +755,12 @@ describe('admin commands — dashboard refresh and rebuild', () => {
   it('/dashboard refresh reports no-op when the dashboard is current', async () => {
     const harness = buildHarness();
     await postDashboard(harness);
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'dashboard',
       options: { subcommand: 'refresh' },
     });
-    expect(expectEphemeral(reply)).toBe('Dashboard is already up to date.');
+    expect(content).toBe('Dashboard is already up to date.');
     expect(harness.gateway.callsOf('edit')).toHaveLength(0);
   });
 
@@ -725,12 +775,12 @@ describe('admin commands — dashboard refresh and rebuild', () => {
         strings: { date: '2026-12-09', time: '20:00', title: 'Extra Stream' },
       },
     });
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'dashboard',
       options: { subcommand: 'refresh' },
     });
-    expect(expectEphemeral(reply)).toBe('Dashboard refreshed (edited in place).');
+    expect(content).toBe('Dashboard refreshed (edited in place).');
     expect(harness.gateway.callsOf('edit')).toHaveLength(1);
     const rendered = JSON.stringify(harness.gateway.messagesIn(CHANNEL_ID)[0]?.components);
     expect(rendered).toContain('Extra Stream');
@@ -738,12 +788,12 @@ describe('admin commands — dashboard refresh and rebuild', () => {
 
   it('/dashboard refresh reports not-configured when no channel is set', async () => {
     const harness = buildHarness({ channelConfigured: false });
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'dashboard',
       options: { subcommand: 'refresh' },
     });
-    expect(expectEphemeral(reply)).toBe(
+    expect(content).toBe(
       'No dashboard channel is configured. Set it with /config set dashboard_channel_id <channel id>.',
     );
   });
@@ -751,12 +801,12 @@ describe('admin commands — dashboard refresh and rebuild', () => {
   it('/dashboard rebuild deletes the old message and posts fresh', async () => {
     const harness = buildHarness();
     await postDashboard(harness);
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'dashboard',
       options: { subcommand: 'rebuild' },
     });
-    expect(expectEphemeral(reply)).toBe('Dashboard rebuilt (new message posted).');
+    expect(content).toBe('Dashboard rebuilt (new message posted).');
     expect(harness.gateway.callsOf('delete')).toHaveLength(1);
     expect(harness.gateway.callsOf('send')).toHaveLength(2);
     expect(harness.gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
@@ -958,7 +1008,7 @@ describe('/config set dashboard_channel_id — move safeguards (D-P1-14, P1-22)'
     const harness = buildHarness();
     await postDashboard(harness);
     harness.gateway.failNext('delete', new Error('boom'));
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'config',
       options: {
@@ -966,7 +1016,7 @@ describe('/config set dashboard_channel_id — move safeguards (D-P1-14, P1-22)'
         strings: { key: 'dashboard_channel_id', value: OTHER_CHANNEL_ID },
       },
     });
-    expect(expectEphemeral(reply)).toBe(
+    expect(content).toBe(
       'Dashboard move needs review: delete-failed. The setting was not changed.',
     );
     expect(harness.settings.get('dashboard_channel_id')).toBe(CHANNEL_ID);
@@ -984,7 +1034,7 @@ describe('/config set dashboard_channel_id — move safeguards (D-P1-14, P1-22)'
   it('a successful move deletes the old message and posts in the new channel', async () => {
     const harness = buildHarness();
     await postDashboard(harness);
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'config',
       options: {
@@ -992,7 +1042,7 @@ describe('/config set dashboard_channel_id — move safeguards (D-P1-14, P1-22)'
         strings: { key: 'dashboard_channel_id', value: OTHER_CHANNEL_ID },
       },
     });
-    expect(expectEphemeral(reply)).toBe(`Dashboard moved to channel ${OTHER_CHANNEL_ID}.`);
+    expect(content).toBe(`Dashboard moved to channel ${OTHER_CHANNEL_ID}.`);
     expect(harness.settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
     expect(harness.gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
     expect(harness.gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
@@ -1003,7 +1053,7 @@ describe('/config set dashboard_channel_id — move safeguards (D-P1-14, P1-22)'
   it('setting the same channel again is a no-op with no Discord calls', async () => {
     const harness = buildHarness();
     await postDashboard(harness);
-    const { reply } = await invoke(harness, {
+    const { content } = await invokeDeferred(harness, {
       ...MODERATOR_CALL,
       commandName: 'config',
       options: {
@@ -1011,8 +1061,383 @@ describe('/config set dashboard_channel_id — move safeguards (D-P1-14, P1-22)'
         strings: { key: 'dashboard_channel_id', value: CHANNEL_ID },
       },
     });
-    expect(expectEphemeral(reply)).toBe('Dashboard is already in that channel.');
+    expect(content).toBe('Dashboard is already in that channel.');
     expect(harness.gateway.callsOf('delete')).toHaveLength(0);
     expect(harness.gateway.callsOf('send')).toHaveLength(1);
+  });
+});
+
+describe('admin commands — interaction deferral (P1-R15)', () => {
+  it('/dashboard rebuild defers before the first Discord call', async () => {
+    const harness = buildHarness();
+    await postDashboard(harness);
+    const sendSpy = vi.spyOn(harness.gateway, 'sendMessage');
+    const { deferReply, content } = await invokeDeferred(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'rebuild' },
+    });
+    expect(content).toBe('Dashboard rebuilt (new message posted).');
+    // The deferral precedes the slow work: its invocation order is
+    // lower than the send's. (invocationCallOrder is global across
+    // mocks, so this is a real before/after assertion, not a count.)
+    expect(sendSpy.mock.invocationCallOrder).toHaveLength(1);
+    expect(deferReply.mock.invocationCallOrder[0]).toBeLessThan(
+      sendSpy.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
+  });
+
+  it('/dashboard refresh defers before the edit', async () => {
+    const harness = buildHarness();
+    await postDashboard(harness);
+    await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'schedule',
+      options: {
+        subcommand: 'add',
+        strings: { date: '2026-12-09', time: '20:00', title: 'Extra Stream' },
+      },
+    });
+    const editSpy = vi.spyOn(harness.gateway, 'editMessage');
+    const { deferReply, content } = await invokeDeferred(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'refresh' },
+    });
+    expect(content).toBe('Dashboard refreshed (edited in place).');
+    expect(editSpy.mock.invocationCallOrder).toHaveLength(1);
+    expect(deferReply.mock.invocationCallOrder[0]).toBeLessThan(
+      editSpy.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
+  });
+
+  it('a failure after defer surfaces via exactly one editReply', async () => {
+    const harness = buildHarness();
+    await postDashboard(harness);
+    harness.gateway.failNext('send', new Error('send boom'));
+    const { reply, deferReply, editReply, content } = await invokeDeferred(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'rebuild' },
+    });
+    expect(content).toMatch(/needs review: create-failed/);
+    expect(deferReply).toHaveBeenCalledTimes(1);
+    expect(editReply).toHaveBeenCalledTimes(1);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('a failure before defer is answered with a single reply, never a deferral', async () => {
+    const harness = buildHarness();
+    const { reply, deferReply, editReply } = await invoke(harness, {
+      ...MEMBER_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'refresh' },
+    });
+    expect(expectEphemeral(reply)).toBe('You are not authorized to use this command.');
+    expect(deferReply).not.toHaveBeenCalled();
+    expect(editReply).not.toHaveBeenCalled();
+    expect(denialRows(harness.db)).toHaveLength(1);
+  });
+
+  it('a failed deferral falls back to a single direct reply', async () => {
+    const harness = buildHarness();
+    await postDashboard(harness);
+    const { interaction, reply, deferReply, editReply } = fakeInteraction({
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'refresh' },
+    });
+    deferReply.mockRejectedValueOnce(new Error('defer boom'));
+    await handleAdminCommand(interaction, harness.ctx);
+    expect(deferReply).toHaveBeenCalledTimes(1);
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(editReply).not.toHaveBeenCalled();
+    const call = reply.mock.calls[0]?.[0] as { content: string } | undefined;
+    expect(call?.content).toBe('Dashboard is already up to date.');
+  });
+});
+
+describe('admin commands — reply bounds (P1-R16)', () => {
+  it('/config view of one key with a 4000-char value is bounded, and the setting still stands', async () => {
+    const harness = buildHarness();
+    const longJson = `{"a":"${'x'.repeat(3992)}"}`;
+    expect(longJson.length).toBe(4000);
+    const set = await invoke(harness, {
+      ...OWNER_CALL,
+      commandName: 'config',
+      options: { subcommand: 'set', strings: { key: 'feature_flags', value: longJson } },
+    });
+    expect(expectEphemeral(set.reply)).toBe('feature_flags set.');
+    expect(harness.settings.get('feature_flags')).toBe(longJson);
+    const { content } = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'config',
+      options: { subcommand: 'view', strings: { key: 'feature_flags' } },
+    });
+    expect(content.length).toBeLessThanOrEqual(2000);
+    expect(content.endsWith('…')).toBe(true);
+    // The bound is a display bound, not a failure: the value stands.
+    expect(harness.settings.get('feature_flags')).toBe(longJson);
+  });
+
+  it('/schedule list with many long emoji titles stays in bounds with an exact omission count', async () => {
+    const harness = buildHarness();
+    const title = '🎉'.repeat(50);
+    const category = '🔥'.repeat(50);
+    for (let i = 0; i < 15; i += 1) {
+      const day = 8 + (i % 3);
+      const hour = 18 + (i % 5);
+      await invoke(harness, {
+        ...MODERATOR_CALL,
+        commandName: 'schedule',
+        options: {
+          subcommand: 'add',
+          strings: {
+            date: `2026-12-${String(day).padStart(2, '0')}`,
+            time: `${String(hour).padStart(2, '0')}:00`,
+            title,
+            category,
+          },
+        },
+      });
+    }
+    const { content } = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'schedule',
+      options: { subcommand: 'list' },
+    });
+    expect(content.length).toBeLessThanOrEqual(2000);
+    // Omission count is exact: kept lines + omitted = total in window.
+    const match = /… and (\d+) more broadcasts not shown\./.exec(content);
+    expect(match).not.toBeNull();
+    const omitted = Number(match?.[1]);
+    const kept = content.split('\n').length - 2; // header + indicator lines
+    // The list window is the local week starting Dec 7 00:00 EST
+    // (Dec 7 05:00 UTC) for 7 days, matching upcomingWindowUtcMs.
+    const total = harness.schedule.listUpcoming(
+      Date.UTC(2026, 11, 7, 5, 0),
+      Date.UTC(2026, 11, 14, 5, 0),
+    ).length;
+    expect(kept + omitted).toBe(total);
+    expect(total).toBeGreaterThan(kept);
+    // No surrogate pair is split: no lone surrogates anywhere.
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(content),
+    ).toBe(false);
+  });
+});
+
+describe('admin commands — guild checks and malformed options (P1-R17)', () => {
+  it('an owner-tier caller in a foreign guild is denied and audited', async () => {
+    const harness = buildHarness();
+    const { reply } = await invoke(harness, {
+      ...OWNER_CALL,
+      guildId: '999999999999999999',
+      commandName: 'schedule',
+      options: { subcommand: 'list' },
+    });
+    expect(expectEphemeral(reply)).toBe('You are not authorized to use this command.');
+    const rows = denialRows(harness.db);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]?.detail ?? '{}')).toMatchObject({
+      command: '/schedule list',
+      reason: 'foreign-guild',
+    });
+    expect(harness.schedule.listSlots()).toHaveLength(1);
+  });
+
+  it('a guild member with a null guild owner is denied even with matching roles', async () => {
+    const harness = buildHarness();
+    const { reply } = await invoke(harness, {
+      userId: FIXTURES.moderatorId,
+      guildOwnerId: null,
+      guildId: GUILD_ID,
+      roleIds: [MOD_ROLE_ID],
+      commandName: 'schedule',
+      options: { subcommand: 'list' },
+    });
+    expect(expectEphemeral(reply)).toBe('You are not authorized to use this command.');
+    const rows = denialRows(harness.db);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]?.detail ?? '{}').reason).toBe('insufficient-tier');
+  });
+
+  it('malformed options do not bypass the denial audit', async () => {
+    const harness = buildHarness();
+    const { reply } = await invoke(harness, {
+      ...MEMBER_CALL,
+      commandName: 'schedule',
+      brokenOptions: true,
+    });
+    expect(expectEphemeral(reply)).toBe('You are not authorized to use this command.');
+    const rows = denialRows(harness.db);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]?.detail ?? '{}').command).toBe('/schedule');
+  });
+
+  it('malformed options for an owner fail as a safe error, not a crash', async () => {
+    const harness = buildHarness();
+    const { reply } = await invoke(harness, {
+      ...OWNER_CALL,
+      commandName: 'schedule',
+      brokenOptions: true,
+    });
+    expect(expectEphemeral(reply)).toBe('Something went wrong. Try again.');
+    expect(denialRows(harness.db)).toHaveLength(0);
+  });
+});
+
+describe('admin commands — config validation in the service (P1-R18)', () => {
+  it('/config set branding_color accepts hex and rejects anything else', async () => {
+    const harness = buildHarness();
+    const ok = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'config',
+      options: { subcommand: 'set', strings: { key: 'branding_color', value: '#7c5cff' } },
+    });
+    expect(expectEphemeral(ok.reply)).toBe(
+      'branding_color set to #7c5cff. Dashboard update queued.',
+    );
+    expect(harness.settings.get('branding_color')).toBe('#7c5cff');
+    const bad = await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'config',
+      options: { subcommand: 'set', strings: { key: 'branding_color', value: 'red' } },
+    });
+    expect(expectEphemeral(bad.reply)).toBe(
+      'Setting "branding_color" must be a hex colour (#rrggbb).',
+    );
+    expect(harness.settings.get('branding_color')).toBe('#7c5cff');
+  });
+
+  it('/config set of a sensitive key never echoes the value', async () => {
+    const harness = buildHarness();
+    const { reply } = await invoke(harness, {
+      ...OWNER_CALL,
+      commandName: 'config',
+      options: {
+        subcommand: 'set',
+        strings: { key: 'twitch_credentials_managed', value: 'true' },
+      },
+    });
+    expect(expectEphemeral(reply)).toBe('twitch_credentials_managed set.');
+    // The harness seeds settings during setup, so find this write by
+    // its key rather than counting rows: the audit entry for a
+    // sensitive key must never carry the value.
+    const rows = harness.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'settings.write'")
+      .all() as Array<{ detail: string }>;
+    const mine = rows
+      .map((row) => JSON.parse(row.detail) as { key?: string; value?: unknown })
+      .find((detail) => detail.key === 'twitch_credentials_managed');
+    expect(mine).toBeDefined();
+    expect(mine).not.toHaveProperty('value');
+  });
+
+  it('a failing render enqueue rolls the setting and its audit entry back (D-P1-26)', async () => {
+    const harness = buildHarness();
+    const failingCtx: AdminCommandContext = {
+      ...harness.ctx,
+      outbox: {
+        enqueueDashboardEdit: () => {
+          throw new Error('enqueue boom');
+        },
+      } as unknown as OutboxRepository,
+    };
+    const { interaction, reply } = fakeInteraction({
+      ...OWNER_CALL,
+      commandName: 'config',
+      options: { subcommand: 'set', strings: { key: 'branding_name', value: 'Atomic' } },
+    });
+    // The harness seeds settings during setup, so the atomicity
+    // assertion is a before/after count, not an absolute zero.
+    const countWrites = (): number =>
+      (
+        harness.db
+          .prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'settings.write'")
+          .get() as { n: number }
+      ).n;
+    const before = countWrites();
+    await handleAdminCommand(interaction, failingCtx);
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(expectEphemeral(reply)).toBe('Something went wrong. Try again.');
+    expect(harness.settings.get('branding_name')).toBeUndefined();
+    expect(countWrites()).toBe(before);
+    // The harness seeds dashboard-edit jobs during setup, so the
+    // atomicity assertion is scoped to this key's reason: the failed
+    // enqueue must not have left a job behind.
+    const jobs = harness.db
+      .prepare("SELECT payload FROM outbox_jobs WHERE kind = 'dashboard-edit'")
+      .all() as Array<{ payload: string }>;
+    expect(jobs.some((job) => JSON.parse(job.payload).reason === 'config:branding_name')).toBe(
+      false,
+    );
+  });
+
+  it('a successful render-key set enqueues exactly one dashboard job', async () => {
+    const harness = buildHarness();
+    await invoke(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'config',
+      options: { subcommand: 'set', strings: { key: 'branding_name', value: 'New Name' } },
+    });
+    // The wake may already have dispatched the job, so it is
+    // identified by its payload reason, not its state — same pattern
+    // as the Slice 4 branding_name test above. The harness seeds
+    // dashboard-edit jobs during setup, so the assertion is scoped
+    // to this key's reason.
+    const jobs = harness.db
+      .prepare("SELECT payload FROM outbox_jobs WHERE kind = 'dashboard-edit'")
+      .all() as Array<{ payload: string }>;
+    const mine = jobs.filter((job) => JSON.parse(job.payload).reason === 'config:branding_name');
+    expect(mine).toHaveLength(1);
+  });
+});
+
+describe('/config set dashboard_channel_id — partial move (P1-R19)', () => {
+  it('a destination-create failure is a partial move, and rebuild finishes it', async () => {
+    const harness = buildHarness();
+    await postDashboard(harness);
+    harness.gateway.failNext('send', new Error('send boom'));
+    const moved = await invokeDeferred(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'config',
+      options: {
+        subcommand: 'set',
+        strings: { key: 'dashboard_channel_id', value: OTHER_CHANNEL_ID },
+      },
+    });
+    expect(moved.content).toMatch(/partially completed/);
+    expect(moved.content).toContain(OTHER_CHANNEL_ID);
+    expect(moved.content).toMatch(/rebuild/);
+    // The setting DID move; the old dashboard is gone; the barrier stands.
+    expect(harness.settings.get('dashboard_channel_id')).toBe(OTHER_CHANNEL_ID);
+    expect(harness.gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+    expect(harness.gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    const barriers = harness.outbox.listNeedsReviewDashboardEdits();
+    expect(barriers.some((job) => job.parkedReason === 'change-channel-delete-in-progress')).toBe(
+      true,
+    );
+    // A refresh cannot finish it: the barrier blocks the create.
+    const refresh = await invokeDeferred(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'refresh' },
+    });
+    expect(refresh.content).toMatch(/needs review: review-gate/);
+    expect(
+      harness.outbox
+        .listNeedsReviewDashboardEdits()
+        .some((job) => job.parkedReason === 'change-channel-delete-in-progress'),
+    ).toBe(true);
+    // A rebuild finishes it.
+    const rebuilt = await invokeDeferred(harness, {
+      ...MODERATOR_CALL,
+      commandName: 'dashboard',
+      options: { subcommand: 'rebuild' },
+    });
+    expect(rebuilt.content).toBe('Dashboard rebuilt (new message posted).');
+    expect(harness.gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+    expect(harness.outbox.listNeedsReviewDashboardEdits()).toEqual([]);
   });
 });

@@ -5,10 +5,24 @@
  * Every command is ephemeral, carries `allowed_mentions: { parse: [] }`
  * (P1-30), and is tier-checked server-side on every invocation (P1-02)
  * before any option is validated or any state changes (P1-R07:
- * authorization before validation). Handlers resolve the tier and
- * return reply text; the router performs the single interaction reply
- * and maps thrown errors to safe ephemeral replies — a reply never
- * carries a stack trace, a raw error message, or a secret value.
+ * authorization before validation). The interaction's guild must
+ * match the configured guild (P1-R17): a foreign guild or a DM is
+ * denied and audited exactly like an insufficient tier. Handlers
+ * resolve the tier and return reply text; the router performs the
+ * single interaction reply and maps thrown errors to safe ephemeral
+ * replies — a reply never carries a stack trace, a raw error message,
+ * or a secret value.
+ *
+ * Slow commands (`/dashboard refresh`, `/dashboard rebuild`, and the
+ * `/config set dashboard_channel_id` move) defer ephemerally BEFORE
+ * the slow work (P1-R15, D-P1-28): Discord requires acknowledgement
+ * within 3 s, and a dashboard operation can await a 1000-message
+ * search and the serialized executor. The router then answers with
+ * exactly one `editReply`. Fast commands answer with one `reply`.
+ * Every reply — success, denial, or error, deferred or not — is
+ * bounded to Discord's 2000 UTF-16-unit content limit (P1-R16,
+ * D-P1-29), so a committed mutation can never report a false
+ * failure because its confirmation was too long to send.
  *
  * The service layer stays the enforcement point (P1-28): handlers
  * pass the resolved `{ id, tier }` actor through, and the services
@@ -28,8 +42,8 @@ import { LockLostError, NotAuthorizedError, ValidationError } from '../../core/e
 import type { Clock } from '../../core/clock.js';
 import type { DashboardDispatcher } from '../dashboard/dispatcher.js';
 import type { ChangeChannelResult, EnsureResult } from '../dashboard/lifecycle.js';
-import { parseLinkUrl, upcomingWindowUtcMs } from '../dashboard/payload.js';
-import { parseLocalTime, resolveLocalTime, validateTimeZone } from '../schedule/local-time.js';
+import { truncateText, upcomingWindowUtcMs } from '../dashboard/payload.js';
+import { parseLocalTime, resolveLocalTime } from '../schedule/local-time.js';
 import type { ScheduleService } from '../schedule/schedule-service.js';
 import {
   parseAddInstance,
@@ -68,21 +82,47 @@ const RENDER_AFFECTING_KEYS: ReadonlySet<string> = new Set([
   'dashboard_show_support_slot',
 ]);
 
-/** Boolean-valued setting keys: only the literal strings count. */
-const BOOLEAN_KEYS: ReadonlySet<string> = new Set([
-  'mentions_enabled',
-  'backup_enabled',
-  'restore_allowed',
-  'twitch_credentials_managed',
-  'instance_control_enabled',
-  'guild_purge_enabled',
-  'dashboard_show_support_slot',
-  'live_announce_enabled',
-  'recap_enabled',
-]);
+/** Discord's message content limit, in UTF-16 units (P1-R16, D-P1-29):
+ * no reply — success, denial, or error — may exceed it. */
+const MAX_REPLY_LENGTH = 2000;
+
+/** Longest value shown per key in the all-keys `/config view`
+ * summary; the full value is one `/config view <key>` away. */
+const MAX_CONFIG_VIEW_VALUE_LENGTH = 100;
+
+/** Longest value echoed back in a `/config set` confirmation; longer
+ * values are confirmed without an echo (the reply would otherwise be
+ * a wall of the value itself). */
+const MAX_SET_ECHO_LENGTH = 200;
 
 /** Maximum lines in a list reply before an explicit truncation count. */
 const MAX_LIST_LINES = 50;
+
+/**
+ * Bound a list reply to the Discord content limit while keeping the
+ * omission count exact (P1-R16): kept lines + omitted count always
+ * equals the total. Whole lines are dropped from the end first; only
+ * when a single line alone is too long is that line itself truncated
+ * (code-point safe, never splitting a surrogate pair). The count in
+ * the indicator is therefore a count of broadcasts/settings, not of
+ * lines lost to a character budget.
+ */
+function truncateLines(lines: string[], noun: string): string {
+  if (lines.length === 0) return '';
+  const total = lines.length;
+  let kept = lines.slice(0, MAX_LIST_LINES);
+  let omitted = total - kept.length;
+  for (;;) {
+    const suffix = omitted > 0 ? `\n… and ${omitted} more ${noun} not shown.` : '';
+    const text = `${kept.join('\n')}${suffix}`;
+    if (text.length <= MAX_REPLY_LENGTH) return text;
+    if (kept.length === 1) {
+      return `${truncateText(kept[0] ?? '', MAX_REPLY_LENGTH - suffix.length)}${suffix}`;
+    }
+    kept = kept.slice(0, -1);
+    omitted = total - kept.length;
+  }
+}
 
 /** Short weekday names for template lines (fixed by the calendar). */
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
@@ -106,13 +146,6 @@ function formatLocalDateTime(utcMs: number, timezone: string): string {
     hour12: false,
   }).format(utcMs);
   return `${date}, ${time}`;
-}
-
-/** Bound a list reply; never silently drop rows (P1-R08 discipline). */
-function truncateLines(lines: string[], noun: string): string {
-  if (lines.length <= MAX_LIST_LINES) return lines.join('\n');
-  const kept = lines.slice(0, MAX_LIST_LINES);
-  return `${kept.join('\n')}\n… and ${lines.length - MAX_LIST_LINES} more ${noun} not shown.`;
 }
 
 /**
@@ -146,103 +179,6 @@ function parseRequestedDateTime(
   return { utcMs: resolved.utcMs, shifted: resolved.shifted };
 }
 
-/**
- * Strict write-time validation for `/config set` values (D-P1-17).
- * The settings service already enforces non-empty, ≤4000 chars, and
- * snowflake shape for `*_channel_id` / `*_role_id` keys; these rules
- * are the ones it does NOT enforce, so a bad value can never reach
- * storage and the render-time lenient path never fires in production.
- * Errors name the key and the rule, never the rejected value.
- */
-export function validateConfigValue(key: string, value: string): void {
-  switch (key) {
-    case 'twitch_channel_url':
-      // Same host allowlist the dashboard renderer uses.
-      parseLinkUrl(value, ['twitch.tv', 'www.twitch.tv']);
-      return;
-    case 'privacy_statement_url':
-      // Any HTTPS host: the owner picks the host (GitHub Pages today).
-      parseLinkUrl(value, null);
-      return;
-    case 'timezone':
-      validateTimeZone(value);
-      return;
-    case 'branding_name':
-    case 'schedule_default_title':
-      if (value.trim() === '' || value.length > 100) {
-        throw new ValidationError(`Setting "${key}" must be 1–100 characters.`);
-      }
-      return;
-    case 'branding_footer_text':
-    case 'weekly_focus_text':
-    case 'schedule_default_category':
-      if (value.length > 500) {
-        throw new ValidationError(`Setting "${key}" must be at most 500 characters.`);
-      }
-      return;
-    case 'audit_retention_days':
-      parseIntegerSetting(key, value, 30, 365);
-      return;
-    case 'instance_lock_stale_seconds':
-    case 'backup_retention_count':
-      parseIntegerSetting(key, value, 1);
-      return;
-    case 'privileged_role_ids':
-    case 'mention_allowlist_role_ids':
-      parseRoleIdList(key, value);
-      return;
-    case 'feature_flags':
-      parseJsonObject(key, value);
-      return;
-    default:
-      if (BOOLEAN_KEYS.has(key) && value !== 'true' && value !== 'false') {
-        throw new ValidationError(`Setting "${key}" must be "true" or "false".`);
-      }
-      return;
-  }
-}
-
-function parseIntegerSetting(key: string, value: string, min: number, max?: number): void {
-  if (!/^\d+$/.test(value)) {
-    throw new ValidationError(`Setting "${key}" must be a whole number.`);
-  }
-  const n = Number(value);
-  if (!Number.isSafeInteger(n) || n < min || (max !== undefined && n > max)) {
-    throw new ValidationError(
-      max === undefined
-        ? `Setting "${key}" must be at least ${min}.`
-        : `Setting "${key}" must be between ${min} and ${max}.`,
-    );
-  }
-}
-
-function parseRoleIdList(key: string, value: string): void {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new ValidationError(`Setting "${key}" must be a JSON array of role IDs.`);
-  }
-  if (
-    !Array.isArray(parsed) ||
-    !parsed.every((entry) => typeof entry === 'string' && /^\d{16,20}$/.test(entry))
-  ) {
-    throw new ValidationError(`Setting "${key}" must be a JSON array of role IDs.`);
-  }
-}
-
-function parseJsonObject(key: string, value: string): void {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new ValidationError(`Setting "${key}" must be a JSON object.`);
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new ValidationError(`Setting "${key}" must be a JSON object.`);
-  }
-}
-
 /** Human-readable form of a dashboard ensure result (P1-23 codes only). */
 function describeEnsureResult(result: EnsureResult, command: string): string {
   if (result.outcome === 'not-configured') {
@@ -265,13 +201,29 @@ function describeEnsureResult(result: EnsureResult, command: string): string {
   return `Dashboard ${command} needs review: ${result.reason ?? 'unknown'}. See /status for details.`;
 }
 
-/** Human-readable form of a dashboard channel-change result. */
+/**
+ * Human-readable form of a dashboard channel-change result (P1-R19).
+ * A partial move — the setting committed and the old dashboard was
+ * deleted, but the destination create failed — is named as one: the
+ * reply must never claim the setting is unchanged when it moved.
+ * Recovery is a `/dashboard rebuild`, which re-verifies by searching
+ * and creating; a refresh cannot finish it, because the
+ * `change-channel-delete-in-progress` barrier stays engaged until a
+ * resolving admin operation (P1-R19, D-P1-27).
+ */
 function describeChangeChannelResult(result: ChangeChannelResult, newChannelId: string): string {
   if (result.outcome === 'changed') {
     return `Dashboard moved to channel ${newChannelId}.`;
   }
   if (result.outcome === 'no-op') {
     return 'Dashboard is already in that channel.';
+  }
+  if (result.partialMove === true) {
+    return (
+      `Dashboard move partially completed: the setting now points to channel ${newChannelId} ` +
+      `and the old dashboard was deleted, but the new dashboard could not be created ` +
+      `(${result.reason ?? 'unknown'}). Run /dashboard rebuild to finish the move.`
+    );
   }
   return `Dashboard move needs review: ${result.reason ?? 'unknown'}. The setting was not changed.`;
 }
@@ -475,9 +427,14 @@ function handleConfigView(
   }
   const lines = SETTINGS_REGISTRY.map((def) => {
     const value = ctx.settings.getDisplayValue(def.key);
-    return `${def.key}: ${value === undefined ? '(not set)' : value}`;
+    // The all-keys view is a summary, not a dump: a single 4000-char
+    // value must not crowd the other 29 keys out of the 2000-unit
+    // reply (P1-R16). The full value is one `/config view <key>` away.
+    const shown =
+      value === undefined ? '(not set)' : truncateText(value, MAX_CONFIG_VIEW_VALUE_LENGTH);
+    return `${def.key}: ${shown}`;
   });
-  return `Settings (${SETTINGS_REGISTRY.length}):\n${lines.join('\n')}`;
+  return `Settings (${SETTINGS_REGISTRY.length}):\n${truncateLines(lines, 'settings')}`;
 }
 
 async function handleConfigSet(
@@ -487,29 +444,39 @@ async function handleConfigSet(
 ): Promise<string> {
   const key = interaction.options.getString('key', true);
   const value = interaction.options.getString('value', true);
-  const def = findSetting(key);
-  if (def === undefined) {
-    throw new ValidationError(`Setting "${key}" is not registered.`);
-  }
-  validateConfigValue(key, value);
   if (key === 'dashboard_channel_id') {
     // A channel change MOVES the dashboard (D-P1-16): confirmed
     // deletion + extras cleanup first; the setting changes only on
-    // success, so a needs-review outcome leaves it untouched.
+    // success, so a clean needs-review outcome leaves it untouched.
+    // A partial move (setting committed, create failed) is reported
+    // as one by the lifecycle (P1-R19) — never as "unchanged".
     const result = await ctx.dispatcher.changeChannel(value, actor);
     return describeChangeChannelResult(result, value);
   }
-  ctx.settings.set(key, value, actor);
+  // Validation and policy live in the service (P1-R18, D-P1-31) —
+  // the handler no longer validates first. Render-affecting keys
+  // write value + audit + enqueue in ONE transaction (D-P1-26);
+  // the dispatcher is woken only after that transaction commits.
   if (RENDER_AFFECTING_KEYS.has(key)) {
-    // P1-03: the render must reflect the new value. The set and the
-    // enqueue are two sequential writes, not one transaction — a crash
-    // between them leaves the setting changed with no job, and the
-    // 5-minute tick is the demonstrably recoverable fallback (P1-20).
-    ctx.outbox.enqueueDashboardEdit(ctx.guildId, `config:${key}`, ctx.clock.now());
+    ctx.settings.setWithRenderEnqueue(key, value, actor, (now) =>
+      ctx.outbox.enqueueDashboardEdit(ctx.guildId, `config:${key}`, now),
+    );
     ctx.dispatcher.wake();
-    return `${key} set to ${value}. Dashboard update queued.`;
+    return `${key}${setEcho(value)}. Dashboard update queued.`;
   }
-  return def.sensitive ? `${key} set.` : `${key} set to ${value}.`;
+  ctx.settings.set(key, value, actor);
+  const def = findSetting(key);
+  return def?.sensitive === true ? `${key} set.` : `${key}${setEcho(value)}.`;
+}
+
+/**
+ * The confirmation echo for a set value: short values are named,
+ * long ones are confirmed without an echo (P1-R16). Sensitive keys
+ * never reach this helper — their reply is just "`key` set."
+ */
+function setEcho(value: string): string {
+  if (value.length > MAX_SET_ECHO_LENGTH) return ' set';
+  return ` set to ${value}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -528,83 +495,164 @@ function handlePrivacy(ctx: AdminCommandContext): string {
 // Router
 // ---------------------------------------------------------------------------
 
-/** Human-readable command path for denial audit and logging only. */
+/**
+ * Human-readable command path for denial audit and logging only.
+ * Total (P1-R17): a malformed interaction must never make the
+ * command unnameable — the audit still records the attempt. Option
+ * reads that throw fall back to the bare command name.
+ */
 function describeCommand(interaction: ChatInputCommandInteraction): string {
-  const group = interaction.options.getSubcommandGroup(false);
-  const subcommand = interaction.options.getSubcommand(false);
-  const parts = [interaction.commandName];
-  if (group !== null) parts.push(group);
-  if (subcommand !== null) parts.push(subcommand);
-  return `/${parts.join(' ')}`;
+  try {
+    const group = interaction.options.getSubcommandGroup(false);
+    const subcommand = interaction.options.getSubcommand(false);
+    const parts = [interaction.commandName];
+    if (group !== null) parts.push(group);
+    if (subcommand !== null) parts.push(subcommand);
+    return `/${parts.join(' ')}`;
+  } catch {
+    return `/${interaction.commandName}`;
+  }
 }
 
 /**
  * Minimum tier for a command invocation. `/config set` is the only
  * command whose requirement depends on an option: an owner-only key
- * needs the owner tier, a moderator key needs moderator. An
- * unregistered key needs moderator at minimum — the handler then
- * rejects it as invalid input (authorization still runs first).
+ * needs the owner tier, a moderator key needs moderator.
+ *
+ * Non-throwing (P1-R17): the required tier is determined BEFORE
+ * authorization, so its option reads must never throw. A key that
+ * cannot be read is treated as owner-only — fail closed, since the
+ * policy cannot be determined. Strict parsing happens only after
+ * authorization passes, in dispatch.
  */
 function requiredTierFor(interaction: ChatInputCommandInteraction): ActorTier {
-  if (interaction.commandName === 'config') {
-    const subcommand = interaction.options.getSubcommand(false);
-    if (subcommand === 'set') {
-      const key = interaction.options.getString('key', true);
-      const def = findSetting(key);
-      if (def?.policy === 'owner-only') return 'owner';
+  try {
+    if (interaction.commandName === 'config') {
+      const subcommand = interaction.options.getSubcommand(false);
+      if (subcommand === 'set') {
+        const key = interaction.options.getString('key');
+        if (key === null) return 'owner';
+        const def = findSetting(key);
+        if (def?.policy === 'owner-only') return 'owner';
+      }
     }
+  } catch {
+    // Malformed options: fail closed to the highest tier. The
+    // denial is still audited by the gate below.
+    return 'owner';
   }
   return 'moderator';
+}
+
+/**
+ * Whether this invocation needs an ephemeral deferral before its
+ * work starts (P1-R15, D-P1-28): dashboard refresh/rebuild and the
+ * channel move can await a 1000-message search, deletions, and the
+ * serialized executor — all far beyond Discord's 3 s acknowledgement
+ * window. Every other command is a fast database operation and
+ * answers directly. Non-throwing: an unreadable interaction is
+ * never slow-classified; its validation failure answers directly.
+ */
+function needsDefer(interaction: ChatInputCommandInteraction): boolean {
+  try {
+    if (interaction.commandName === 'dashboard') return true;
+    if (interaction.commandName === 'config') {
+      const subcommand = interaction.options.getSubcommand(false);
+      if (subcommand !== 'set') return false;
+      return interaction.options.getString('key') === 'dashboard_channel_id';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The single response path for admin commands (P1-R15/P1-R16): one
+ * reply when the interaction was answered directly, exactly one
+ * editReply when it was deferred. Every content is bounded to
+ * Discord's 2000 UTF-16-unit limit first, so a reply can never fail
+ * on length after the mutation it confirms has committed.
+ */
+async function respond(
+  interaction: ChatInputCommandInteraction,
+  deferred: boolean,
+  content: string,
+): Promise<void> {
+  const bounded = truncateText(content, MAX_REPLY_LENGTH);
+  if (deferred) {
+    await interaction.editReply({ content: bounded, allowedMentions: { parse: [] } });
+  } else {
+    await interaction.reply({
+      content: bounded,
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+  }
 }
 
 async function deny(
   interaction: ChatInputCommandInteraction,
   ctx: AdminCommandContext,
   command: string,
+  reason: 'insufficient-tier' | 'foreign-guild',
 ): Promise<void> {
   ctx.audit.record({
     actorId: interaction.user.id,
     action: 'commands.denied',
-    detail: { command, at: new Date(ctx.clock.now()).toISOString() },
+    detail: { command, reason, at: new Date(ctx.clock.now()).toISOString() },
   });
-  ctx.logger.warn(
-    { actorId: interaction.user.id, command },
-    'admin command denied: insufficient tier',
-  );
-  await interaction.reply({
-    content: 'You are not authorized to use this command.',
-    flags: MessageFlags.Ephemeral,
-    allowedMentions: { parse: [] },
-  });
+  ctx.logger.warn({ actorId: interaction.user.id, command, reason }, 'admin command denied');
+  // Denials are fast — the interaction is never deferred first.
+  await respond(interaction, false, 'You are not authorized to use this command.');
 }
 
 /**
- * Route one admin chat-input command: tier gate, dispatch, single
- * ephemeral reply. The router never lets an error escape to the
- * caller — an unhandled rejection would surface as a Discord
- * "interaction failed" with no explanation to the moderator.
+ * Route one admin chat-input command: guild check, tier gate, defer
+ * (slow commands only), dispatch, single ephemeral reply. The router
+ * never lets an error escape to the caller — an unhandled rejection
+ * would surface as a Discord "interaction failed" with no explanation
+ * to the moderator. A failure after defer is answered with exactly
+ * one editReply; a failure before defer with exactly one reply.
  */
 export async function handleAdminCommand(
   interaction: ChatInputCommandInteraction,
   ctx: AdminCommandContext,
 ): Promise<void> {
   const command = describeCommand(interaction);
+  let deferred = false;
   try {
+    // P1-R17: the guild check runs before anything else. A DM
+    // (guildId null) or an interaction from any other guild is
+    // denied and audited — a matching role in the wrong place
+    // proves nothing.
+    if (interaction.guildId !== ctx.guildId) {
+      await deny(interaction, ctx, command, 'foreign-guild');
+      return;
+    }
     const tier = resolveActorTier(actorFromInteraction(interaction), ctx.settings);
     const required = requiredTierFor(interaction);
     if (!tierSatisfies(tier, required)) {
-      await deny(interaction, ctx, command);
+      await deny(interaction, ctx, command, 'insufficient-tier');
       return;
     }
     const actor: AdminActor = { id: interaction.user.id, tier };
+    if (needsDefer(interaction)) {
+      try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        deferred = true;
+      } catch (error) {
+        // A failed defer must not lose the command: answer
+        // directly instead. The reply below may still fail (an
+        // expired interaction), and then the client-level catch
+        // logs it — the moderator sees one failure, not two.
+        ctx.logger.warn({ command, err: error }, 'admin command defer failed; answering directly');
+      }
+    }
     const content = await dispatchCommand(interaction, ctx, actor);
-    await interaction.reply({
-      content,
-      flags: MessageFlags.Ephemeral,
-      allowedMentions: { parse: [] },
-    });
+    await respond(interaction, deferred, content);
   } catch (error) {
-    await replyWithError(interaction, ctx, command, error);
+    await replyWithError(interaction, ctx, command, error, deferred);
   }
 }
 
@@ -678,44 +726,35 @@ async function dispatchCommand(
 /**
  * Map a thrown error to a safe ephemeral reply. Reason codes and
  * plain-language validation messages only — never a raw error message
- * (which could carry a stored value) and never a stack trace.
+ * (which could carry a stored value) and never a stack trace. When
+ * the interaction was deferred, the error is answered with exactly
+ * one editReply; otherwise with exactly one reply.
  */
 async function replyWithError(
   interaction: ChatInputCommandInteraction,
   ctx: AdminCommandContext,
   command: string,
   error: unknown,
+  deferred: boolean,
 ): Promise<void> {
   if (error instanceof NotAuthorizedError) {
     // The service already audited its own denial; just answer.
-    await interaction.reply({
-      content: 'You are not authorized to use this command.',
-      flags: MessageFlags.Ephemeral,
-      allowedMentions: { parse: [] },
-    });
+    await respond(interaction, deferred, 'You are not authorized to use this command.');
     return;
   }
   if (error instanceof ValidationError) {
-    await interaction.reply({
-      content: error.message,
-      flags: MessageFlags.Ephemeral,
-      allowedMentions: { parse: [] },
-    });
+    await respond(interaction, deferred, error.message);
     return;
   }
   if (error instanceof LockLostError) {
     ctx.logger.error({ command }, 'admin command failed: dashboard ownership lost');
-    await interaction.reply({
-      content: 'The dashboard is unavailable right now — the bot lost ownership and is restarting.',
-      flags: MessageFlags.Ephemeral,
-      allowedMentions: { parse: [] },
-    });
+    await respond(
+      interaction,
+      deferred,
+      'The dashboard is unavailable right now — the bot lost ownership and is restarting.',
+    );
     return;
   }
   ctx.logger.error({ command, err: error }, 'admin command failed unexpectedly');
-  await interaction.reply({
-    content: 'Something went wrong. Try again.',
-    flags: MessageFlags.Ephemeral,
-    allowedMentions: { parse: [] },
-  });
+  await respond(interaction, deferred, 'Something went wrong. Try again.');
 }

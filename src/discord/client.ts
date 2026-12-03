@@ -134,10 +134,15 @@ export async function handleStatus(
     await interaction.reply({
       content: 'You are not authorized to use /status.',
       flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
     });
     return;
   }
-  await interaction.reply({ content: formatStatus(getStatus()), flags: MessageFlags.Ephemeral });
+  await interaction.reply({
+    content: formatStatus(getStatus()),
+    flags: MessageFlags.Ephemeral,
+    allowedMentions: { parse: [] },
+  });
 }
 
 /** Options for building the Discord client and registering /status.
@@ -217,7 +222,11 @@ export function createDiscordClient(options: DiscordBotOptions): Client {
         options.logger.error({ error }, 'failed to handle /status');
         if (interaction.isRepliable()) {
           void interaction
-            .reply({ content: 'Something went wrong.', flags: MessageFlags.Ephemeral })
+            .reply({
+              content: 'Something went wrong.',
+              flags: MessageFlags.Ephemeral,
+              allowedMentions: { parse: [] },
+            })
             .catch(() => undefined);
         }
       });
