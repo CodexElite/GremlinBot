@@ -702,6 +702,21 @@ export class PurgeService {
       };
     }
     try {
+      // The normal scrub would replace routing evidence or cancel this job.
+      // Leave the purge unstarted so reconciliation remains available.
+      const unresolved = this.deps.outbox.countUnresolvedAnnouncementSends(identifier);
+      if (unresolved > 0) {
+        return {
+          hash,
+          completed: false,
+          alreadyCompleted: false,
+          counts: { ...EMPTY_PERSON_COUNTS },
+          remaining: { ...preCounts, unresolvedAnnouncementSends: unresolved },
+          ageOut,
+          error: 'announcement-outcome-unresolved',
+          dashboardRefreshQueued: false,
+        };
+      }
       return this.executePersonLocked(identifier, actorId, hash, keyVersion, entry, ageOut, now);
     } finally {
       lock.release();
@@ -852,10 +867,11 @@ export class PurgeService {
             parsed !== undefined &&
             job.kind !== 'dashboard-edit' &&
             hasExactIdentifierLeaf(parsed, identifier);
-          if (personOnly) {
-            if (this.deps.outbox.cancelJob(job.id, scrubbedPayload, this.deps.clock.now())) {
-              cancelled += 1;
-            }
+          if (
+            personOnly &&
+            this.deps.outbox.cancelJob(job.id, scrubbedPayload, this.deps.clock.now())
+          ) {
+            cancelled += 1;
           } else if (
             this.deps.outbox.scrubPayload(job.id, scrubbedPayload, this.deps.clock.now())
           ) {

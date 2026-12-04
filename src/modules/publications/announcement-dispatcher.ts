@@ -24,6 +24,16 @@ const reservation = z.object({
   recovered: z.boolean(),
   sendStarted: z.boolean().optional(),
 });
+const provenUnsent = z.object({ sendStarted: z.literal(false) });
+
+function readPayload(job: OutboxJobRow): unknown {
+  try {
+    return JSON.parse(job.payload) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 type Reservation = z.infer<typeof reservation>;
 type Found = Extract<HistoryResult, { kind: 'found' }>;
 const delays = [30_000, 60_000, 120_000, 240_000];
@@ -128,6 +138,7 @@ export class AnnouncementDispatcher {
         .get(jobId) as OutboxJobRow | undefined;
       if (job === undefined) return;
       const payload = this.parse(job);
+      const mayAbandon = provenUnsent.safeParse(readPayload(job)).success;
       const result =
         action === 'recheck' && payload !== undefined
           ? await this.search(job, payload, fence)
@@ -138,12 +149,9 @@ export class AnnouncementDispatcher {
           job.id,
           actor.userId,
           'announcement.disposition',
-          action === 'abandon' && payload?.sendStarted !== false
-            ? 'abandon-refused-unresolved'
-            : action,
+          action === 'abandon' && !mayAbandon ? 'abandon-refused-unresolved' : action,
         );
-        if (action === 'abandon' && payload?.sendStarted === false)
-          this.transition(job, fence, 'dead', job.payload);
+        if (action === 'abandon' && mayAbandon) this.transition(job, fence, 'dead', job.payload);
         else if (result?.kind === 'found') this.complete(job, fence, result, true);
         else if (result?.kind === 'absent' && payload?.sendStarted === false) {
           this.retry(job, fence);
@@ -180,13 +188,7 @@ export class AnnouncementDispatcher {
   }
 
   private parse(job: OutboxJobRow): Reservation | undefined {
-    let json: unknown;
-    try {
-      json = JSON.parse(job.payload);
-    } catch {
-      return undefined;
-    }
-    const payload = reservation.safeParse(json);
+    const payload = reservation.safeParse(readPayload(job));
     if (
       !payload.success ||
       payload.data.guildId !== this.options.guildId ||

@@ -1197,3 +1197,73 @@ it.each(['dispatching', 'needs_review'] as const)(
     expect(h.db.prepare('SELECT count(*) FROM outbox_jobs').pluck().get()).toBe(0);
   },
 );
+
+it.each(['dispatching', 'needs_review'] as const)(
+  'person purge retains the route of an unsettled %s announcement',
+  async (state) => {
+    const h = buildGuildHarness();
+    seedGuildData(h, h.gateway);
+    const streamId = h.db
+      .prepare("SELECT id FROM streams WHERE twitch_stream_id = 's1'")
+      .pluck()
+      .get();
+    const marker = 'announce:stream:s1';
+    const stored = JSON.stringify({
+      guildId: GUILD_ID,
+      channelId: CHANNEL_ID,
+      streamId,
+      marker,
+      sendStarted: true,
+    });
+    h.db
+      .prepare(
+        "INSERT INTO publications(type, stream_id, channel_id, idempotency_key) VALUES ('announcement', ?, ?, ?)",
+      )
+      .run(streamId, CHANNEL_ID, marker);
+    h.db
+      .prepare(
+        "INSERT INTO outbox_jobs(idempotency_key, kind, payload, state, created_at, updated_at) VALUES (?, 'announce', ?, ?, ?, ?)",
+      )
+      .run(marker, stored, state, NOW, NOW);
+    const unrelated = h.purge.previewPerson(TARGET);
+    expect((await h.purge.executePerson(TARGET, unrelated.confirmCode, OWNER.id)).completed).toBe(
+      true,
+    );
+    const preview = h.purge.previewPerson(CHANNEL_ID);
+    const result = await h.purge.executePerson(CHANNEL_ID, preview.confirmCode, OWNER.id);
+    expect(result).toMatchObject({
+      completed: false,
+      error: 'announcement-outcome-unresolved',
+      remaining: { unresolvedAnnouncementSends: 1 },
+    });
+    expect(h.tombstones.getEntry(preview.hash)).toBeUndefined();
+    expect(h.tombstones.canPublish()).toBe(true);
+    expect(
+      h.db.prepare('SELECT state, payload FROM outbox_jobs WHERE idempotency_key = ?').get(marker),
+    ).toEqual({ state, payload: stored });
+    expect(
+      h.db
+        .prepare('SELECT channel_id FROM publications WHERE idempotency_key = ?')
+        .pluck()
+        .get(marker),
+    ).toBe(CHANNEL_ID);
+    const guild = h.purge.previewGuild();
+    expect(await h.purge.executeGuild(guild.confirmCode, OWNER.id)).toMatchObject({
+      completed: false,
+      error: 'announcement-outcome-unresolved',
+    });
+
+    h.db
+      .prepare("UPDATE outbox_jobs SET state = 'delivered' WHERE idempotency_key = ?")
+      .run(marker);
+    const settled = h.purge.previewPerson(CHANNEL_ID);
+    expect((await h.purge.executePerson(CHANNEL_ID, settled.confirmCode, OWNER.id)).completed).toBe(
+      true,
+    );
+    const delivered = h.db
+      .prepare('SELECT state, payload FROM outbox_jobs WHERE idempotency_key = ?')
+      .get(marker);
+    expect(delivered).toMatchObject({ state: 'delivered' });
+    expect(JSON.stringify(delivered)).not.toContain(CHANNEL_ID);
+  },
+);

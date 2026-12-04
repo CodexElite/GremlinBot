@@ -364,18 +364,20 @@ export class OutboxRepository {
     return row.n;
   }
 
-  /** Count claims that might still have an externally visible POST. */
-  countUnresolvedAnnouncementSends(): number {
+  /** Count potentially unsettled POSTs, optionally restricted to payloads naming an identifier. */
+  countUnresolvedAnnouncementSends(identifier?: string): number {
+    const pattern = identifier === undefined ? null : `%${escapeLike(identifier)}%`;
     return this.db
       .prepare(
         `SELECT count(*) FROM outbox_jobs
        WHERE kind = 'announce' AND state IN ('dispatching', 'needs_review')
+         AND (? IS NULL OR payload LIKE ? ESCAPE ?)
          AND CASE WHEN json_valid(payload)
            THEN coalesce(json_type(payload, '$.sendStarted') != 'false', 1)
            ELSE 1 END`,
       )
       .pluck()
-      .get() as number;
+      .get(pattern, pattern, '\\') as number;
   }
 
   /** Search for any job whose payload names an identifier (deletion verification, R2-006). */

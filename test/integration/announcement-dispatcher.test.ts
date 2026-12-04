@@ -512,3 +512,34 @@ it('does not allow abandonment to erase an unsettled send', async () => {
       .get(),
   ).toContain('abandon-refused-unresolved');
 });
+
+it.each([
+  [false, 'dead'],
+  [true, 'needs_review'],
+  [undefined, 'needs_review'],
+  ['false', 'needs_review'],
+] as const)(
+  'disposes an invalid reservation with standalone send proof %j as %s',
+  async (sendStarted, state) => {
+    const f = fixture();
+    f.db
+      .prepare("UPDATE outbox_jobs SET state = 'needs_review', payload = ?")
+      .run(JSON.stringify({ sendStarted }));
+    const actor = {
+      userId: FIXTURES.ownerId,
+      guildOwnerId: FIXTURES.ownerId,
+      memberPresent: true,
+      roleIds: [],
+    };
+    await f.makeDispatcher().disposition(actor, f.id, 'abandon', f.signal);
+    expect(f.job()?.state).toBe(state);
+    expect(f.gateway.send).not.toHaveBeenCalled();
+    expect(f.gateway.history).not.toHaveBeenCalled();
+    expect(
+      f.db
+        .prepare("SELECT detail FROM audit_log WHERE action = 'announcement.disposition'")
+        .pluck()
+        .get(),
+    ).toContain(state === 'dead' ? 'abandon' : 'abandon-refused-unresolved');
+  },
+);
