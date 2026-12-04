@@ -43,6 +43,7 @@ export type AuthStatus =
   | 'guard-blocked'
   | 'reauthorize'
   | 'ready'
+  | 'expired'
   | 'validating'
   | 'refreshing'
   | 'retry-later'
@@ -61,6 +62,13 @@ interface AuthOptions {
 }
 
 type AccessReason = 'reconnect' | 'periodic' | 'unauthorized';
+type AccessCandidate = Pick<TokenPair, 'accessToken' | 'expiresAt'> & { generation: string };
+interface PendingAccess {
+  reason: AccessReason;
+  controller: AbortController;
+  result: Promise<AccessCandidate | undefined>;
+  waiters: number;
+}
 const hour = 60 * 60_000;
 const refreshLead = 60_000;
 const providerDeadline = 10_000;
@@ -68,7 +76,7 @@ const retryDelay = 30_000;
 
 /** OAuth lifecycle for simulation, with durable credentials and secret-free state only. */
 export class TwitchAuth {
-  private pending: { reason: AccessReason; result: Promise<string | undefined> } | undefined;
+  private pending: PendingAccess | undefined;
   private validUntil = 0;
   private retryAfter = 0;
   private generation: string | undefined;
@@ -121,7 +129,8 @@ export class TwitchAuth {
         const pair = validateTokenPair(
           await runTwitchOperation((signal) => provider.exchange(code, signal), providerDeadline),
         );
-        if (!staged() || !(await this.matches(pair)) || !staged()) throw new Error();
+        if (!staged() || !(await this.matches(pair)) || !staged() || pair.expiresAt <= clock.now())
+          throw new Error();
         store.save(pair, generation, clock.now());
         guard.activate(generation);
         this.generation = generation;
@@ -137,30 +146,72 @@ export class TwitchAuth {
     }
   }
 
-  /** Reconnect validates explicitly. Concurrent callers share a credential operation. */
-  access(reason: AccessReason, signal?: AbortSignal): Promise<string | undefined> {
-    if (signal?.aborted || this.revoking || this.revokeRequiresOwner)
-      return Promise.resolve(undefined);
-    const pending = this.pending;
-    if (pending !== undefined) {
-      if (reason === 'periodic' || pending.reason === reason || pending.reason === 'unauthorized')
-        return pending.result;
-      return pending.result.then((result) =>
-        result === undefined ? undefined : this.access(reason, signal),
-      );
+  /** Reconnect validates explicitly. Shared provider work has caller-specific delivery. */
+  async access(reason: AccessReason, signal?: AbortSignal): Promise<string | undefined> {
+    if (signal?.aborted || this.revoking || this.revokeRequiresOwner) return undefined;
+    const existing = this.pending;
+    const pending =
+      existing === undefined || existing.controller.signal.aborted
+        ? this.startAccess(reason)
+        : existing;
+    const candidate = await this.waitForAccess(pending, signal);
+    if (candidate === undefined || !this.allowed(signal)) return undefined;
+
+    if (reason !== 'periodic' && pending.reason !== reason && pending.reason !== 'unauthorized') {
+      return this.access(reason, signal);
     }
+    const grant = this.options.guard.inspect();
+    if (
+      grant.state !== 'active' ||
+      grant.generation !== candidate.generation ||
+      !this.allowed(signal)
+    ) {
+      return undefined;
+    }
+    // The provider operation may have finished earlier than this caller's
+    // continuation. Recheck expiry at the last point before delivery.
+    if (candidate.expiresAt <= this.options.clock.now()) return undefined;
+    return candidate.accessToken;
+  }
+
+  private startAccess(reason: AccessReason): PendingAccess {
+    const controller = new AbortController();
     const result = this.options
-      .exclusive(() => this.readOrRefresh(reason, signal))
+      .exclusive(() => this.readOrRefresh(reason, controller.signal))
       .catch(() => {
         this.validUntil = 0;
         this.phase = 'reauthorize';
         return undefined;
       });
-    this.pending = { reason, result };
+    const pending = { reason, controller, result, waiters: 0 };
+    this.pending = pending;
     void result.then(() => {
-      if (this.pending?.result === result) this.pending = undefined;
+      if (this.pending === pending) this.pending = undefined;
     });
-    return result;
+    return pending;
+  }
+
+  private async waitForAccess(
+    pending: PendingAccess,
+    signal?: AbortSignal,
+  ): Promise<AccessCandidate | undefined> {
+    if (signal?.aborted) return undefined;
+    pending.waiters += 1;
+    let cancel: (() => void) | undefined;
+    try {
+      if (signal === undefined) return await pending.result;
+      return await new Promise<AccessCandidate | undefined>((resolve) => {
+        cancel = () => resolve(undefined);
+        signal.addEventListener('abort', cancel, { once: true });
+        void pending.result.then(resolve);
+      });
+    } finally {
+      if (cancel !== undefined) signal?.removeEventListener('abort', cancel);
+      pending.waiters -= 1;
+      // One cancellation must not interrupt another caller. If everyone
+      // leaves, cancel the provider work and retain the existing refresh fence.
+      if (pending.waiters === 0 && this.pending === pending) pending.controller.abort();
+    }
   }
 
   private allowed(signal?: AbortSignal): boolean {
@@ -199,7 +250,7 @@ export class TwitchAuth {
   private async readOrRefresh(
     reason: AccessReason,
     cancel?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store } = this.options;
     const grant = guard.inspect();
     if (!this.allowed(cancel) || grant.state !== 'active') {
@@ -240,16 +291,14 @@ export class TwitchAuth {
     const current = guard.inspect();
     if (!this.allowed(cancel) || current.state !== 'active' || current.generation !== generation)
       return undefined;
-    this.generation = generation;
-    this.phase = 'ready';
-    return pair.accessToken;
+    return this.readyCandidate(pair, generation);
   }
 
   private async refresh(
     pair: TokenPair,
     generation: string,
     cancel?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store, provider } = this.options;
     if (!this.allowed(cancel)) return undefined;
     guard.beginRefresh(generation);
@@ -302,9 +351,18 @@ export class TwitchAuth {
     }
     guard.finishRefresh(generation);
     this.validUntil = clock.now() + hour;
+    return this.readyCandidate(replacement, generation);
+  }
+
+  private readyCandidate(pair: TokenPair, generation: string): AccessCandidate | undefined {
+    if (pair.expiresAt <= this.options.clock.now()) {
+      this.validUntil = 0;
+      this.phase = 'expired';
+      return undefined;
+    }
     this.generation = generation;
     this.phase = 'ready';
-    return replacement.accessToken;
+    return { accessToken: pair.accessToken, expiresAt: pair.expiresAt, generation };
   }
 
   /** Re-encrypt the pair and reauthenticate the guard before retiring the previous key. */
@@ -345,7 +403,7 @@ export class TwitchAuth {
             /* Block and clear even if unreadable. */
           }
         }
-        const generation = guard.block();
+        const generation = grant.state === 'blocked' ? grant.generation : guard.block();
         store.clear();
         return { pair, generation };
       });

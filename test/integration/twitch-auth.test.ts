@@ -69,6 +69,7 @@ function fixture(files?: GuardFiles) {
   };
   let queue: Promise<unknown> = Promise.resolve();
   const permitsTwitch = vi.fn(() => true);
+  const afterExclusive = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
   const makeAuth = (selectedGuard = guard, selectedStore = store) =>
     new TwitchAuth({
       clock,
@@ -78,7 +79,11 @@ function fixture(files?: GuardFiles) {
       store: selectedStore,
       permitsTwitch,
       exclusive(work) {
-        const current = queue.then(work);
+        const current = queue.then(async () => {
+          const value = await work();
+          await afterExclusive();
+          return value;
+        });
         queue = current.catch(() => undefined);
         return current;
       },
@@ -91,7 +96,20 @@ function fixture(files?: GuardFiles) {
     return generation;
   }
   const filesAt = (kind: 'guard' | 'sentinel') => join(dir, `twitch-credential-${kind}.json`);
-  return { db, dir, clock, guard, store, provider, auth, grant, filesAt, permitsTwitch, makeAuth };
+  return {
+    db,
+    dir,
+    clock,
+    guard,
+    store,
+    provider,
+    auth,
+    grant,
+    filesAt,
+    permitsTwitch,
+    makeAuth,
+    afterExclusive,
+  };
 }
 
 describe('dummy-only Twitch OAuth setup', () => {
@@ -599,5 +617,144 @@ describe('QA-24 corrections', () => {
     ).rejects.toThrow('fixture');
     expect(f.store.hasRecord()).toBe(true);
     expect(clearRestoreMarker).not.toHaveBeenCalled();
+  });
+});
+
+function holdValidation() {
+  let entered!: (signal: AbortSignal) => void;
+  let release!: (value: typeof validatedIdentity) => void;
+  const signal = new Promise<AbortSignal>((resolve) => {
+    entered = resolve;
+  });
+  const response = new Promise<typeof validatedIdentity>((resolve) => {
+    release = resolve;
+  });
+  return {
+    signal,
+    release: () => release(validatedIdentity),
+    validate: (_access: string, cancel: AbortSignal) => {
+      entered(cancel);
+      return response;
+    },
+  };
+}
+
+describe('QA-24-07 through QA-24-09', () => {
+  it.each(['reconnect', 'refresh'] as const)(
+    'withholds a token expiring during %s validation',
+    async (mode) => {
+      const f = fixture();
+      f.grant();
+      f.provider.refresh.mockResolvedValue(rotated);
+      const validation = holdValidation();
+      f.provider.validate.mockImplementation(validation.validate);
+      const access = f.auth.access(mode === 'refresh' ? 'unauthorized' : 'reconnect');
+      await validation.signal;
+      f.clock.now.mockReturnValue(mode === 'refresh' ? rotated.expiresAt : fixturePair.expiresAt);
+      validation.release();
+      expect(await access).toBeUndefined();
+      expect(f.auth.status).toBe('expired');
+      expect(f.provider.validate).toHaveBeenCalledOnce();
+      expect(f.provider.refresh).toHaveBeenCalledTimes(mode === 'refresh' ? 1 : 0);
+    },
+  );
+
+  it('rechecks expiry when shared waiters resume after validation has already finished', async () => {
+    const f = fixture();
+    f.grant();
+    f.provider.validate.mockResolvedValue(validatedIdentity);
+    let entered!: () => void;
+    let release!: () => void;
+    const completed = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.afterExclusive.mockImplementationOnce(async () => {
+      entered();
+      await wait;
+    });
+    const original = f.auth.access('reconnect');
+    const joiner = f.auth.access('periodic', new AbortController().signal);
+    await completed;
+    expect(f.auth.status).toBe('ready');
+    f.clock.now.mockReturnValue(fixturePair.expiresAt + 1);
+    release();
+    expect(await Promise.all([original, joiner])).toEqual([undefined, undefined]);
+    expect(f.provider.validate).toHaveBeenCalledOnce();
+  });
+
+  it.each(['initiator', 'joiner'] as const)(
+    'cancels the %s without canceling another caller',
+    async (leave) => {
+      const f = fixture();
+      f.grant();
+      const validation = holdValidation();
+      f.provider.validate.mockImplementation(validation.validate);
+      const initiator = new AbortController();
+      const joiner = new AbortController();
+      const first = f.auth.access('reconnect', initiator.signal);
+      const providerSignal = await validation.signal;
+      const second = f.auth.access('reconnect', joiner.signal);
+      const [abandoned, survivor, controller] =
+        leave === 'initiator' ? [first, second, initiator] : [second, first, joiner];
+      controller.abort();
+      expect(await abandoned).toBeUndefined();
+      expect(providerSignal.aborted).toBe(false);
+      validation.release();
+      expect(await survivor).toBe(fixturePair.accessToken);
+      expect(f.provider.validate).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('aborts provider work once every caller has left and never delivers its late result', async () => {
+    const f = fixture();
+    f.grant();
+    const validation = holdValidation();
+    f.provider.validate.mockImplementation(validation.validate);
+    const only = new AbortController();
+    const request = f.auth.access('reconnect', only.signal);
+    const providerSignal = await validation.signal;
+    only.abort();
+    expect(await request).toBeUndefined();
+    expect(providerSignal.aborted).toBe(true);
+    validation.release();
+  });
+
+  it('does not start a deferred 401 refresh for a canceled joiner', async () => {
+    const f = fixture();
+    f.grant();
+    const validation = holdValidation();
+    f.provider.validate.mockImplementation(validation.validate);
+    const pending = f.auth.access('reconnect');
+    await validation.signal;
+    const joiner = new AbortController();
+    const refresh = f.auth.access('unauthorized', joiner.signal);
+    joiner.abort();
+    expect(await refresh).toBeUndefined();
+    validation.release();
+    expect(await pending).toBe(fixturePair.accessToken);
+    expect(f.provider.refresh).not.toHaveBeenCalled();
+  });
+
+  it('keeps the local pair deleted and the same block after failed subscription cleanup', async () => {
+    const f = fixture();
+    f.grant();
+    f.provider.revoke.mockResolvedValueOnce(true);
+    f.provider.subscriptionsCleared.mockResolvedValueOnce(false);
+    expect(await f.auth.revoke(async () => undefined)).toBe(false);
+    expect(f.auth.status).toBe('revocation-pending');
+    const blocked = f.guard.inspect();
+    expect(blocked.state).toBe('blocked');
+    expect(f.store.hasRecord()).toBe(false);
+    const freshGuard = new CredentialGuard(f.dir, key, identity);
+    const fresh = f.makeAuth(freshGuard);
+    expect(await fresh.access('reconnect')).toBeUndefined();
+    expect(await fresh.revoke(async () => undefined)).toBe(false);
+    expect(freshGuard.inspect()).toEqual(blocked);
+    expect(f.store.hasRecord()).toBe(false);
+    expect(f.provider.revoke).toHaveBeenCalledOnce();
+    expect(f.provider.subscriptionsCleared).toHaveBeenCalledOnce();
   });
 });
