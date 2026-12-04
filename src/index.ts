@@ -1,3 +1,4 @@
+import { clearRestoredTwitchTokens } from './twitch/token-store.js';
 import { loadEnv } from './config/env.js';
 import { SettingsService } from './config/settings-service.js';
 import { EventBus } from './core/event-bus.js';
@@ -368,6 +369,8 @@ async function main(): Promise<void> {
           `Restore re-application failed for ${outcome.failed.length} tombstone(s); refusing to start`,
         );
       }
+      // Credentials from every restored DB require fresh owner authorization.
+      clearRestoredTwitchTokens(db);
       tombstoneStore.clearRestoreMarker();
       logger.info(
         { resumed: outcome.resumed, completed: outcome.completed },

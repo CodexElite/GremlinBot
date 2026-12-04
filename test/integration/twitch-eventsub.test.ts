@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  EventSubClient,
+  EventSubRateLimited,
+  type SimulatedEventSubProvider,
+} from '../../src/twitch/eventsub.js';
+
+type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
+const token = 'x'.repeat(59);
+const directed = 'wss://eventsub.wss.twitch.tv/ws?reconnect=fixture';
+function message(type: string, id: string, session?: object) {
+  return {
+    metadata: { message_type: type, message_id: id },
+    payload: session === undefined ? {} : { session },
+  };
+}
+const welcome = (id: string) =>
+  message('session_welcome', `welcome-${id}`, {
+    id,
+    keepalive_timeout_seconds: 20,
+    reconnect_url: null,
+  });
+const reconnect = (url = directed) =>
+  message('session_reconnect', 'redirect-fixture', {
+    id: 'old',
+    keepalive_timeout_seconds: null,
+    reconnect_url: url,
+  });
+
+function fixture() {
+  const clock = { now: vi.fn(() => 1000) };
+  const sockets = new Map<string, { handlers: Handlers; close: ReturnType<typeof vi.fn> }>();
+  let count = 0;
+  const provider = {
+    simulated: true as const,
+    open: vi.fn((url: string, handlers: Handlers) => {
+      const socket = { handlers, close: vi.fn() };
+      sockets.set(`socket-${++count}`, socket);
+      if (url !== directed && url !== 'wss://eventsub.wss.twitch.tv/ws')
+        throw new Error('Unexpected socket URL');
+      return socket;
+    }),
+    subscribe: vi.fn<SimulatedEventSubProvider['subscribe']>().mockResolvedValue(undefined),
+  };
+  const access = vi.fn<() => Promise<string | undefined>>().mockResolvedValue(token);
+  const permitted = vi.fn(() => true);
+  const reconcile = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  const notification = vi.fn();
+  const client = new EventSubClient({
+    clock,
+    provider,
+    access,
+    permitted,
+    reconcile,
+    notification,
+    broadcasterId: 'fixture-broadcaster',
+  });
+  const socket = (number: number) => {
+    const result = sockets.get(`socket-${number}`);
+    if (result === undefined) throw new Error('Unexpected fixture socket');
+    return result;
+  };
+  return { clock, provider, access, permitted, reconcile, notification, client, socket };
+}
+
+describe('simulated EventSub lifecycle', () => {
+  it('starts only after validation, subscribes once after welcome and hands off without resubscribing', async () => {
+    const f = fixture();
+    await f.client.start();
+    expect(f.client.state).toBe('awaiting-welcome');
+    expect(f.provider.subscribe).not.toHaveBeenCalled();
+    await f.socket(1).handlers.message(welcome('old'));
+    await f.socket(1).handlers.message(welcome('old'));
+    expect(f.provider.subscribe.mock.calls.map(([r]) => r.type)).toEqual([
+      'stream.online',
+      'stream.offline',
+      'channel.update',
+    ]);
+    expect(f.reconcile).toHaveBeenCalledOnce();
+    await f.socket(1).handlers.message(reconnect());
+    await f.socket(1).handlers.message(reconnect());
+    expect(f.provider.open).toHaveBeenCalledTimes(2);
+    expect(f.socket(1).close).not.toHaveBeenCalled();
+    await f.socket(2).handlers.message(welcome('old'));
+    expect(f.socket(1).close).toHaveBeenCalledOnce();
+    expect(f.client.connected).toBe(true);
+    expect(f.provider.subscribe).toHaveBeenCalledTimes(3);
+    await f.socket(1).handlers.close();
+    expect(f.client.state).toBe('active');
+    await f.client.stop();
+    expect(f.socket(2).close).toHaveBeenCalledOnce();
+  });
+
+  it.each(['welcome', 'keepalive', 'dropped', 'handoff'] as const)(
+    'backs off on %s loss, creates fresh subscriptions and reconciles before forwarding',
+    async (kind) => {
+      const f = fixture();
+      await f.client.start();
+      if (kind !== 'welcome') await f.socket(1).handlers.message(welcome('old'));
+      if (kind === 'handoff') await f.socket(1).handlers.message(reconnect());
+      if (kind === 'dropped') await f.socket(1).handlers.close();
+      else {
+        f.clock.now.mockReturnValue(22_000);
+        await f.client.poll();
+      }
+      expect(f.client.state).toBe('backoff');
+      await f.client.poll();
+      expect(f.provider.open).toHaveBeenCalledTimes(kind === 'handoff' ? 2 : 1);
+      f.clock.now.mockReturnValue(24_000);
+      await f.client.poll();
+      const active = f.socket(kind === 'handoff' ? 3 : 2);
+      let release!: () => void;
+      let entered!: () => void;
+      const barrier = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const ready = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      f.reconcile.mockImplementationOnce(async () => {
+        entered();
+        await barrier;
+      });
+      const welcoming = active.handlers.message(welcome('fresh'));
+      await ready;
+      const forwarded = active.handlers.message(message('notification', 'fresh-event'));
+      expect(f.notification).not.toHaveBeenCalled();
+      expect(f.client.connected).toBe(false);
+      release();
+      await Promise.all([welcoming, forwarded]);
+      expect(f.provider.subscribe.mock.calls.filter(([r]) => r.sessionId === 'fresh')).toHaveLength(
+        3,
+      );
+      expect(f.notification).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('closes active sockets when a reconnect credential check fails and rejects an untrusted redirect', async () => {
+    const stopped = fixture();
+    await stopped.client.start();
+    await stopped.socket(1).handlers.message(welcome('old'));
+    stopped.access.mockResolvedValue(undefined);
+    await stopped.socket(1).handlers.message(reconnect());
+    expect(stopped.client.state).toBe('credential-blocked');
+    expect(stopped.provider.open).toHaveBeenCalledOnce();
+    expect(stopped.socket(1).close).toHaveBeenCalledOnce();
+
+    const bad = fixture();
+    await bad.client.start();
+    await bad.socket(1).handlers.message(welcome('old'));
+    await bad.socket(1).handlers.message(reconnect('wss://invalid.example/ws'));
+    expect(bad.client.state).toBe('backoff');
+    expect(bad.provider.open).toHaveBeenCalledOnce();
+  });
+
+  it('does not subscribe or forward when the privacy gate closes after awaited work', async () => {
+    const f = fixture();
+    await f.client.start();
+    f.provider.subscribe.mockImplementationOnce(async () => {
+      f.permitted.mockReturnValue(false);
+    });
+    await f.socket(1).handlers.message(welcome('old'));
+    expect(f.provider.subscribe).toHaveBeenCalledOnce();
+    expect(f.reconcile).not.toHaveBeenCalled();
+    expect(f.notification).not.toHaveBeenCalled();
+    expect(f.client.state).toBe('credential-blocked');
+  });
+
+  it('backs off through a simulated provider rate-limit boundary', async () => {
+    const f = fixture();
+    f.provider.subscribe.mockRejectedValueOnce(new EventSubRateLimited(60_000));
+    await f.client.start();
+    await f.socket(1).handlers.message(welcome('first'));
+    expect(f.client.state).toBe('backoff');
+    f.clock.now.mockReturnValue(59_999);
+    await f.client.poll();
+    expect(f.provider.open).toHaveBeenCalledOnce();
+    f.clock.now.mockReturnValue(60_000);
+    await f.client.poll();
+    expect(f.provider.open).toHaveBeenCalledTimes(2);
+  });
+});
