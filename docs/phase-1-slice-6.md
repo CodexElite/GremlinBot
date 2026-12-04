@@ -514,3 +514,112 @@ absent) pass either way — they guard the other direction.
   completed owner prerequisite (owner pulled `148656a` clean;
   rebuild held); test count 544.
 - `docs/phase-1-slice-6.md` — this section.
+
+## Issue #15 — acceptance checklist reconciliation (D2/D4/E5)
+
+Live acceptance on `b936cff` ran D1–D3 and D5 (Issue #15, created
+2026-12-04T00:54:00Z). The checklist expected three things the
+approved implementation does not do; all three are checklist errors,
+not runtime defects. No runtime code changed in this round — the
+checklist and the report were corrected, and the original
+observations are preserved here and in `test/acceptance.md`.
+
+### Preserved live observations (operator-reported, not independently verified)
+
+- D1 seeded the synthetic identifier `999988887777666555` in the
+  private note of a schedule entry titled "Acceptance Drill
+  Broadcast"; E1's pre-purge backup independently returned 1 match
+  for the identifier.
+- D2 preview reported 1 affected row and a 15-minute confirmation
+  code; no tombstone hash in the preview.
+- D3 completed: `instancesScrubbed: 1`, zero matches, the tombstone
+  hash on the completion reply.
+- `/status`: tombstone key/file OK, zero unfinished purges, zero
+  pending/review/dead jobs, no diagnostics; dashboard timestamp
+  unchanged; shared broadcast preserved.
+- D5 passed on operator evidence: all zero across all 13 checklist
+  fields on a fresh WAL-safe post-purge snapshot.
+- D4 FAILED as written: the broadcast remains visible on the
+  dashboard.
+
+### D2 — the tombstone hash is the completion receipt, not a preview field
+
+Determination: D2 as written was wrong. The approved preview shape
+is counts + confirmation code (slice-5 record, D-P1-38: "preview
+first (per-table counts + confirmation code = first 8 hex of the
+tombstone hash)"; plan P1-11: the reply states counts and the backup
+age-out date). In `src/modules/admin/purge-commands.ts` the normal
+preview branch (`handleOwnerPurgeUser`, total > 0) returns counts,
+the code, the predicted age-out, and the limits note — no
+`Tombstone:` line; the two edge branches (already-completed,
+total 0) do carry it, which is where D2's expectation came from.
+The completion reply (`describeResult`) starts with
+`Tombstone: <64-hex hash>`. The automated test
+(`test/integration/admin-commands.test.ts`, "previews, then deletes
+on confirmation with the matching code") asserts the preview
+matches `/Deletion preview/` and `/Confirmation code: [0-9a-f]{8}/`
+and asserts `/Tombstone: [0-9a-f]{64}/` on completion only. The
+live preview (1 affected row, 15-minute code, no hash) is exactly
+the approved behaviour. Correction: D2 now expects counts +
+predicted age-out + single-use 15-minute code, notes the code is
+the first 8 hex of the hash, and states the full hash appears on
+completion; D3 now names the `Tombstone:` line explicitly.
+
+### D4 — the shared drill entry stays; the note is scrubbed, not the row
+
+Determination: D4 as written was wrong. The identifier lived only
+in a private instance note. Notes are never rendered
+(`src/modules/dashboard/payload.ts`, `instanceLine`: time, title,
+category, tentative only — "Notes are not rendered"). The purge
+Step 4 (`purge-service.ts`) anonymizes `created_by` and scrubs
+notes and titles by replacing the identifier with the
+`deleted-user` marker; `instancesScrubbed = notesScrubbed +
+titlesScrubbed`, so the live `instancesScrubbed: 1` is exactly the
+note scrub — the row keeps its shape. The approved policy
+(D-P1-03, plan §5, owner-approved Dec 2, 2026) is that shared
+operational records keep their shape while the identifier does
+not; `docs/privacy.md` states the same for schedule entries. The
+dashboard line `19:00 — Acceptance Drill Broadcast` is therefore
+byte-identical before and after the purge, the re-render finds no
+difference and issues no edit (criterion 11), and the timestamp
+does not advance — all as observed. Correction: D4 now expects the
+entry to REMAIN with its shared title unchanged and no other entry
+changed, with the identifier's removal proven by D5's all-zero
+cross-check, not by the dashboard. D4 still asserts something
+observable (entry present, title unchanged, nothing else changed,
+timestamp unadvanced); it is not weakened into a vacuous check.
+
+### E5 — fresh post-restore snapshot, not the E1 file or the shared title
+
+Determination: E5 as written was wrong in two ways. First, its
+dashboard expectation ("the dashboard does not show the drill
+entry") repeats D4's error — the shared title remains visible, so
+E5 now says so and passes on zero identifiers in the fresh
+snapshot. Second, its query-source list ("or the E1 backup file")
+cannot evidence the restore gate: the E1 backup predates the purge
+and still contains the seed (E1 verified count ≥ 1), so querying
+it returns 1 on a correct restore. Correction: E5 requires a
+FRESH WAL-safe copy of the RESTORED database (same D5 query, all
+zeros) and the E1 option is removed. The same defect applied to
+D5's method list ("or use the E1 backup file"), which would return
+1 for the instances-note field on a correct purge; D5 is corrected
+the same way and flagged here as an additional same-class
+correction beyond the named D2/D4/E5 scope, for Rune to strike if
+he disagrees. Check count unchanged (no renumbering).
+
+### Status
+
+Live acceptance is suspended before E3 — no restore until Rune
+reviews this reconciliation. Issue #15 stays open. B5 stays FAILED
+and Issue #14 stays open until the live retest passes; `b936cff`'s
+CI evidence is still pending (run #42 hung in the Tests step;
+owner re-run outstanding).
+
+#### Files changed (Issue #15 reconciliation)
+
+- `test/acceptance.md` — D2/D3/D4/D5/E5 corrections + Part D/E
+  reconciliation notes preserving the original observations.
+- `docs/phase-1-report.md` — gate item 2 (live: partial), §3 CI
+  #42 hung status, §5 Issue #15 bullet, §7 D–E partial results,
+  §8 Issue #15 open.
+- `docs/phase-1-slice-6.md` — this section.
