@@ -1,10 +1,15 @@
+import type { TombstoneStore } from '../core/tombstones.js';
 import { EventSubClient, type SimulatedEventSubProvider } from './eventsub.js';
 import { HelixClient, type SimulatedHelixProvider } from './helix.js';
 import { TwitchStreamState } from './stream-state.js';
 
-type StateOptions = Omit<ConstructorParameters<typeof TwitchStreamState>[0], 'helix'>;
+type StateOptions = Omit<
+  ConstructorParameters<typeof TwitchStreamState>[0],
+  'helix' | 'privacyGeneration'
+>;
 
 interface SessionOptions extends StateOptions {
+  tombstones: Pick<TombstoneStore, 'privacyGeneration' | 'canPublish'>;
   broadcasterId: string;
   eventSubProvider: SimulatedEventSubProvider;
   helixProvider: SimulatedHelixProvider;
@@ -13,14 +18,16 @@ interface SessionOptions extends StateOptions {
 
 /** Fixture composition for the existing EventSub lifecycle and dashboard read path. */
 export function createSimulatedStreamSession(options: SessionOptions) {
-  const { broadcasterId, access, permitted, clock } = options;
+  const { broadcasterId, access, clock, tombstones } = options;
+  const permitted = () => options.permitted() && tombstones.canPublish();
+  const privacyGeneration = () => tombstones.privacyGeneration;
   const helix = new HelixClient(
     broadcasterId,
     options.helixProvider,
     (signal) => access('periodic', signal),
     permitted,
   );
-  const state = new TwitchStreamState({ ...options, helix });
+  const state = new TwitchStreamState({ ...options, helix, permitted, privacyGeneration });
   let visibilityDirty = false;
   const flushVisibility = () => {
     if (!visibilityDirty || !permitted()) return;
@@ -37,6 +44,7 @@ export function createSimulatedStreamSession(options: SessionOptions) {
     access,
     permitted,
     clock,
+    privacyGeneration,
     provider: options.eventSubProvider,
     reconcile: (signal) => state.reconcile(signal),
     notification: (raw, signal) => state.ingest(raw, signal),

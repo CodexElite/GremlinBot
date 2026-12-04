@@ -27,7 +27,7 @@ const reconnect = (url = directed) =>
     reconnect_url: url,
   });
 
-function fixture() {
+function fixture(onActivePoll?: (signal: AbortSignal) => Promise<void>) {
   const clock = { now: vi.fn(() => 1000) };
   const sockets = new Map<string, { handlers: Handlers; close: ReturnType<typeof vi.fn> }>();
   let count = 0;
@@ -55,6 +55,7 @@ function fixture() {
     permitted,
     reconcile,
     notification,
+    ...(onActivePoll === undefined ? {} : { onActivePoll }),
     broadcasterId: 'fixture-broadcaster',
   });
   const socket = (number: number) => {
@@ -73,10 +74,10 @@ describe('simulated EventSub lifecycle', () => {
     expect(f.provider.subscribe).not.toHaveBeenCalled();
     await f.socket(1).handlers.message(welcome('old'));
     await f.socket(1).handlers.message(welcome('old'));
-    expect(f.provider.subscribe.mock.calls.map(([r]) => r.type)).toEqual([
-      'stream.online',
-      'stream.offline',
-      'channel.update',
+    expect(f.provider.subscribe.mock.calls.map(([r]) => [r.type, r.version])).toEqual([
+      ['stream.online', '1'],
+      ['stream.offline', '1'],
+      ['channel.update', '2'],
     ]);
     expect(f.reconcile).toHaveBeenCalledOnce();
     await f.socket(1).handlers.message(reconnect());
@@ -282,4 +283,101 @@ describe('QA-24-05 stalled transport operations', () => {
       vi.useRealTimers();
     }
   });
+});
+
+it('processes keepalives while optional background work is pending and tolerates its rejection', async () => {
+  const background = vi.fn<(signal: AbortSignal) => Promise<void>>().mockResolvedValue(undefined);
+  let enter!: () => void;
+  let fail!: (error: Error) => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const result = new Promise<void>((_resolve, reject) => {
+    fail = reject;
+  });
+  background.mockImplementationOnce(() => {
+    enter();
+    return result;
+  });
+  const f = fixture(background);
+  await f.client.start();
+  await f.socket(1).handlers.message(welcome('old'));
+  f.clock.now.mockReturnValue(19_000);
+  const polling = f.client.poll();
+  await entered;
+  f.clock.now.mockReturnValue(20_000);
+  const keepalive = f.socket(1).handlers.message(message('session_keepalive', 'keepalive'));
+  await keepalive;
+  f.clock.now.mockReturnValue(22_000);
+  fail(new Error('Optional fixture history unavailable'));
+  await polling;
+  await f.client.poll();
+  expect(f.client.connected).toBe(true);
+  expect(f.provider.open).toHaveBeenCalledOnce();
+  await f.client.stop();
+});
+
+it('honors a directed welcome received in time while notification delivery is queued', async () => {
+  const f = fixture();
+  await f.client.start();
+  await f.socket(1).handlers.message(welcome('old'));
+  await f.socket(1).handlers.message(reconnect());
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const delivery = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.notification.mockImplementationOnce(() => {
+    enter();
+    return delivery;
+  });
+  f.clock.now.mockReturnValue(5000);
+  const waiting = f.socket(1).handlers.message(message('notification', 'delayed'));
+  await entered;
+  f.clock.now.mockReturnValue(10_500);
+  const replacement = f.socket(2).handlers.message(welcome('replacement'));
+  f.clock.now.mockReturnValue(11_500);
+  const watchdog = f.client.poll();
+  release();
+  await Promise.all([waiting, replacement, watchdog]);
+  expect(f.client.state).toBe('active');
+  expect(f.socket(1).close).toHaveBeenCalledOnce();
+  expect(f.socket(2).close).not.toHaveBeenCalled();
+  expect(f.reconcile).toHaveBeenCalledOnce();
+  await f.client.stop();
+});
+
+it('drains aborted delivery while adapter cleanup remains the callback responsibility', async () => {
+  const f = fixture();
+  await f.client.start();
+  await f.socket(1).handlers.message(welcome('old'));
+  let enter!: () => void;
+  let finish!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const finishing = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const committed = vi.fn();
+  const cleaned = vi.fn();
+  f.notification.mockImplementationOnce(async (_raw: unknown, signal: AbortSignal) => {
+    enter();
+    await finishing;
+    if (!signal.aborted) committed();
+    cleaned();
+  });
+  const delivery = f.socket(1).handlers.message(message('notification', 'callback'));
+  await entered;
+  await f.client.stop();
+  await delivery;
+  expect(f.client.connected).toBe(false);
+  expect(cleaned).not.toHaveBeenCalled();
+  finish();
+  await finishing;
+  expect(cleaned).toHaveBeenCalledOnce();
+  expect(committed).not.toHaveBeenCalled();
 });

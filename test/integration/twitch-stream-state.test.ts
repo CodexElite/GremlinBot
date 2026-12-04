@@ -90,12 +90,17 @@ function fixture() {
   const access = vi
     .fn<(reason: 'periodic' | 'reconnect', cancel: AbortSignal) => Promise<string | undefined>>()
     .mockResolvedValue(token);
+  let unexpectedArchives = 0;
+  close.push(() => expect(unexpectedArchives).toBe(0));
   const provider = {
     simulated: true as const,
     getStreams: vi
       .fn<SimulatedHelixProvider['getStreams']>()
       .mockRejectedValue(new Error('Unexpected simulated stream lookup')),
-    getVideos: vi.fn<SimulatedHelixProvider['getVideos']>().mockResolvedValue({ data: [] }),
+    getVideos: vi.fn<SimulatedHelixProvider['getVideos']>().mockImplementation(async () => {
+      unexpectedArchives += 1;
+      throw new Error('Unexpected simulated archive lookup');
+    }),
   };
   const helix = new HelixClient(
     broadcaster,
@@ -104,7 +109,8 @@ function fixture() {
     permitted,
   );
   const base = { db, settings, clock, permitted, outbox, guildId: FIXTURES.guildId };
-  const createState = () => new TwitchStreamState({ ...base, helix });
+  const createState = (privacyGeneration = () => 0) =>
+    new TwitchStreamState({ ...base, helix, privacyGeneration });
   const state = createState();
   const count = (
     table: 'streams' | 'processed_events' | 'stream_category_history' | 'publications',
@@ -121,6 +127,7 @@ function fixture() {
 describe('Slice 2 transactional stream receipts and intents', () => {
   it('deduplicates the same message and distinct IDs for a stream across a new session', async () => {
     const f = fixture();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
     f.provider.getStreams.mockResolvedValue(live());
     const notification = online('e1', 'stream-1');
     await f.state.ingest(notification, signal());
@@ -231,6 +238,7 @@ describe('Slice 2 simulated Helix reconciliation', () => {
     'uses the approved late policy (%s) without reannouncing',
     async (setting) => {
       const f = fixture();
+      f.provider.getVideos.mockResolvedValueOnce({ data: [] });
       if (setting !== undefined) f.settings.set('late_announce_enabled', setting, owner);
       expect(() => f.settings.set('late_announce_enabled', 'invalid', moderator)).toThrow(
         'owner-only',
@@ -296,6 +304,7 @@ describe('Slice 2 simulated Helix reconciliation', () => {
 
   it('removes live projection without inventing an end, then repairs the exact archive and a fully missed stream', async () => {
     const f = fixture();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
     f.provider.getStreams.mockResolvedValueOnce(live()).mockResolvedValue({ data: [] });
     await f.state.ingest(online('start', 'stream-1'), signal());
     await f.state.ingest(offline('missed-end'), signal());
@@ -329,6 +338,7 @@ describe('Slice 2 simulated Helix reconciliation', () => {
 
   it('keeps an unconfirmed online delivery unconsumed without inventing liveness', async () => {
     const f = fixture();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
     f.provider.getStreams.mockResolvedValue({ data: [] });
     await f.state.ingest(offline('end-first'), signal());
     await f.state.ingest(online('old-start', 'stream-1'), signal());
@@ -396,6 +406,7 @@ describe('Slice 2 simulated Helix reconciliation', () => {
 
   it('retains the archive floor across empty batches and unrelated receipts', async () => {
     const f = fixture();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
     f.provider.getStreams.mockResolvedValue({ data: [] });
     await f.state.reconcile(signal());
     f.clock.now.mockReturnValue(epoch + 31_000);
@@ -460,6 +471,7 @@ describe('Slice 2 simulated Helix reconciliation', () => {
 
   it('preserves the stored metadata when prior sub-millisecond order is unknown after restart', async () => {
     const f = fixture();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
     f.provider.getStreams.mockResolvedValue(live());
     await f.state.ingest(online('start-restart-order', 'stream-1'), signal());
     f.clock.now.mockReturnValue(epoch + 1000);
@@ -498,6 +510,7 @@ describe('Slice 2 simulated Helix reconciliation', () => {
 
   it('rejects a stale lookup racing a newer committed event', async () => {
     const f = fixture();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
     f.provider.getStreams.mockResolvedValueOnce(live());
     await f.state.ingest(online('start', 'stream-1'), signal());
     const gate = held<unknown>();
@@ -533,20 +546,47 @@ function held<T>() {
   };
 }
 
+function expectSubscriptions(...sessionIds: string[]) {
+  const expected = sessionIds.flatMap((id) => [
+    [id, 'stream.online', '1'],
+    [id, 'stream.offline', '1'],
+    [id, 'channel.update', '2'],
+  ]);
+  let observed = 0;
+  const subscribe = vi.fn<SimulatedEventSubProvider['subscribe']>(async (request) => {
+    const call = [request.sessionId, request.type, request.version];
+    if (JSON.stringify(call) !== JSON.stringify(expected[observed]))
+      throw new Error('Unexpected simulated EventSub subscription');
+    observed += 1;
+  });
+  return {
+    subscribe,
+    assertComplete: () => {
+      expect(observed).toBe(expected.length);
+      expect(subscribe).toHaveBeenCalledTimes(expected.length);
+    },
+  };
+}
+
 it('crosses the real simulated transport barrier and edits the same dashboard with the latest projection', async () => {
   const f = fixture();
+  f.provider.getVideos.mockResolvedValueOnce({ data: [] });
   type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
   const sockets: Handlers[] = [];
+  const subscriptions = expectSubscriptions('session-1', 'session-2');
   const eventSubProvider = {
     simulated: true as const,
     open: vi.fn((_url: string, handlers: Handlers) => {
       sockets.push(handlers);
       return { close: vi.fn() };
     }),
-    subscribe: vi.fn<SimulatedEventSubProvider['subscribe']>().mockResolvedValue(undefined),
+    subscribe: subscriptions.subscribe,
   };
+  const { store: tombstones, dir } = makeTestTombstones();
+  close.push(() => rmSync(dir, { recursive: true, force: true }));
   const session = createSimulatedStreamSession({
     ...f,
+    tombstones,
     broadcasterId: broadcaster,
     eventSubProvider,
     helixProvider: f.provider,
@@ -559,8 +599,6 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   expect(lock.acquire()).toBe(true);
   const fake = new FakeDashboardGateway('999999999999999999');
   fake.discordShapedResponses = true;
-  const { store: tombstones, dir } = makeTestTombstones();
-  close.push(() => rmSync(dir, { recursive: true, force: true }));
   const ds = new DashboardStateRepository(f.db);
   const lifecycle = new DashboardLifecycle({
     gateway: fake,
@@ -632,10 +670,23 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
 
   const recovered = held<unknown>();
   f.provider.getStreams.mockImplementationOnce(() => recovered.work());
+  const realFetch = fake.fetchMessage.bind(fake);
+  const delayedFetch = held<void>();
+  vi.spyOn(fake, 'fetchMessage').mockImplementationOnce(async (channel, id) => {
+    await delayedFetch.work();
+    return realFetch(channel, id);
+  });
+  f.clock.now.mockReturnValue(epoch + 3500);
+  await initial.message(update('before-disconnect', 'Stale title', epoch + 3500));
+  const pendingDispatch = dispatcher.poll();
+  await delayedFetch.entered;
   await initial.close();
-  expect(session.readLive()).toBeNull();
-  expect(f.outbox.getPendingDashboardEdit()).toBeDefined();
+  delayedFetch.release(undefined);
+  await pendingDispatch;
   await dispatcher.poll();
+  expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).not.toContain('Stale title');
+  expect(ds.get(FIXTURES.guildId)?.message_id).toBe(messageId);
+  expect(session.readLive()).toBeNull();
   expect(fake.callsOf('edit')).toHaveLength(2);
   expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).not.toContain('LIVE NOW');
   f.clock.now.mockReturnValue(epoch + 5000);
@@ -663,14 +714,38 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).not.toContain('LIVE NOW');
   expect(ds.get(FIXTURES.guildId)?.message_id).toBe(messageId);
   expect(f.announcements()).toHaveLength(1);
-  expect(eventSubProvider.subscribe.mock.calls.map(([r]) => r.version)).toEqual([
-    '1',
-    '1',
-    '2',
-    '1',
-    '1',
-    '2',
-  ]);
+  expect(
+    eventSubProvider.subscribe.mock.calls.map(([r]) => [r.sessionId, r.type, r.version]),
+  ).toEqual(
+    ['session-1', 'session-2'].flatMap((id) => [
+      [id, 'stream.online', '1'],
+      [id, 'stream.offline', '1'],
+      [id, 'channel.update', '2'],
+    ]),
+  );
+  f.clock.now.mockReturnValue(epoch + 8000);
+  const activeStart = epoch + 7500;
+  f.provider.getStreams.mockResolvedValueOnce(live('stream-2', activeStart, 'In-flight live'));
+  await newest.message(online('in-flight-online', 'stream-2', activeStart, epoch + 8000));
+  expect(session.readLive()?.title).toBe('In-flight live');
+  let appliedWhileDisconnected = '';
+  const sendEntered = held<void>();
+  const realEdit = fake.editMessage.bind(fake);
+  vi.spyOn(fake, 'editMessage').mockImplementationOnce(async (channel, id, payload) => {
+    await sendEntered.work();
+    const result = await realEdit(channel, id, payload);
+    appliedWhileDisconnected = JSON.stringify(fake.messagesIn(channel));
+    return result;
+  });
+  const writing = dispatcher.poll();
+  await sendEntered.entered;
+  await newest.close();
+  sendEntered.release(undefined);
+  await writing;
+  expect(appliedWhileDisconnected).toContain('In-flight live');
+  await dispatcher.poll();
+  expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).not.toContain('In-flight live');
+  expect(ds.get(FIXTURES.guildId)?.message_id).toBe(messageId);
   await session.eventSub.stop();
 });
 
@@ -682,16 +757,20 @@ it('uses the active EventSub poll to retry lag without reconnecting or duplicati
     .mockResolvedValueOnce(live());
   type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
   let handlers!: Handlers;
+  const subscriptions = expectSubscriptions('lag-session');
   const eventSubProvider = {
     simulated: true as const,
     open: vi.fn((_url: string, callbacks: Handlers) => {
       handlers = callbacks;
       return { close: vi.fn() };
     }),
-    subscribe: vi.fn<SimulatedEventSubProvider['subscribe']>().mockResolvedValue(undefined),
+    subscribe: subscriptions.subscribe,
   };
+  const { store: tombstones, dir } = makeTestTombstones();
+  close.push(() => rmSync(dir, { recursive: true, force: true }));
   const session = createSimulatedStreamSession({
     ...f,
+    tombstones,
     broadcasterId: broadcaster,
     eventSubProvider,
     helixProvider: f.provider,
@@ -712,5 +791,136 @@ it('uses the active EventSub poll to retry lag without reconnecting or duplicati
   expect(f.count('processed_events')).toBe(1);
   expect(f.announcements()).toHaveLength(1);
   expect(eventSubProvider.open).toHaveBeenCalledOnce();
+  subscriptions.assertComplete();
   await session.eventSub.stop();
+});
+
+it('invalidates an in-flight observation across a closed and reopened privacy gate', async () => {
+  const f = fixture();
+  const { store, dir } = makeTestTombstones();
+  close.push(() => rmSync(dir, { recursive: true, force: true }));
+  const state = f.createState(() => store.privacyGeneration);
+  const pending = held<unknown>();
+  f.provider.getStreams.mockImplementationOnce(() => pending.work());
+  const delivery = state.ingest(online('pre-purge', 'stream-1'), signal());
+  await pending.entered;
+  f.permitted.mockReturnValue(false);
+  store.clearRestoreMarker();
+  f.permitted.mockReturnValue(true);
+  f.clock.now.mockReturnValue(epoch + 1);
+  pending.release(live());
+  await delivery;
+  await state.ingest(online('pre-purge', 'stream-1'), signal());
+  expect(f.count('streams')).toBe(0);
+  expect(f.count('processed_events')).toBe(0);
+  expect(f.announcements()).toHaveLength(0);
+});
+
+it('holds metadata for an unconfirmed broadcast and revalidates a known unprojected ID', async () => {
+  const f = fixture();
+  f.provider.getStreams.mockResolvedValueOnce(live());
+  await f.state.ingest(online('previous', 'stream-1'), signal());
+  const started = epoch + 500;
+  f.clock.now.mockReturnValue(epoch + 1000);
+  f.provider.getStreams.mockResolvedValueOnce(live());
+  f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+  await f.state.ingest(online('new-online', 'stream-2', started, epoch + 1000), signal());
+  await f.state.ingest(update('new-metadata', 'Next broadcast', epoch + 900), signal());
+  expect(f.state.readLive()?.title).toBe('Fixture broadcast');
+  expect(f.count('processed_events')).toBe(1);
+
+  const reattached = f.createState();
+  f.provider.getStreams.mockResolvedValueOnce(live());
+  f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+  await reattached.ingest(
+    online('replay-with-distinct-id', 'stream-1', oldStart, epoch + 1000),
+    signal(),
+  );
+  expect(reattached.readLive()?.title).toBe('Fixture broadcast');
+  expect(f.announcements()).toHaveLength(1);
+});
+
+it('uses current archive evidence during reconciliation before online retry expiry', async () => {
+  const f = fixture();
+  f.provider.getStreams.mockResolvedValue({ data: [] });
+  await f.state.reconcile(signal());
+  const started = epoch + 1;
+  f.clock.now.mockReturnValue(epoch + 5000);
+  await f.state.ingest(online('short-stream', 'short', started, epoch + 5000), signal());
+  f.clock.now.mockReturnValue(epoch + 30000);
+  f.provider.getVideos.mockResolvedValueOnce({ data: [archive('short', started, '6s')] });
+  await f.state.reconcile(signal());
+  expect(f.stream('short')).toMatchObject({ started_at: started, ended_at: started + 6000 });
+  expect(f.count('processed_events')).toBe(1);
+  expect(f.announcements()).toHaveLength(0);
+});
+
+it('does not accept an archive for a still-live ID with a conflicting start', async () => {
+  const f = fixture();
+  f.provider.getStreams.mockResolvedValue({ data: [] });
+  await f.state.reconcile(signal());
+  const started = epoch + 1;
+  f.clock.now.mockReturnValue(epoch + 15000);
+  f.provider.getVideos.mockResolvedValueOnce({ data: [archive('short', started, '6s')] });
+  await f.state.reconcile(signal());
+  f.provider.getStreams.mockResolvedValueOnce(live('short', epoch + 8000));
+  f.provider.getVideos.mockResolvedValueOnce({ data: [archive('short', started, '6s')] });
+  await f.state.ingest(online('conflicting-online', 'short', started, epoch + 15000), signal());
+  expect(f.stream('short')).toBeUndefined();
+  expect(f.count('processed_events')).toBe(0);
+});
+
+it('discards cached archive and online evidence after a completed purge between observations', async () => {
+  const f = fixture();
+  const { store, dir } = makeTestTombstones();
+  close.push(() => rmSync(dir, { recursive: true, force: true }));
+  const state = f.createState(() => store.privacyGeneration);
+  f.permitted.mockImplementation(() => store.canPublish());
+  f.provider.getStreams.mockResolvedValue({ data: [] });
+  await state.reconcile(signal());
+  const started = epoch + 1;
+  f.clock.now.mockReturnValue(epoch + 2000);
+  f.provider.getVideos.mockResolvedValueOnce({ data: [archive('cached', started, '6s')] });
+  await state.reconcile(signal());
+  await state.ingest(online('retry', 'waiting', started, epoch + 1000), signal());
+
+  const { hash, keyVersion } = store.computeHash('person', FIXTURES.memberId);
+  store.writeEntry({
+    hash,
+    kind: 'person',
+    keyVersion,
+    status: 'in-progress',
+    steps: [],
+    counts: {},
+    createdAt: epoch + 3000,
+    updatedAt: epoch + 3000,
+  });
+  expect(store.canPublish()).toBe(false);
+  store.updateEntry(hash, { status: 'completed', completedAt: epoch + 4000 });
+  expect(store.canPublish()).toBe(true);
+  f.clock.now.mockReturnValue(epoch + 10_000);
+  f.provider.getStreams.mockResolvedValueOnce(live('waiting', started));
+  await state.poll(signal());
+  await state.ingest(online('aged-archive', 'cached', started, epoch + 2000), signal());
+  expect(f.provider.getStreams).toHaveBeenCalledTimes(3);
+  expect(f.count('streams')).toBe(0);
+  expect(f.count('processed_events')).toBe(0);
+  expect(f.announcements()).toHaveLength(0);
+});
+
+it('withholds closure when cached and current archive evidence disagree', async () => {
+  const f = fixture();
+  f.provider.getStreams.mockResolvedValue({ data: [] });
+  await f.state.reconcile(signal());
+  const started = epoch + 1;
+  f.clock.now.mockReturnValue(epoch + 15000);
+  f.provider.getVideos.mockResolvedValueOnce({ data: [archive('candidate', started, '6s')] });
+  await f.state.reconcile(signal());
+  f.provider.getVideos.mockResolvedValueOnce({ data: [archive('candidate', started, '7s')] });
+  await f.state.ingest(online('contradiction', 'candidate', started, epoch + 15000), signal());
+  f.clock.now.mockReturnValue(epoch + 18000);
+  f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+  await f.state.poll(signal());
+  expect(f.stream('candidate')).toBeUndefined();
+  expect(f.count('processed_events')).toBe(0);
 });

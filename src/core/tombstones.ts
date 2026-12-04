@@ -454,6 +454,7 @@ export class TombstoneStore {
    * file was never touched, so the old state is provably intact.
    */
   private degraded = false;
+  private evidenceGeneration = 0;
   /**
    * The exact bytes the last save intended to land, while a save is
    * in flight — the reference `attemptRecovery()` compares the disk
@@ -598,6 +599,7 @@ export class TombstoneStore {
         return false;
       }
     }
+    this.evidenceGeneration += 1;
     this.entriesCache = onDisk.entries;
     this.fileState = onDisk.state;
     this.ledgerEstablished = onDisk.established;
@@ -800,6 +802,11 @@ export class TombstoneStore {
     return this.listEntries().find((entry) => entry.hash === hash);
   }
 
+  /** Changes before supported privacy transitions can discard in-memory Twitch evidence. */
+  get privacyGeneration(): number {
+    return this.evidenceGeneration;
+  }
+
   /** Entries not yet completed (in-progress or failed) — the purges
    * to resume on startup and before dispatch. A `failed` entry is
    * resumable: its attempt ended without completing, and re-running
@@ -832,6 +839,7 @@ export class TombstoneStore {
       throw new ConfigError('A tombstone entry with this hash already exists.');
     }
     const next = [...this.entriesCache, { ...entry }];
+    this.evidenceGeneration += 1;
     this.save(next);
     this.entriesCache = next;
     this.fileState = 'ok';
@@ -868,6 +876,7 @@ export class TombstoneStore {
       updated,
       ...this.entriesCache.slice(index + 1),
     ];
+    this.evidenceGeneration += 1;
     this.save(next);
     this.entriesCache = next;
     this.fileState = 'ok';
@@ -925,6 +934,7 @@ export class TombstoneStore {
    * successfully re-applied (P1-25). Clearing it early would let
    * publishing resume over unrestored data. */
   clearRestoreMarker(): void {
+    this.evidenceGeneration += 1;
     this.fs.rmSync(join(this.dir, RESTORE_MARKER_FILENAME), { force: true });
   }
 

@@ -4,6 +4,7 @@ import type { Clock } from '../core/clock.js';
 import type { OutboxRepository } from '../db/repositories/outbox-repository.js';
 import type { DashboardLiveState } from '../modules/dashboard/payload.js';
 import type { HelixArchive, HelixClient, HelixStream } from './helix.js';
+import { runTwitchOperation } from './operation.js';
 import { readStreamEvent, type StreamEvent } from './stream-event.js';
 
 interface StreamRow {
@@ -23,7 +24,7 @@ interface Snapshot {
   live: HelixStream | null;
   observedAt: number;
   requestedAt: number;
-  archives: HelixArchive[];
+  archives: HelixArchive[] | undefined;
 }
 interface StreamStateOptions {
   db: Database.Database;
@@ -34,11 +35,13 @@ interface StreamStateOptions {
   guildId: string;
   /** Same publisher/restore/purge gate used by the simulated composition. */
   permitted(): boolean;
+  privacyGeneration(): number;
 }
 
 type OnlineEvent = Extract<StreamEvent, { type: 'stream.online' }>;
 const onlineRetryMs = 2_000;
 const onlineRetryWindow = 30_000;
+const archiveRequestTimeoutMs = 2_000;
 const archiveRetryMs = 30_000;
 const archiveLookback = 30 * 24 * 60 * 60_000;
 
@@ -53,10 +56,30 @@ export class TwitchStreamState {
   private metadataOrder: { id: number; ms: number; subMs: number } | undefined;
   private revision = 0;
 
-  constructor(private readonly options: StreamStateOptions) {}
+  private generation: number;
+  private privacyFloor = -Infinity;
+
+  constructor(private readonly options: StreamStateOptions) {
+    this.generation = options.privacyGeneration();
+  }
+
+  private syncPrivacy(): void {
+    const generation = this.options.privacyGeneration();
+    if (generation === this.generation) return;
+    this.generation = generation;
+    this.revision += 1;
+    this.liveId = undefined;
+    this.onlineRetry = undefined;
+    this.metadataOrder = undefined;
+    this.archiveCandidates.clear();
+    this.privacyFloor = this.options.clock.now();
+    this.archiveFloor = this.privacyFloor;
+    this.nextArchiveCheck = Infinity;
+  }
 
   /** A fresh dispatch-time view, exposed only after transport reconciliation. */
   readLive(): DashboardLiveState | null {
+    this.syncPrivacy();
     return this.options.permitted() ? this.project(this.liveId) : null;
   }
 
@@ -87,6 +110,7 @@ export class TwitchStreamState {
   }
 
   private allowed(signal: AbortSignal): boolean {
+    this.syncPrivacy();
     return !signal.aborted && this.options.permitted();
   }
 
@@ -99,6 +123,7 @@ export class TwitchStreamState {
 
   /** Buffering is owned by EventSub. Aborted or displaced observations cannot open its barrier. */
   async reconcile(signal: AbortSignal): Promise<void> {
+    if (!this.allowed(signal)) throw new Error('Twitch reconciliation blocked');
     const revision = ++this.revision;
     const now = this.options.clock.now();
     const earliestKnownStart = this.options.db
@@ -111,16 +136,18 @@ export class TwitchStreamState {
     if (!this.allowed(signal) || revision !== this.revision)
       throw new Error('Twitch reconciliation became stale');
     const retry = this.onlineRetry;
-    const confirmed =
-      retry !== undefined &&
-      this.options.clock.now() < retry.expires &&
-      snapshot.live?.id === retry.event.streamId &&
-      snapshot.live.startedAt === retry.event.startedAt
-        ? retry.event
-        : undefined;
-    this.apply(signal, confirmed, () =>
-      this.applySnapshot(snapshot, horizon, confirmed === undefined ? 'recovered' : 'observed'),
-    );
+    const waiting =
+      retry !== undefined && this.options.clock.now() < retry.expires ? retry.event : undefined;
+    const archived = waiting === undefined ? undefined : this.matchArchive(waiting, snapshot);
+    const confirmedLive =
+      waiting !== undefined &&
+      snapshot.live?.id === waiting.streamId &&
+      snapshot.live.startedAt === waiting.startedAt;
+    const confirmed = confirmedLive || archived !== undefined ? waiting : undefined;
+    this.apply(signal, confirmed, () => {
+      if (waiting !== undefined && archived !== undefined) this.recordHistorical(waiting, archived);
+      return this.applySnapshot(snapshot, horizon, confirmedLive ? 'observed' : 'recovered');
+    });
     if (confirmed !== undefined) this.onlineRetry = undefined;
     // A bounded Get Videos batch cannot prove completeness. Live snapshots
     // and unrelated receipts cannot close the archive window.
@@ -133,8 +160,10 @@ export class TwitchStreamState {
     if (!this.allowed(signal)) return;
     const now = this.options.clock.now();
     const retry = this.onlineRetry;
-    if (retry !== undefined && now >= retry.expires) this.onlineRetry = undefined;
-    else if (retry !== undefined && now >= retry.due) {
+    if (retry !== undefined && now >= retry.expires) {
+      this.onlineRetry = undefined;
+      if (retry.event.streamId !== this.liveId) this.apply(signal, undefined, () => null);
+    } else if (retry !== undefined && now >= retry.due) {
       retry.due = now + onlineRetryMs;
       await this.ingestOnline(retry.event, signal, retry.expires);
     }
@@ -146,6 +175,7 @@ export class TwitchStreamState {
   /** Readiness changes enqueue even when the durable stream row is unchanged. */
   enqueueVisibilityEdit(): void {
     const { db, outbox, guildId, clock } = this.options;
+    this.syncPrivacy();
     if (!this.options.permitted()) return;
     db.transaction(() =>
       outbox.enqueueDashboardEdit(guildId, 'twitch-session-visibility', clock.now()),
@@ -159,10 +189,18 @@ export class TwitchStreamState {
       event === undefined ||
       !this.allowed(signal) ||
       this.received(event.id) ||
+      event.at <= this.privacyFloor ||
       event.at > this.options.clock.now()
     )
       return;
     if (event.type === 'channel.update') {
+      const pending = this.onlineRetry?.event;
+      if (
+        pending !== undefined &&
+        pending.streamId !== this.liveId &&
+        event.at >= pending.startedAt
+      )
+        return;
       this.apply(signal, event, () => {
         const active = this.liveId == null ? undefined : this.stream(this.liveId);
         if (
@@ -203,35 +241,25 @@ export class TwitchStreamState {
     expires = Infinity,
   ): Promise<void> {
     const known = this.stream(event.streamId);
-    if (known?.started_at != null || known?.ended_at != null) {
+    if (known?.ended_at != null || (known?.started_at != null && this.liveId === event.streamId)) {
       this.apply(signal, event, () => this.liveId);
       if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
       return;
     }
     const revision = ++this.revision;
-    const snapshot = await this.observe(signal, this.hasUnendedStream());
+    const snapshot = await this.observe(
+      signal,
+      this.hasUnendedStream() || this.archiveCandidates.has(event.streamId),
+    );
     if (!this.allowed(signal) || revision !== this.revision) return;
-    if (this.options.clock.now() >= expires) {
-      if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
-      return;
-    }
+    if (this.options.clock.now() >= expires) return;
     if (snapshot.live?.id !== event.streamId || snapshot.live.startedAt !== event.startedAt) {
-      const archive = this.archiveCandidates.get(event.streamId);
-      const endedAt = event.startedAt + (archive?.durationMs ?? 0);
-      if (
-        archive?.createdAt === event.startedAt &&
-        archive.createdAt >= snapshot.observedAt - archiveLookback &&
-        endedAt <= (snapshot.live?.startedAt ?? snapshot.observedAt)
-      ) {
+      const archive = this.matchArchive(event, snapshot);
+      if (archive !== undefined) {
         this.apply(signal, event, () => {
-          this.options.db
-            .prepare(
-              'INSERT INTO streams (twitch_stream_id, started_at, ended_at, title, is_recovered) VALUES (?, ?, ?, ?, 1)',
-            )
-            .run(event.streamId, event.startedAt, endedAt, archive.title);
+          this.recordHistorical(event, archive);
           return this.liveId;
         });
-        this.archiveCandidates.delete(event.streamId);
         if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
         return;
       }
@@ -249,6 +277,49 @@ export class TwitchStreamState {
     if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
   }
 
+  private matchArchive(event: OnlineEvent, snapshot: Snapshot): HelixArchive | undefined {
+    if (snapshot.archives === undefined || snapshot.live?.id === event.streamId) return undefined;
+    const known = this.stream(event.streamId);
+    if (known?.started_at != null && known.started_at !== event.startedAt) return undefined;
+    const cached = this.archiveCandidates.get(event.streamId);
+    if (cached === null) return undefined;
+    let archive = cached;
+    for (const current of snapshot.archives) {
+      if (current.id !== event.streamId) continue;
+      if (archive !== undefined && !this.sameTiming(archive, current)) {
+        this.archiveCandidates.set(event.streamId, null);
+        return undefined;
+      }
+      archive = current;
+    }
+    if (
+      archive !== undefined &&
+      archive.createdAt === event.startedAt &&
+      archive.createdAt > this.privacyFloor &&
+      (known !== undefined || archive.createdAt >= (this.archiveFloor ?? Infinity)) &&
+      archive.createdAt >= snapshot.observedAt - archiveLookback &&
+      event.startedAt + archive.durationMs <= (snapshot.live?.startedAt ?? snapshot.observedAt)
+    )
+      return archive;
+    return undefined;
+  }
+
+  private recordHistorical(event: OnlineEvent, archive: HelixArchive): void {
+    this.options.db
+      .prepare(
+        `INSERT INTO streams (twitch_stream_id, started_at, ended_at, title, is_recovered)
+         VALUES (?, ?, ?, ?, 1)
+         ON CONFLICT(twitch_stream_id) DO UPDATE SET ended_at = excluded.ended_at, is_recovered = 1
+         WHERE streams.ended_at IS NULL AND streams.started_at = excluded.started_at`,
+      )
+      .run(event.streamId, event.startedAt, event.startedAt + archive.durationMs, archive.title);
+    this.archiveCandidates.delete(event.streamId);
+  }
+
+  private sameTiming(left: HelixArchive, right: HelixArchive): boolean {
+    return left.createdAt === right.createdAt && left.durationMs === right.durationMs;
+  }
+
   private hasUnendedStream(): boolean {
     return (
       this.options.db
@@ -260,11 +331,28 @@ export class TwitchStreamState {
   private async observe(signal: AbortSignal, includeArchives: boolean): Promise<Snapshot> {
     if (!this.allowed(signal)) throw new Error('Twitch observation blocked');
     const requestedAt = this.options.clock.now();
-    const live = await this.options.helix.getStreams(signal);
+    const reportedLive = await this.options.helix.getStreams(signal);
+    if (!this.allowed(signal)) throw new Error('Twitch observation invalidated');
+    const live =
+      reportedLive !== null &&
+      reportedLive.startedAt <= this.privacyFloor &&
+      this.stream(reportedLive.id) === undefined
+        ? null
+        : reportedLive;
     const observedAt = this.options.clock.now();
     if (live !== null && live.startedAt > observedAt) throw new Error('Invalid Helix start time');
-    if (!this.allowed(signal)) throw new Error('Twitch observation invalidated');
-    const archives = includeArchives ? await this.options.helix.getArchives(signal) : [];
+    let archives: HelixArchive[] | undefined;
+    if (includeArchives) {
+      try {
+        archives = await runTwitchOperation(
+          (cancel) => this.options.helix.getArchives(cancel),
+          archiveRequestTimeoutMs,
+          signal,
+        );
+      } catch {
+        if (!this.allowed(signal)) throw new Error('Twitch observation invalidated');
+      }
+    }
     return { live, observedAt, requestedAt, archives };
   }
 
@@ -321,7 +409,7 @@ export class TwitchStreamState {
     const bound = live?.startedAt ?? observedAt;
     // Conflicting archive timings are not sufficient evidence to set an end.
     const evidence = new Map<string, HelixArchive | null>();
-    for (const archive of archives) {
+    for (const archive of archives ?? []) {
       const prev = evidence.get(archive.id);
       evidence.set(
         archive.id,
@@ -343,7 +431,12 @@ export class TwitchStreamState {
         if (this.archiveCandidates.has(id)) this.archiveCandidates.set(id, null);
         continue;
       }
-      if (archive.createdAt > bound) continue;
+      if (archive.createdAt > bound || archive.createdAt <= this.privacyFloor) continue;
+      const cached = this.archiveCandidates.get(id);
+      if (cached === null || (cached !== undefined && !this.sameTiming(cached, archive))) {
+        this.archiveCandidates.set(id, null);
+        continue;
+      }
       const row = this.stream(id);
       if (row === undefined && horizon !== null && archive.createdAt >= horizon) {
         // Archive creation is useful for candidate discovery only. Do not

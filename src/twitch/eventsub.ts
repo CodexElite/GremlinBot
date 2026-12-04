@@ -63,6 +63,8 @@ interface Session {
   deadline: number;
   keepaliveMs?: number;
   source: 'fresh' | 'directed';
+  generation: number | undefined;
+  welcomeArrived?: true;
 }
 
 interface EventSubOptions {
@@ -72,6 +74,7 @@ interface EventSubOptions {
   access(reason: 'reconnect' | 'periodic', signal: AbortSignal): Promise<string | undefined>;
   /** Use the same restore/purge exclusion as TwitchAuth and recheck after each await. */
   permitted(): boolean;
+  privacyGeneration?(): number;
   /** Slice 2 supplies Helix reconciliation. No notification passes a failed barrier. */
   reconcile(signal: AbortSignal): Promise<void>;
   notification(message: unknown, signal: AbortSignal): void | Promise<void>;
@@ -111,6 +114,8 @@ export class EventSubClient {
   private run = 0;
   private operation: { controller: AbortController; deadline: number } | undefined;
 
+  private background: { controller: AbortController; result: Promise<void> } | undefined;
+
   constructor(private readonly options: EventSubOptions) {
     if (options.provider.simulated !== true)
       throw new Error('Only simulated Twitch EventSub is enabled');
@@ -123,7 +128,7 @@ export class EventSubClient {
 
   /** A subscribed, reconciled session is ready to forward events. */
   get connected(): boolean {
-    return this.ready && this.current !== undefined;
+    return this.ready && this.current !== undefined && this.sessionPermitted(this.current);
   }
 
   private enqueue(work: () => Promise<void>): Promise<void> {
@@ -164,7 +169,7 @@ export class EventSubClient {
     return this.enqueue(() => this.begin());
   }
 
-  /** Stop delivery immediately and wait until the current callback exits. */
+  /** Abort delivery and drain the transport queue. Callbacks own any cleanup after abort. */
   stop(): Promise<void> {
     this.enabled = false;
     this.run += 1;
@@ -178,7 +183,7 @@ export class EventSubClient {
     this.options.onPoll?.();
     // The watchdog never waits behind the work it must terminate.
     if (this.enabled) {
-      if (!this.options.permitted()) {
+      if (!this.sessionPermitted(this.current)) {
         this.block();
         return this.queue;
       }
@@ -193,10 +198,11 @@ export class EventSubClient {
       }
     }
     if (this.operation !== undefined) return this.queue;
-    return this.enqueue(async () => {
+    let background: Promise<void> | undefined;
+    const queued = this.enqueue(async () => {
       if (!this.enabled) return;
       const now = this.options.clock.now();
-      if (!this.options.permitted()) {
+      if (!this.sessionPermitted(this.current)) {
         this.block();
         return;
       }
@@ -212,13 +218,33 @@ export class EventSubClient {
           (signal) => this.options.access('periodic', signal),
           this.current?.deadline,
         )) === undefined ||
-        !this.options.permitted()
+        !this.sessionPermitted(this.current)
       ) {
         if (this.enabled) this.block();
       } else if (this.connected && this.options.onActivePoll !== undefined) {
-        await this.wait(this.options.onActivePoll, this.current.deadline);
+        background = this.pollInBackground(this.options.onActivePoll);
       }
     });
+    return queued.then(() => background);
+  }
+
+  private sessionPermitted(session: Session | undefined): boolean {
+    return (
+      this.options.permitted() &&
+      (session === undefined || session.generation === this.options.privacyGeneration?.())
+    );
+  }
+
+  private pollInBackground(work: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    if (this.background !== undefined) return this.background.result;
+    const controller = new AbortController();
+    const result = runTwitchOperation(work, welcomeTimeout, controller.signal)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.background?.controller === controller) this.background = undefined;
+      });
+    this.background = { controller, result };
+    return result;
   }
 
   private async begin(): Promise<void> {
@@ -243,11 +269,18 @@ export class EventSubClient {
   }
 
   private open(url: string, source: Session['source']): void {
-    const session: Session = { source, deadline: this.options.clock.now() + welcomeTimeout };
+    const session: Session = {
+      source,
+      deadline: this.options.clock.now() + welcomeTimeout,
+      generation: this.options.privacyGeneration?.(),
+    };
     if (source === 'fresh') this.current = session;
     else this.replacement = session;
     session.socket = this.options.provider.open(url, {
-      message: (data) => this.enqueue(() => this.message(session, data)),
+      message: (data) => {
+        this.noteArrival(session, data);
+        return this.enqueue(() => this.message(session, data));
+      },
       close: () => {
         if (session === this.current || session === this.replacement) this.backoff();
         return this.queue;
@@ -255,9 +288,34 @@ export class EventSubClient {
     });
   }
 
+  private noteArrival(session: Session, raw: unknown): void {
+    const now = this.options.clock.now();
+    if (!this.sessionPermitted(session) || now >= session.deadline) return;
+    const envelope = messageEnvelope.safeParse(raw);
+    if (!envelope.success) return;
+    const type = envelope.data.metadata.message_type;
+    if (
+      session === this.replacement &&
+      type === 'session_welcome' &&
+      session.welcomeArrived === undefined &&
+      sessionMessage.safeParse(raw).success
+    ) {
+      session.welcomeArrived = true;
+      session.deadline = now + welcomeTimeout;
+    }
+    if (
+      session === this.current &&
+      this.ready &&
+      session.keepaliveMs !== undefined &&
+      (type === 'session_keepalive' || type === 'notification' || type === 'session_reconnect')
+    ) {
+      session.deadline = now + session.keepaliveMs;
+    }
+  }
+
   private async message(session: Session, raw: unknown): Promise<void> {
     if (!this.enabled || (session !== this.current && session !== this.replacement)) return;
-    if (!this.options.permitted()) {
+    if (!this.sessionPermitted(session)) {
       this.block();
       return;
     }
@@ -288,10 +346,9 @@ export class EventSubClient {
       return;
     }
     if (session !== this.current || session.keepaliveMs === undefined || !this.ready) return;
-    if (type === 'session_keepalive' || type === 'notification' || type === 'session_reconnect') {
-      session.deadline = now + session.keepaliveMs;
-    }
     if (type === 'notification') {
+      this.background?.controller.abort();
+      this.background = undefined;
       await this.wait(async (signal) => this.options.notification(raw, signal), session.deadline);
     }
     if (
@@ -307,7 +364,7 @@ export class EventSubClient {
         this.current?.deadline,
       );
       if (!this.enabled || session !== this.current) return;
-      if (token === undefined || !this.options.permitted()) {
+      if (token === undefined || !this.sessionPermitted(session)) {
         this.block();
         return;
       }
@@ -329,7 +386,7 @@ export class EventSubClient {
         this.current?.deadline,
       );
       if (!this.enabled || this.current !== session) return;
-      if (!this.options.permitted() || userToken === undefined) {
+      if (!this.sessionPermitted(session) || userToken === undefined) {
         this.block();
         return;
       }
@@ -353,14 +410,14 @@ export class EventSubClient {
       );
     }
     if (!this.enabled || this.current !== session) return;
-    if (!this.options.permitted()) {
+    if (!this.sessionPermitted(session)) {
       this.block();
       return;
     }
     session.deadline = keepaliveDeadline;
     await this.wait((signal) => this.options.reconcile(signal), keepaliveDeadline);
     if (!this.enabled || this.current !== session) return;
-    if (!this.options.permitted()) {
+    if (!this.sessionPermitted(session)) {
       this.block();
       return;
     }
@@ -383,7 +440,7 @@ export class EventSubClient {
       this.current?.deadline,
     );
     if (!this.enabled || this.replacement !== session) return;
-    if (!this.options.permitted() || userToken === undefined) {
+    if (!this.sessionPermitted(session) || userToken === undefined) {
       this.block();
       return;
     }
@@ -402,6 +459,8 @@ export class EventSubClient {
   private closeSessions(): void {
     this.transition += 1;
     this.operation?.controller.abort();
+    this.background?.controller.abort();
+    this.background = undefined;
     const current = this.current;
     const replacement = this.replacement;
     this.current = undefined;

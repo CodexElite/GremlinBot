@@ -505,6 +505,10 @@ export class DashboardLifecycle {
 
   // ---- Core cycle ----
 
+  private refreshLivePayload(built: BuiltDashboardPayload, now: number): BuiltDashboardPayload {
+    return this.deps.live === undefined ? built : buildDashboardPayload(this.renderInput(now));
+  }
+
   /**
    * One render cycle: bring the live dashboard message in line with
    * current DB state. Used by the dispatcher for jobs and by the
@@ -574,6 +578,7 @@ export class DashboardLifecycle {
       this.rethrowIfLockLost(error);
       return this.needsReview('fetch-failed', { error: describeDiscordError(error) });
     }
+    built = this.refreshLivePayload(built, now);
     if (stored === null) {
       // Authoritative absence (10008 on fetch) — recover in the
       // configured channel. The recreation is self-healing, so it is
@@ -704,6 +709,7 @@ export class DashboardLifecycle {
     if (!search.complete) {
       return this.needsReview('search-incomplete');
     }
+    built = this.refreshLivePayload(built, now);
     const candidates = sortCandidatesNewestFirst(
       search.messages.filter((m) => isDashboardMessage(m, this.deps.gateway.botUserId, channelId)),
     );
@@ -804,6 +810,7 @@ export class DashboardLifecycle {
     now: number,
   ): Promise<EnsureResult> {
     this.verifyEpoch();
+    built = this.refreshLivePayload(built, now);
     // Tombstone gate BEFORE the create barrier is recorded: a
     // refused create must not leave a barrier behind (there is no
     // uncertain state — nothing was sent).
