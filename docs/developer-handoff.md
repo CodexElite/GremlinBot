@@ -4,7 +4,7 @@
 responsibility after formal Phase 1 acceptance. **Status:** Phase 1
 live acceptance is complete (26 of 26 gate checks, Dec 3, 2026,
 baseline `b936cff`); formal Phase 1 acceptance and baseline tagging
-are **pending Rune's independent review** of the final commit. This
+are **pending independent QA review and Product Owner approval** of the final commit. This
 document is current as of that final commit. **Phase 2
 implementation and production deployment remain unauthorized** — do
 not start them on the strength of this handoff.
@@ -54,9 +54,10 @@ their phase; do not build in them without authorization.
 
 ### Boot sequence (`src/index.ts`)
 
-Env → database + migration → settings → OS publisher lock →
+Env → database + migration → settings → tombstone store → OS publisher lock →
 instance lock → health/scheduler → Discord client → schedule
-service → dashboard lifecycle → dispatcher → scheduler jobs
+service → dashboard lifecycle → dispatcher → purge service →
+restore gate and interrupted-purge recovery → scheduler jobs
 (heartbeat, health-signal, schedule-materialization daily,
 os-lock-heartbeat, dashboard-dispatch every 2 s, dashboard-tick
 every 5 min) → startup materialization (non-fatal) → command
@@ -66,6 +67,11 @@ started". Shutdown is ordered (dispatcher → scheduler → client →
 instance lock → OS lock → database), each step awaited and
 individually guarded, via `ShutdownManager` created at the top of
 `main()`.
+
+A restore marker requires successful reapplication of every tombstone
+before login; failure is fatal and the marker remains. Without a marker,
+unfinished purges resume before login; failures leave publishing refused
+in degraded mode. Never bypass these gates.
 
 Why this order matters: the locks are acquired before anything can
 publish, and the dispatcher only becomes ready after login, so no
@@ -220,7 +226,7 @@ different problems:
   key, corrupt file, unfinished purge, or a standing restore
   marker all make `canPublish()` false; the bot still starts
   degraded and answers `/status`.
-- **Fail closed on total key loss (D-P1-55, owner decision).**
+- **Fail closed on loss of any required key (D-P1-55, owner decision).**
   Acknowledged loss never re-opens publishing. There is **no**
   destructive-reset procedure (D-P1-60 removed it): no code path
   deletes the ledger or the sentinel, and any other recovery
@@ -624,7 +630,7 @@ slice records. This index is a map, not a substitute.
 | D-P1-35         | Value type-guarded after authorization before validation                                                                                                                                                                                                                                | slice-4 record            |
 | D-P1-36–D-P1-45 | Slice 5: key scheme, tombstone file, confirmation design, restore enumeration, restore marker, age-out computation, dispatch gate, guild purge scope, no log files, retention                                                                                                           | `docs/phase-1-slice-5.md` |
 | D-P1-46–D-P1-54 | Issue #12: random single-use codes, entry identity across rotation, missing-ledger sentinel, persistence verification, shared `PERSON_COVERAGE`, completion-audit ordering, guild manual-delete location, backup expiration, gate recheck inside the executor                           | slice-5 record            |
-| D-P1-55         | Keep publishing refused on total key loss (owner decision; acknowledgement is a marker only)                                                                                                                                                                                            | slice-5 record            |
+| D-P1-55         | Keep publishing refused on loss of any required key (owner decision; acknowledgement is a marker only)                                                                                                                                                                                            | slice-5 record            |
 | D-P1-56         | Shared kernel-flock backup/purge exclusion lock                                                                                                                                                                                                                                         | slice-5 record            |
 | D-P1-57         | Predicted vs verified expiry split                                                                                                                                                                                                                                                      | slice-5 record            |
 | D-P1-58         | Degraded latch + verified recovery                                                                                                                                                                                                                                                      | slice-5 record            |
@@ -638,7 +644,7 @@ slice records. This index is a map, not a substitute.
 
 ## 11. Known limitations and outstanding owner steps
 
-- **Backup expiration unverified (F2 pending).** The monthly
+- **Backup inventory procedure passed (F2); actual expiration unverified.** The monthly
   verification has not confirmed that the backups recorded on the
   drill tombstone entry have actually aged out. Local recovery
   copies and the updated manifest are verified; independent
@@ -664,9 +670,9 @@ slice records. This index is a map, not a substitute.
 - **Schedule times and weekly-focus text** to confirm when the
   schedule is first loaded (Spec §12); the Mon/Wed/Fri pattern
   and 19:00 times used in tests are fixtures, not decisions.
-- **Issues #14 and #15 remain open** until Rune closes them after
-  reviewing the final commit. Formal Phase 1 acceptance and
-  baseline tagging are pending that review.
+- **Issues #14 and #15 are closed.** Issue #17 reconciles the final
+  documentation. Formal acceptance and tagging require Product Owner
+  approval after QA. Issue #16 is deferred; no public release authorized.
 - **Live guild purge was not run** as part of acceptance (it
   deletes all guild configuration and the dashboard; the automated
   suite covers it). It may be run afterwards only as a deliberate,
@@ -693,3 +699,8 @@ slice records. This index is a map, not a substitute.
   `docs/backup-and-restore.md` (backups, restore, keys — the
   runbook wins where documents disagree on backups).
 - The privacy story: `docs/privacy.md`.
+
+External live WAL-safe snapshots must hold `backup-purge.lock` throughout,
+or all writers must be stopped. The pre-restore safety copy and temporary
+snapshots are sensitive; securely remove them when no longer required under
+retention policy. Keep the protected ledger and independent evidence current.
