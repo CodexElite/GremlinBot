@@ -348,3 +348,13 @@ describe('formatStatus — tombstone state (Slice 5, P1-12)', () => {
     );
   });
 });
+
+it('reports ambiguous Twitch history without changing the Phase 1 ledger status', () => {
+  const status = formatStatus({
+    ...STATUS,
+    tombstones: { ...STATUS.tombstones, fileState: 'ok', twitchHistoryDegraded: true },
+  });
+  expect(status).toContain('Twitch history: DEGRADED — purge completion evidence unavailable');
+  expect(status).toContain('Tombstone file: ok');
+  expect(status).not.toContain('publishing refused');
+});

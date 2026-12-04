@@ -24,11 +24,12 @@ export function createSimulatedStreamSession(options: SessionOptions) {
   const { broadcasterId, access, clock, tombstones } = options;
   const permitted = () => options.permitted() && tombstones.canPublish();
   const privacyGeneration = () => tombstones.privacyGeneration;
+  const historyPermitted = (): boolean => permitted() && !state.historyDegraded;
   const helix = new HelixClient(
     broadcasterId,
     options.helixProvider,
     (signal) => access('periodic', signal),
-    permitted,
+    historyPermitted,
   );
   const state = new TwitchStreamState({
     ...options,
@@ -52,7 +53,7 @@ export function createSimulatedStreamSession(options: SessionOptions) {
   const eventSub = new EventSubClient({
     broadcasterId,
     access,
-    permitted,
+    permitted: historyPermitted,
     clock,
     privacyGeneration,
     provider: options.eventSubProvider,

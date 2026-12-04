@@ -1,6 +1,10 @@
 import { join } from 'node:path';
-import { RESTORE_MARKER_FILENAME, type TombstoneStore } from '../../src/core/tombstones.js';
-import { rmSync, writeFileSync } from 'node:fs';
+import {
+  RESTORE_MARKER_FILENAME,
+  TOMBSTONE_FILENAME,
+  type TombstoneStore,
+} from '../../src/core/tombstones.js';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
@@ -116,7 +120,7 @@ function fixture() {
       ...base,
       helix,
       privacyGeneration: () => store?.privacyGeneration ?? 0,
-      privacyBoundary: () => store?.privacyBoundary ?? -Infinity,
+      privacyBoundary: () => (store === undefined ? -Infinity : store.privacyBoundary),
       scrubProviderText: (value) => store?.scrubProviderText(value) ?? value,
     });
   const state = createState();
@@ -1085,4 +1089,99 @@ it('strict subscription fixture rejects duplicate requests', async () => {
     'Unexpected simulated EventSub subscription',
   );
   expect(() => fixture.assertComplete()).toThrow();
+});
+
+it.each([undefined, -1, 1.5])(
+  'blocks only Twitch history for unusable completion evidence (%s) and recovers after verified ledger reload',
+  async (completion) => {
+    const f = fixture();
+    const { store, dir, reopen } = makeTestTombstones(f.clock);
+    close.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { hash, keyVersion } = store.computeHash('person', FIXTURES.memberId);
+    store.writeEntry({
+      hash,
+      keyVersion,
+      kind: 'person',
+      status: 'completed',
+      createdAt: epoch,
+      updatedAt: epoch + 900,
+      completedAt: epoch + 20,
+      steps: [],
+      counts: {},
+    });
+    const file = join(dir, TOMBSTONE_FILENAME);
+    const verified = readFileSync(file, 'utf8');
+    const old = JSON.parse(verified) as { entries: Array<{ completedAt?: number }> };
+    const row = old.entries[0]!;
+    if (completion === undefined) delete row.completedAt;
+    else row.completedAt = completion;
+    writeFileSync(file, JSON.stringify(old));
+    const legacy = reopen();
+    expect(legacy.canPublish()).toBe(true);
+    const state = f.createState(legacy);
+    expect(state.historyDegraded).toBe(true);
+    expect(state.readLive()).toBeNull();
+    await expect(state.reconcile(signal())).rejects.toThrow('Twitch reconciliation blocked');
+    expect(f.provider.getStreams).not.toHaveBeenCalled();
+    expect(f.count('streams')).toBe(0);
+
+    const eventSubProvider = {
+      simulated: true as const,
+      open: vi.fn(() => {
+        throw new Error('Unexpected socket');
+      }),
+      subscribe: vi.fn(async () => {
+        throw new Error('Unexpected subscription');
+      }),
+    };
+    const session = createSimulatedStreamSession({
+      ...f,
+      broadcasterId: broadcaster,
+      tombstones: legacy,
+      helixProvider: f.provider,
+      eventSubProvider,
+    });
+    await session.eventSub.start();
+    expect(session.eventSub.state).toBe('credential-blocked');
+    expect(f.access).not.toHaveBeenCalled();
+    expect(eventSubProvider.open).not.toHaveBeenCalled();
+    await session.eventSub.stop();
+
+    writeFileSync(file, verified);
+    const recovered = f.createState(reopen());
+    f.clock.now.mockReturnValue(epoch + 1000);
+    f.provider.getStreams.mockResolvedValueOnce(live('verified-new', epoch + 50));
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+    expect(recovered.historyDegraded).toBe(false);
+    await recovered.reconcile(signal());
+    expect(recovered.readLive()?.startedAtUtcMs).toBe(epoch + 50);
+    expect(f.announcements()).toHaveLength(1);
+  },
+);
+
+it('retains expired withdrawal work until the dashboard enqueue transaction commits', async () => {
+  const f = fixture();
+  f.provider.getStreams.mockResolvedValue(live());
+  await f.state.ingest(online('confirmed', 'stream-1'), signal());
+  f.clock.now.mockReturnValue(epoch + 1000);
+  f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+  await f.state.ingest(online('pending-newer', 'stream-2', epoch + 500, epoch + 1000), signal());
+  const initial = f.outbox.getPendingDashboardEdit()?.id;
+  expect(initial).toBeDefined();
+  f.db
+    .exec(`CREATE TRIGGER fixture_expiry_failure BEFORE INSERT ON outbox_jobs WHEN NEW.kind = 'dashboard-edit'
+    BEGIN SELECT RAISE(ABORT, 'fixture expiry enqueue'); END`);
+  f.clock.now.mockReturnValue(epoch + 31000);
+  await expect(f.state.poll(signal())).rejects.toThrow('fixture expiry enqueue');
+  expect(f.state.readLive()?.title).toBe('Fixture broadcast');
+  expect(f.outbox.getPendingDashboardEdit()?.id).toBe(initial);
+  f.db.exec('DROP TRIGGER fixture_expiry_failure');
+  await f.state.poll(signal());
+  expect(f.state.readLive()).toBeNull();
+  const withdrawal = f.outbox.getPendingDashboardEdit()?.id;
+  expect(withdrawal).toBeGreaterThan(initial!);
+  await f.state.poll(signal());
+  expect(f.outbox.getPendingDashboardEdit()?.id).toBe(withdrawal);
+  expect(f.count('processed_events')).toBe(1);
+  expect(f.announcements()).toHaveLength(1);
 });

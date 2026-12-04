@@ -36,7 +36,7 @@ interface StreamStateOptions {
   /** Same publisher/restore/purge gate used by the simulated composition. */
   permitted(): boolean;
   privacyGeneration(): number;
-  privacyBoundary(): number;
+  privacyBoundary(): number | null;
   scrubProviderText(value: string): string;
 }
 
@@ -59,12 +59,12 @@ export class TwitchStreamState {
   private revision = 0;
 
   private generation: number;
-  private privacyFloor: number;
+  private privacyFloor: number | null;
 
   constructor(private readonly options: StreamStateOptions) {
     this.generation = options.privacyGeneration();
     this.privacyFloor = options.privacyBoundary();
-    if (this.privacyFloor !== -Infinity) this.archiveFloor = this.privacyFloor;
+    if (this.privacyFloor !== -Infinity) this.archiveFloor = this.privacyFloor ?? undefined;
   }
 
   private syncPrivacy(): void {
@@ -77,14 +77,23 @@ export class TwitchStreamState {
     this.metadataOrder = undefined;
     this.archiveCandidates.clear();
     this.privacyFloor = this.options.privacyBoundary();
-    this.archiveFloor = this.privacyFloor;
+    this.archiveFloor = this.privacyFloor ?? undefined;
     this.nextArchiveCheck = Infinity;
+  }
+
+  /** Secret-free status for the Twitch-only history gate. */
+  get historyDegraded(): boolean {
+    this.syncPrivacy();
+    return this.privacyFloor === null;
+  }
+
+  private afterPrivacyBoundary(at: number): boolean {
+    return this.privacyFloor !== null && at > this.privacyFloor;
   }
 
   /** A fresh dispatch-time view, exposed only after transport reconciliation. */
   readLive(): DashboardLiveState | null {
-    this.syncPrivacy();
-    return this.options.permitted() ? this.project(this.liveId) : null;
+    return !this.historyDegraded && this.options.permitted() ? this.project(this.liveId) : null;
   }
 
   private project(id: string | null | undefined): DashboardLiveState | null {
@@ -114,8 +123,7 @@ export class TwitchStreamState {
   }
 
   private allowed(signal: AbortSignal): boolean {
-    this.syncPrivacy();
-    return !signal.aborted && this.options.permitted();
+    return !signal.aborted && !this.historyDegraded && this.options.permitted();
   }
 
   private received(eventId: string): boolean {
@@ -168,7 +176,6 @@ export class TwitchStreamState {
     const now = this.options.clock.now();
     const retry = this.onlineRetry;
     if (retry !== undefined && now >= retry.expires) {
-      this.onlineRetry = undefined;
       const start = this.projectedStart();
       if (
         start !== undefined &&
@@ -176,6 +183,7 @@ export class TwitchStreamState {
         retry.event.startedAt > start
       )
         this.apply(signal, undefined, () => null);
+      this.onlineRetry = undefined;
     } else if (retry !== undefined && now >= retry.due) {
       retry.due = now + onlineRetryMs;
       await this.ingestOnline(retry.event, signal, retry.expires);
@@ -202,7 +210,7 @@ export class TwitchStreamState {
       event === undefined ||
       !this.allowed(signal) ||
       this.received(event.id) ||
-      event.at <= this.privacyFloor ||
+      !this.afterPrivacyBoundary(event.at) ||
       event.at > this.options.clock.now()
     )
       return;
@@ -319,7 +327,7 @@ export class TwitchStreamState {
     if (
       archive !== undefined &&
       archive.createdAt === event.startedAt &&
-      archive.createdAt > this.privacyFloor &&
+      this.afterPrivacyBoundary(archive.createdAt) &&
       (known !== undefined || archive.createdAt >= (this.archiveFloor ?? Infinity)) &&
       archive.createdAt >= snapshot.observedAt - archiveLookback &&
       event.startedAt + archive.durationMs <= (snapshot.live?.startedAt ?? snapshot.observedAt)
@@ -364,7 +372,7 @@ export class TwitchStreamState {
     if (!this.allowed(signal)) throw new Error('Twitch observation invalidated');
     const live =
       reportedLive !== null &&
-      reportedLive.startedAt <= this.privacyFloor &&
+      !this.afterPrivacyBoundary(reportedLive.startedAt) &&
       this.stream(reportedLive.id) === undefined
         ? null
         : reportedLive;
@@ -460,7 +468,7 @@ export class TwitchStreamState {
         if (this.archiveCandidates.has(id)) this.archiveCandidates.set(id, null);
         continue;
       }
-      if (archive.createdAt > bound || archive.createdAt <= this.privacyFloor) continue;
+      if (archive.createdAt > bound || !this.afterPrivacyBoundary(archive.createdAt)) continue;
       const cached = this.archiveCandidates.get(id);
       if (cached === null || (cached !== undefined && !this.sameTiming(cached, archive))) {
         this.archiveCandidates.set(id, null);

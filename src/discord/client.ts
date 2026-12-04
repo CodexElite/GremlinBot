@@ -57,6 +57,8 @@ export interface BotStatus {
     unfinished: number;
     unverifiable: number;
     restorePending: boolean;
+    /** Missing completion evidence affects Twitch history only. */
+    twitchHistoryDegraded?: boolean;
     /** Latched degraded after an ambiguous persistence failure (P1-R21 follow-up, D-P1-58): publishing refused until verified recovery. */
     degraded: boolean;
   };
@@ -129,6 +131,8 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     `Tombstone key: ${tombstoneKey}`,
     `Tombstone file: ${tombstoneFile} · ${status.tombstones.unfinished} unfinished purge(s)${status.tombstones.unverifiable > 0 ? ` · ${status.tombstones.unverifiable} unverifiable` : ''}${status.tombstones.restorePending ? ' · RESTORE PENDING — publishing refused until tombstones are re-applied' : ''}${status.tombstones.degraded ? ' · DEGRADED — tombstone persistence unverified, publishing refused until the ledger is verified' : ''}`,
   ];
+  if (status.tombstones.twitchHistoryDegraded)
+    lines.push('Twitch history: DEGRADED — purge completion evidence unavailable');
   return lines.join('\n');
 }
 

@@ -822,14 +822,15 @@ export class TombstoneStore {
   /**
    * Last recorded privacy boundary. Purge completion survives restart in the
    * ledger. Restore and ledger recovery record their local completion time.
-   * An ambiguous ledger timestamp bars creation of new history.
+   * A null boundary indicates ambiguous completion evidence. Phase 1 still
+   * reads the legacy ledger and enforces its existing publishing gate.
    */
-  get privacyBoundary(): number {
+  get privacyBoundary(): number | null {
     let boundary = this.transientBoundary;
     for (const entry of this.entriesCache) {
       if (entry.status !== 'completed') continue;
       const at = entry.completedAt;
-      if (at === undefined || !Number.isSafeInteger(at) || at < 0) return Infinity;
+      if (at === undefined || !Number.isSafeInteger(at) || at < 0) return null;
       boundary = Math.max(boundary, at);
     }
     return boundary;
