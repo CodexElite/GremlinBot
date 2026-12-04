@@ -28,9 +28,22 @@ Use Node's AES-256-GCM with a dedicated 32-byte owner-provisioned key. Store ver
 
 Validate on startup and at least hourly, including app and broadcaster identity. Stop Twitch operations during invalidation or refresh. Refresh before expiry or after a 401 using single-flight coordination. Store the replacement pair, expiry, and scopes in one transaction, then validate identity before reconnecting. A crash after upstream refresh can spend the old refresh token. If it cannot refresh, surface reauthorization and stop automatic attempts.
 
-### Proposed credential custody and recovery
+### Credential custody and recovery
 
-The owner and Rune must approve this procedure before credential provisioning. Record the chosen vault, owner and recovery custodian, runtime account, secret identifiers, backup location, and drill result without recording secret values. This review uses dummy values only.
+Rune approved the proposed custody architecture in [PR #23](https://github.com/CodexElite/GremlinBot/pull/23). The owner's interim Windows setup below does not satisfy the outstanding custody requirements. Record the final vault, owner and recovery custodian, runtime account, secret identifiers, backup location, and drill result without recording secret values.
+
+#### Interim development custody
+
+The owner established `G:\Bot things` outside the GremlinBot repository and disabled NTFS inheritance. The owner reports recursive `icacls` verification of all five existing objects with zero failures. The only principals granted Full Control were Administrators, SYSTEM, and the owner's Windows account. The owner generated and stored the Twitch client secret locally. This record contains no credential value and records the owner's verification without re-reading the custody directory or the secret.
+
+This is interim development custody only. The ACLs restrict other Windows accounts but do not isolate the secret from processes or development agents running as the owner's account, or from the listed privileged principals. The following remain outstanding before credential custody is ready for Slice 1:
+
+- Verify encryption at rest using the approved encrypted vault or equivalent protection.
+- Establish independent encrypted recovery storage and verify recovery with dummy material.
+- Establish and verify least-privilege runtime delivery for the dedicated bot identity.
+- Isolate the custody location and secret delivery from same-account development agents using a distinct identity or an equivalent enforced access boundary. Verify that the agent cannot read either credential.
+
+#### Approved architecture and outstanding setup
 
 - **Primary custody.** Keep the Twitch client secret and the dedicated 32-byte AES-256-GCM key as separate items in an owner-controlled, encrypted OS credential store or local password vault. Restrict access to the owner and a designated recovery custodian, require account authentication, and enable vault access auditing where available. Record the application's client ID and the encryption key's nonsecret version separately. Never reuse the client secret or tombstone key as the encryption key.
 - **Delivery to the local runtime.** The owner-run setup tool reads the client secret through the vault's supported local interface. For the Linux runtime, prefer a narrowly scoped secret-store integration. If file delivery is needed, place separate files in an operator-managed protected directory outside the repository and application data/backup volumes. Expose each file read-only and only to the dedicated bot UID, with a private parent directory and file mode `0400` or equivalent ACLs. Prefer memory-backed storage for temporary materialization and remove any staged copies once no longer needed. Confirm effective permissions as the bot UID and as an unrelated account. Keep values out of shell arguments and history, environment dumps, compose files, images, logs, crash reports, issue comments, and general backups.
