@@ -43,6 +43,19 @@ export class AuditRepository {
     return Number(result.lastInsertRowid);
   }
 
+  /** Count durable announcement recovery outcomes within audit retention. */
+  announcementReconciliationCounts(): { delivered: number; missing: number; uncertain: number } {
+    return this.db
+      .prepare(
+        `SELECT count(CASE WHEN reason = 'delivered' THEN 1 END) AS delivered,
+          count(CASE WHEN reason = 'confirmed-missing' THEN 1 END) AS missing,
+          count(CASE WHEN reason NOT IN ('delivered', 'confirmed-missing') THEN 1 END) AS uncertain
+        FROM (SELECT CASE WHEN json_valid(detail) THEN json_extract(detail, '$.reason') END AS reason
+              FROM audit_log WHERE action = 'announcement.reconciliation')`,
+      )
+      .get() as { delivered: number; missing: number; uncertain: number };
+  }
+
   /** Search for any audit row naming an identifier (deletion verification, R2-006). */
   countNaming(identifier: string): number {
     const row = this.db

@@ -205,6 +205,12 @@ async function main(): Promise<void> {
       // are reported as such, never as a success.
       lastBackup: readBackupStatus(backupStatusDir(env.DATABASE_PATH)),
       dashboardJobs: dispatcher?.getJobCounts() ?? { pending: 0, needsReview: 0, dead: 0 },
+      announcementJobs: {
+        pending: outboxRepository.countByKindAndState('announce', 'pending'),
+        needsReview: outboxRepository.countByKindAndState('announce', 'needs_review'),
+        dead: outboxRepository.countByKindAndState('announce', 'dead'),
+        recovery: auditRepository.announcementReconciliationCounts(),
+      },
       dashboardDiagnostics: dispatcher?.diagnostics ?? [],
       // Slice 5: tombstone/key state, read fresh on each /status
       // call — a missing key or a standing restore marker is shown

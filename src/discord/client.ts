@@ -39,6 +39,12 @@ export interface BotStatus {
   twitch?: { auth: AuthStatus; eventSub: EventSubStatus };
   lastBackup: BackupStatusRead;
   dashboardJobs: { pending: number; needsReview: number; dead: number };
+  announcementJobs?: {
+    pending: number;
+    needsReview: number;
+    dead: number;
+    recovery: { delivered: number; missing: number; uncertain: number };
+  };
   /** Latest dashboard render diagnostics (P1-R14): invalid optional
    * links dropped from the render, as field + reason code — never a
    * raw URL. Empty when the last render was clean. */
@@ -131,6 +137,12 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     `Tombstone key: ${tombstoneKey}`,
     `Tombstone file: ${tombstoneFile} · ${status.tombstones.unfinished} unfinished purge(s)${status.tombstones.unverifiable > 0 ? ` · ${status.tombstones.unverifiable} unverifiable` : ''}${status.tombstones.restorePending ? ' · RESTORE PENDING — publishing refused until tombstones are re-applied' : ''}${status.tombstones.degraded ? ' · DEGRADED — tombstone persistence unverified, publishing refused until the ledger is verified' : ''}`,
   ];
+  const announcements = status.announcementJobs;
+  if (announcements !== undefined)
+    lines.push(
+      `Announcement jobs: ${announcements.pending} pending · ${announcements.needsReview} need review · ${announcements.dead} dead`,
+      `Announcement recovery: ${announcements.recovery.delivered} adopted · ${announcements.recovery.missing} confirmed missing · ${announcements.recovery.uncertain} uncertain`,
+    );
   if (status.tombstones.twitchHistoryDegraded)
     lines.push('Twitch history: DEGRADED — purge completion evidence unavailable');
   return lines.join('\n');

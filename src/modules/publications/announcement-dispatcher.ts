@@ -1,0 +1,448 @@
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import type { Clock } from '../../core/clock.js';
+import { LockLostError, NotAuthorizedError } from '../../core/errors.js';
+import type { InstanceLock } from '../../core/instance-lock.js';
+import type { TombstoneStore } from '../../core/tombstones.js';
+import type { SettingsService } from '../../config/settings-service.js';
+import type { AuditRepository } from '../../db/repositories/audit-repository.js';
+import type { OutboxJobRow } from '../../db/repositories/outbox-repository.js';
+import { resolveActorTier, type InteractionActor } from '../admin/tiers.js';
+import {
+  readPublication,
+  searchAnnouncement,
+  snowflake,
+  type HistoryPage,
+  type HistoryResult,
+} from './announcement-history.js';
+
+const reservation = z.object({
+  guildId: snowflake,
+  channelId: snowflake,
+  streamId: z.number().int().positive(),
+  marker: z.string().min(1).max(2048),
+  recovered: z.boolean(),
+  sendStarted: z.boolean().optional(),
+});
+type Reservation = z.infer<typeof reservation>;
+type Found = Extract<HistoryResult, { kind: 'found' }>;
+const delays = [30_000, 60_000, 120_000, 240_000];
+const maxAttempts = delays.length + 1;
+const owns = `AND ? = (SELECT owner_instance_id FROM instance_lock WHERE id = 1)
+  AND ? = (SELECT ownership_epoch FROM instance_lock WHERE id = 1)`;
+
+type SendResult =
+  | { kind: 'accepted'; message: unknown }
+  | { kind: 'not-delivered'; permanent?: boolean; retryAfterMs?: number }
+  | { kind: 'unknown' };
+
+interface AnnouncementBody {
+  embeds: [{ title: string; footer: { text: string } }];
+  allowed_mentions: { parse: [] };
+}
+
+/** Dummy-only publication adapter. One send call makes at most one POST attempt. */
+export interface SimulatedAnnouncementGateway {
+  readonly simulated: true;
+  readonly botUserId: string;
+  send(channel: string, body: AnnouncementBody, signal: AbortSignal): Promise<SendResult>;
+  history(channel: string, before: string | undefined, signal: AbortSignal): Promise<HistoryPage>;
+}
+
+interface Options {
+  db: Database.Database;
+  clock: Clock;
+  lock: Pick<InstanceLock, 'instanceId' | 'ownershipEpoch' | 'verifyOwnership' | 'markLost'>;
+  tombstones: Pick<TombstoneStore, 'canPublish' | 'privacyGeneration' | 'scrubProviderText'>;
+  settings: SettingsService;
+  audit: AuditRepository;
+  /** The same serialized executor used by purge and the existing dashboard lifecycle. */
+  runExclusive<T>(work: () => Promise<T>): Promise<T>;
+  guildId: string;
+  gateway: SimulatedAnnouncementGateway;
+}
+
+interface Fence {
+  owner: string;
+  epoch: number;
+  privacy: number;
+  signal: AbortSignal;
+}
+
+class PublicationBlocked extends Error {}
+
+/** Fenced announcement dispatch. The normal bot installs no announcement gateway in this slice. */
+export class AnnouncementDispatcher {
+  private stopped = false;
+
+  constructor(private readonly options: Options) {
+    if (
+      options.gateway.simulated !== true ||
+      !snowflake.safeParse(options.gateway.botUserId).success
+    )
+      throw new Error('Invalid simulated announcement gateway');
+  }
+
+  /** Claim or reconcile one eligible job under the shared purge exclusion. */
+  poll(signal: AbortSignal): Promise<void> {
+    return this.options.runExclusive(async () => {
+      try {
+        const fence = this.openFence(signal);
+        const now = this.options.clock.now();
+        const job = this.options.db
+          .prepare(
+            `SELECT * FROM outbox_jobs WHERE kind = 'announce' AND
+             (state = 'dispatching' OR (state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)))
+           ORDER BY state = 'dispatching' DESC, created_at, id LIMIT 1`,
+          )
+          .get(now) as OutboxJobRow | undefined;
+        if (job === undefined) return;
+        await this.process(job, fence);
+      } catch (error) {
+        if (!(error instanceof PublicationBlocked)) throw error;
+      }
+    });
+  }
+
+  /** An explicit, audited moderator or owner can abandon or recheck a parked job. */
+  disposition(
+    actor: InteractionActor,
+    jobId: number,
+    action: 'abandon' | 'recheck',
+    signal: AbortSignal,
+  ): Promise<void> {
+    return this.options.runExclusive(async () => {
+      const tier = resolveActorTier(actor, this.options.settings);
+      if (tier === 'member') {
+        this.options.audit.record(
+          { actorId: actor.userId, action: 'announcement.disposition.denied', detail: {} },
+          this.options.clock.now(),
+        );
+        throw new NotAuthorizedError();
+      }
+      const fence = this.openFence(signal);
+      const job = this.options.db
+        .prepare(
+          "SELECT * FROM outbox_jobs WHERE id = ? AND kind = 'announce' AND state = 'needs_review'",
+        )
+        .get(jobId) as OutboxJobRow | undefined;
+      if (job === undefined) return;
+      const payload = this.parse(job);
+      const result =
+        action === 'recheck' && payload !== undefined
+          ? await this.search(job, payload, fence)
+          : undefined;
+      this.guard(fence);
+      this.options.db.transaction(() => {
+        this.audit(job.id, actor.userId, 'announcement.disposition', action);
+        if (action === 'abandon') this.transition(job, fence, 'dead', job.payload);
+        else if (result?.kind === 'found') this.complete(job, fence, result, true);
+        else if (result?.kind === 'absent' && payload?.sendStarted === false) {
+          this.retry(job, fence);
+          this.audit(job.id, 'system', 'announcement.reconciliation', 'confirmed-missing');
+        }
+      })();
+    });
+  }
+
+  private openFence(signal: AbortSignal): Fence {
+    const { lock, tombstones } = this.options;
+    const epoch = lock.ownershipEpoch;
+    if (this.stopped || epoch === undefined || !lock.verifyOwnership()) this.lost();
+    const fence = { owner: lock.instanceId, epoch, privacy: tombstones.privacyGeneration, signal };
+    this.guard(fence);
+    return fence;
+  }
+
+  private guard(fence: Fence): void {
+    const { lock, tombstones } = this.options;
+    if (this.stopped || lock.ownershipEpoch !== fence.epoch || !lock.verifyOwnership()) this.lost();
+    if (
+      fence.signal.aborted ||
+      !tombstones.canPublish() ||
+      tombstones.privacyGeneration !== fence.privacy
+    )
+      throw new PublicationBlocked();
+  }
+
+  private lost(): never {
+    this.stopped = true;
+    this.options.lock.markLost('announcement-fence-lost');
+    throw new LockLostError('Announcement publication ownership lost');
+  }
+
+  private parse(job: OutboxJobRow): Reservation | undefined {
+    let json: unknown;
+    try {
+      json = JSON.parse(job.payload);
+    } catch {
+      return undefined;
+    }
+    const payload = reservation.safeParse(json);
+    if (
+      !payload.success ||
+      payload.data.guildId !== this.options.guildId ||
+      payload.data.marker !== job.idempotency_key ||
+      this.options.tombstones.scrubProviderText(payload.data.marker) !== payload.data.marker
+    )
+      return undefined;
+    const row = this.options.db
+      .prepare(
+        `SELECT id FROM publications WHERE idempotency_key = ? AND type = 'announcement'
+         AND channel_id = ? AND stream_id = ? AND message_id IS NULL AND thread_id IS NULL AND published_at IS NULL`,
+      )
+      .get(payload.data.marker, payload.data.channelId, payload.data.streamId);
+    return row === undefined ? undefined : payload.data;
+  }
+
+  private async process(job: OutboxJobRow, fence: Fence): Promise<void> {
+    const payload = this.parse(job);
+    if (payload === undefined) {
+      this.park(job, fence, 'invalid-reservation');
+      return;
+    }
+    if (job.state === 'dispatching') {
+      await this.reconcile(job, payload, fence);
+      return;
+    }
+    if (job.attempts >= maxAttempts) {
+      this.transition(job, fence, 'dead', job.payload);
+      return;
+    }
+    const claimed = this.claim(job, payload, fence);
+    // A claim persists before this separate boundary. A crash after the boundary
+    // can leave an unsettled POST, even when a later history window is empty.
+    const sending = { ...claimed, payload: JSON.stringify({ ...payload, sendStarted: true }) };
+    this.transition(claimed, fence, 'dispatching', sending.payload);
+    this.guard(fence);
+    let result: SendResult;
+    try {
+      result = await this.options.gateway.send(
+        payload.channelId,
+        {
+          embeds: [
+            {
+              title: payload.recovered ? 'Live now (recovered)' : 'Live now',
+              footer: { text: payload.marker },
+            },
+          ],
+          allowed_mentions: { parse: [] },
+        },
+        fence.signal,
+      );
+    } catch {
+      result = { kind: 'unknown' };
+    }
+    this.guard(fence);
+    if (result.kind === 'not-delivered') {
+      this.retry(sending, fence, result);
+      return;
+    }
+    if (result.kind === 'accepted') {
+      const evidence = readPublication(
+        result.message,
+        payload.channelId,
+        this.options.gateway.botUserId,
+        payload.marker,
+      );
+      if (evidence.kind === 'match') {
+        this.complete(sending, fence, {
+          kind: 'found',
+          messageId: evidence.message.id,
+          threadId: evidence.threadId,
+          publishedAt: Date.parse(evidence.message.timestamp),
+        });
+        return;
+      }
+    }
+    await this.reconcile(sending, { ...payload, sendStarted: true }, fence);
+  }
+
+  private claim(job: OutboxJobRow, payload: Reservation, fence: Fence): OutboxJobRow {
+    this.guard(fence);
+    const now = this.options.clock.now();
+    const data = JSON.stringify({ ...payload, sendStarted: false });
+    const result = this.options.db
+      .prepare(
+        `UPDATE outbox_jobs SET state = 'dispatching', attempts = attempts + 1, claimed_by = ?,
+        claiming_epoch = ?, claimed_at = ?, updated_at = ?, next_attempt_at = NULL, payload = ?
+        WHERE id = ? AND kind = 'announce' AND state = 'pending' AND attempts = ?
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ${owns}`,
+      )
+      .run(
+        fence.owner,
+        fence.epoch,
+        now,
+        now,
+        data,
+        job.id,
+        job.attempts,
+        now,
+        fence.owner,
+        fence.epoch,
+      );
+    if (result.changes !== 1) this.rejected(fence);
+    return {
+      ...job,
+      state: 'dispatching',
+      attempts: job.attempts + 1,
+      claimed_by: fence.owner,
+      claiming_epoch: fence.epoch,
+      claimed_at: now,
+      payload: data,
+    };
+  }
+
+  private rejected(fence: Fence): never {
+    this.guard(fence);
+    throw new PublicationBlocked();
+  }
+
+  private transition(
+    job: OutboxJobRow,
+    fence: Fence,
+    state: string,
+    payload: string,
+    next: number | null = null,
+    found?: Found,
+  ): void {
+    this.guard(fence);
+    const retaining = state === 'dispatching';
+    const now = this.options.clock.now();
+    const result = this.options.db
+      .prepare(
+        `UPDATE outbox_jobs SET state = ?, payload = ?, next_attempt_at = ?, updated_at = ?,
+        claimed_by = ?, claiming_epoch = ?, claimed_at = ?, result_message_id = ?, result_thread_id = ?
+        WHERE kind = 'announce' AND id = ? AND state = ? AND attempts = ?
+        AND claimed_by IS ? AND claiming_epoch IS ? AND claimed_at IS ? ${owns}`,
+      )
+      .run(
+        state,
+        payload,
+        next,
+        now,
+        retaining ? fence.owner : null,
+        retaining ? fence.epoch : null,
+        retaining ? job.claimed_at : null,
+        found?.messageId ?? null,
+        found?.threadId ?? null,
+        job.id,
+        job.state,
+        job.attempts,
+        job.claimed_by,
+        job.claiming_epoch,
+        job.claimed_at,
+        fence.owner,
+        fence.epoch,
+      );
+    if (result.changes !== 1) this.rejected(fence);
+  }
+
+  private retry(
+    job: OutboxJobRow,
+    fence: Fence,
+    result?: Extract<SendResult, { kind: 'not-delivered' }>,
+  ): void {
+    const delay = delays[job.attempts - 1];
+    if (result?.permanent === true || delay === undefined) {
+      this.transition(job, fence, 'dead', job.payload);
+    } else {
+      const retryAfter = result?.retryAfterMs ?? 0;
+      if (
+        !Number.isFinite(retryAfter) ||
+        retryAfter < 0 ||
+        !Number.isSafeInteger(this.options.clock.now() + Math.max(delay, retryAfter))
+      ) {
+        this.park(job, fence, 'invalid-retry-after');
+        return;
+      }
+      this.transition(
+        job,
+        fence,
+        'pending',
+        job.payload,
+        this.options.clock.now() + Math.max(delay, retryAfter),
+      );
+    }
+  }
+
+  private async search(
+    job: OutboxJobRow,
+    payload: Reservation,
+    fence: Fence,
+  ): Promise<HistoryResult> {
+    const upper = this.options.clock.now();
+    try {
+      return await searchAnnouncement({
+        channel: payload.channelId,
+        bot: this.options.gateway.botUserId,
+        marker: payload.marker,
+        createdAt: job.created_at,
+        upper,
+        fetch: async (before) => {
+          this.guard(fence);
+          const page = await this.options.gateway.history(payload.channelId, before, fence.signal);
+          this.guard(fence);
+          return page;
+        },
+      });
+    } catch (error) {
+      this.guard(fence);
+      if (error instanceof LockLostError || error instanceof PublicationBlocked) throw error;
+      return { kind: 'uncertain', reason: 'history-unavailable' };
+    }
+  }
+
+  private async reconcile(job: OutboxJobRow, payload: Reservation, fence: Fence): Promise<void> {
+    // Assign the existing uncertain claim to the current epoch without spending a new send attempt.
+    this.transition(job, fence, 'dispatching', job.payload);
+    const claimed = { ...job, claimed_by: fence.owner, claiming_epoch: fence.epoch };
+    const result = await this.search(claimed, payload, fence);
+    this.options.db.transaction(() => {
+      if (result.kind === 'found') this.complete(claimed, fence, result, true);
+      else if (result.kind === 'absent' && payload.sendStarted === false) {
+        this.retry(claimed, fence);
+        this.audit(job.id, 'system', 'announcement.reconciliation', 'confirmed-missing');
+      } else
+        this.park(
+          claimed,
+          fence,
+          result.kind === 'absent' ? 'possible-late-acceptance' : result.reason,
+        );
+    })();
+  }
+
+  private complete(job: OutboxJobRow, fence: Fence, found: Found, reconciled = false): void {
+    this.options.db.transaction(() => {
+      this.transition(job, fence, 'delivered', job.payload, null, found);
+      const result = this.options.db
+        .prepare(
+          `UPDATE publications SET message_id = ?, thread_id = ?, published_at = ?
+         WHERE idempotency_key = ? AND type = 'announcement' AND message_id IS NULL AND published_at IS NULL`,
+        )
+        .run(found.messageId, found.threadId, found.publishedAt, job.idempotency_key);
+      if (result.changes !== 1) this.rejected(fence);
+      if (reconciled) this.audit(job.id, 'system', 'announcement.reconciliation', 'delivered');
+    })();
+  }
+
+  private park(job: OutboxJobRow, fence: Fence, reason: string): void {
+    this.options.db.transaction(() => {
+      const payload = this.parse(job);
+      this.transition(
+        job,
+        fence,
+        'needs_review',
+        JSON.stringify({ ...payload, parkedReason: reason }),
+      );
+      this.audit(job.id, 'system', 'announcement.reconciliation', reason);
+    })();
+  }
+
+  private audit(jobId: number, actorId: string, action: string, reason: string): void {
+    this.options.audit.record(
+      { actorId, action, detail: { jobId, reason } },
+      this.options.clock.now(),
+    );
+  }
+}
