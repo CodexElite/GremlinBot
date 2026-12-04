@@ -1,7 +1,7 @@
 # Phase 1 — Slice 6: Phase 1 Acceptance
 
 **Status:** Live run complete (Dec 3, 2026, baseline `b936cff`);
-formal acceptance pending Rune's review of the final commit.
+formal acceptance pending QA review and Product Owner approval.
 Preparation was complete before the run; Issue #12 is formally
 closed and Slice 5 passed its source and CI review gate; Slice 6
 is released under the existing Phase 1 authorization. Phase 2
@@ -621,7 +621,7 @@ owner re-run outstanding). (Superseded Dec 3, 2026 — see
 Finalization: E3–E5 ran and passed; run #42 was green all along —
 the "hung" sighting was a stale browser log view, corrected in
 `docs/phase-1-report.md` and recorded at `7dbdfd7`, CI run #44
-green. Issue #15 stays open until Rune closes it.)
+green. Issue #15 is closed.)
 
 #### Files changed (Issue #15 reconciliation)
 
@@ -637,7 +637,7 @@ green. Issue #15 stays open until Rune closes it.)
 The live acceptance run concluded successfully on the corrected
 baseline `b936cff` (operator: Product Owner, Dec 3, 2026):
 **26 of 26 gate checks passed**; Part F recorded separately (F1
-passed, F2 pending, F3 partial). Full per-check results are in
+passed, F2 procedure passed with actual expiry pending, F3 partial). Full per-check results are in
 `test/acceptance.md`; the per-part record is in
 `docs/phase-1-report.md` §7.
 
@@ -669,7 +669,7 @@ passed, F2 pending, F3 partial). Full per-check results are in
 
 ### What is still pending
 
-- **Backup expiration (F2 pending).** The recorded pre-purge
+- **Backup expiration pending (F2 inventory procedure passed).** The recorded pre-purge
   files' actual expiry has not been verified. Local recovery
   copies and the updated manifest have been verified, but
   independent protected storage has not been independently
@@ -679,8 +679,8 @@ passed, F2 pending, F3 partial). Full per-check results are in
   independently verified by QA. Until it is, ledger recovery
   (D-P1-63) is documented but not independently proven.
 - **Formal Phase 1 acceptance and baseline tagging** are pending
-  Rune's independent review of the final commit. Issues #14 and
-  #15 remain open until Rune closes them.
+  independent QA review and Product Owner approval. Issues #14 and
+  #15 are closed.
 - **Owner steps still outstanding:** confirm the real
   `DELETION_TOMBSTONE_KEY` and its secure copy (live `/status`
   reported key/file OK during the run — operator evidence, not an
@@ -715,3 +715,16 @@ GitHub Actions incident that began Dec 3, 8:00 PM EST; run #42
 was once misreported as hung from a stale browser log view — it
 was green all along (1m 20s), and that correction is preserved in
 `docs/phase-1-report.md` §3.
+
+## Issue #17 — final documentation reconciliation
+
+CI #45 passed on `4e4e227` (47247048077). The owner published and
+configured https://codexelite.github.io/gremlinbot-privacy/ and verified
+`/privacy`. F2 inventory procedure passed: all three recorded backups
+remain, predicted expiry Dec 9 19:41/19:46 UTC and Dec 11 00:48 UTC;
+actual expiry pending. F3 local ledger/sentinel refreshed after restore
+under lock, hashes matched, manifest regenerated; independent protected
+storage remains unverified. Issues #14 and #15 are closed; earlier open
+states above are historical. Issue #16 deferred. Issue #17 changes only
+documentation; formal acceptance and tagging require owner approval after
+QA. No Phase 2 or production deployment authorization.
