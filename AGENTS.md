@@ -71,7 +71,7 @@ Product Owner approval.
   `needs_review`; never blindly retry a Discord mutation.
 - **The deletion record is indestructible by design.** No code
   path deletes the tombstone ledger or its sentinel (D-P1-60).
-  Do not add one. If every tombstone key is lost, publishing
+  Do not add one. If any required tombstone key is missing, publishing
   stays refused (D-P1-55) — acknowledgement is a marker only,
   never a way back to publishing.
 - **Never weaken an approved privacy or security guarantee**
@@ -117,8 +117,9 @@ Product Owner approval.
 Do not modify `.github/workflows/*` without explicit Product
 Owner approval, and do not attempt to bypass that control. CI
 status is read from the Actions tab / commit page, never assumed
-from a local run. `npm audit` cannot run in the sandbox (registry
-403); the audit gate is observed in CI only.
+from a local run. Strider's sandbox historically blocked `npm audit` (registry
+403). Codex must attempt the audit where available, report any actual
+restriction, and verify the CI audit gate.
 
 ## 7. Deployment rules
 
@@ -141,9 +142,8 @@ from a local run. `npm audit` cannot run in the sandbox (registry
 ## 8. Honesty rules
 
 - **Do not mark a test passed unless it was actually run.**
-  State plainly what could not be verified (no Docker in the
-  dev sandbox, `npm audit` in the sandbox, CI when it cannot be
-  read).
+  State plainly what could not be verified in the current environment
+  (Docker, registry audit, or CI access).
 - **Correct earlier over-claims plainly** rather than burying
   them. A corrected failure is never presented as a
   first-attempt pass.
@@ -152,3 +152,13 @@ from a local run. `npm audit` cannot run in the sandbox (registry
 - **Do not invent evidence.** Where per-check detail is not on
   record, say so plainly instead of inventing times, IDs,
   filenames, or readings.
+
+## 9. Recovery and release boundaries
+
+External live database snapshots must hold `backup-purge.lock` for the
+entire WAL-safe snapshot operation, or be taken with all writers stopped.
+Treat temporary snapshots and safety copies as sensitive data; remove them
+securely when no longer required, subject to the retention policy.
+Issue #16 (Terms of Service and Discord verification) is deferred.
+Formal acceptance and baseline tagging require explicit Product Owner
+approval after independent QA review. Phase 2 requires separate authorization.
