@@ -36,6 +36,8 @@ Rune approved the proposed custody architecture in [PR #23](https://github.com/C
 
 The owner established `G:\Bot things` outside the GremlinBot repository and disabled NTFS inheritance. The owner reports recursive `icacls` verification of all five existing objects with zero failures. The only principals granted Full Control were Administrators, SYSTEM, and the owner's Windows account. The owner generated and stored the Twitch client secret locally. This record contains no credential value and records the owner's verification without re-reading the custody directory or the secret.
 
+The owner provisioned the dedicated AES-256-GCM encryption key at `G:\Bot things\twitch-encryption.key` as a raw 32-byte binary file, generated locally using the Windows cryptographic random number generator. Rune verified the file length and restricted NTFS permissions from PowerShell output. Provisioning is complete for interim development custody. No key material or fingerprint is included in the verification record.
+
 This is interim development custody only. The ACLs restrict other Windows accounts but do not isolate the secret from processes or development agents running as the owner's account, or from the listed privileged principals. The following remain outstanding before credential custody is ready for Slice 1:
 
 - Verify encryption at rest using the approved encrypted vault or equivalent protection.
