@@ -11,7 +11,8 @@ import {
 } from 'discord.js';
 import type { Logger } from '../core/logger.js';
 import type { BackupStatusRead } from '../core/backup.js';
-import { EVENTSUB_STATE } from '../twitch/eventsub.js';
+import { EVENTSUB_STATE, type EventSubStatus } from '../twitch/eventsub.js';
+import type { AuthStatus } from '../twitch/auth.js';
 import type { LinkDiagnostic } from '../modules/dashboard/payload.js';
 import type { TombstoneFileState, TombstoneKeyState } from '../core/tombstones.js';
 import { ADMIN_COMMANDS, ADMIN_COMMAND_NAMES } from './commands/index.js';
@@ -34,6 +35,8 @@ export interface BotStatus {
   lockEpoch: number | null;
   lastDashboardUpdate: number | null;
   lastEventReceived: number | null;
+  /** Only populated by a configured Twitch composition. */
+  twitch?: { auth: AuthStatus; eventSub: EventSubStatus };
   lastBackup: BackupStatusRead;
   dashboardJobs: { pending: number; needsReview: number; dead: number };
   /** Latest dashboard render diagnostics (P1-R14): invalid optional
@@ -114,7 +117,9 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     'Saber Lounge Bot — status',
     `Uptime: ${uptimeSeconds}s`,
     `Discord: ${status.discordConnected ? 'connected' : 'disconnected'}`,
-    `EventSub: ${EVENTSUB_STATE} (Phase 2)`,
+    status.twitch === undefined
+      ? `EventSub: ${EVENTSUB_STATE} (Phase 2)`
+      : `EventSub: ${status.twitch.eventSub} · Twitch auth: ${status.twitch.auth}`,
     `Instance lock: ${status.lockOwned ? `owned (epoch ${String(status.lockEpoch)})` : 'NOT owned'}`,
     `Last dashboard update: ${status.lastDashboardUpdate === null ? 'none yet' : new Date(status.lastDashboardUpdate).toISOString()}`,
     `Dashboard jobs: ${status.dashboardJobs.pending} pending · ${status.dashboardJobs.needsReview} need review · ${status.dashboardJobs.dead} dead`,
