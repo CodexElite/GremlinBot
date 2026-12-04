@@ -1,8 +1,10 @@
 # Phase 1 — Slice 6: Phase 1 Acceptance
 
-**Status:** Preparation complete; the live run is pending. Issue #12
-is formally closed and Slice 5 passed its source and CI review gate;
-Slice 6 is released under the existing Phase 1 authorization. Phase 2
+**Status:** Live run complete (Dec 3, 2026, baseline `b936cff`);
+formal acceptance pending Rune's review of the final commit.
+Preparation was complete before the run; Issue #12 is formally
+closed and Slice 5 passed its source and CI review gate; Slice 6
+is released under the existing Phase 1 authorization. Phase 2
 and production deployment remain unauthorized.
 
 ## Scope
@@ -502,7 +504,9 @@ absent) pass either way — they guard the other direction.
 - Migration 001, `docs/schema.md`, and `docs/phase-1-plan.md`
   untouched; no schema change, no Phase 2 work, no production
   deployment. B5 stays FAILED and Issue #14 stays open until the
-  live retest passes.
+  live retest passes. (Superseded Dec 3, 2026 — see Finalization:
+  the retest passed on `b936cff`. Issue #14 stays open until Rune
+  closes it.)
 
 #### Files changed (Issue #14 follow-up)
 
@@ -613,7 +617,11 @@ Live acceptance is suspended before E3 — no restore until Rune
 reviews this reconciliation. Issue #15 stays open. B5 stays FAILED
 and Issue #14 stays open until the live retest passes; `b936cff`'s
 CI evidence is still pending (run #42 hung in the Tests step;
-owner re-run outstanding).
+owner re-run outstanding). (Superseded Dec 3, 2026 — see
+Finalization: E3–E5 ran and passed; run #42 was green all along —
+the "hung" sighting was a stale browser log view, corrected in
+`docs/phase-1-report.md` and recorded at `7dbdfd7`, CI run #44
+green. Issue #15 stays open until Rune closes it.)
 
 #### Files changed (Issue #15 reconciliation)
 
@@ -623,3 +631,87 @@ owner re-run outstanding).
   #42 hung status, §5 Issue #15 bullet, §7 D–E partial results,
   §8 Issue #15 open.
 - `docs/phase-1-slice-6.md` — this section.
+
+## Finalization — live run complete (Dec 3, 2026)
+
+The live acceptance run concluded successfully on the corrected
+baseline `b936cff` (operator: Product Owner, Dec 3, 2026):
+**26 of 26 gate checks passed**; Part F recorded separately (F1
+passed, F2 pending, F3 partial). Full per-check results are in
+`test/acceptance.md`; the per-part record is in
+`docs/phase-1-report.md` §7.
+
+### What the run proved
+
+- **B5 live retest passed.** The strengthened B5 (15 idle minutes,
+  three 5-minute ticks, no spurious edit) passed on `b936cff`.
+  The original failure is preserved above and in the report: B5
+  FAILED on `d24816a` (Issue #14, P1-R25), corrected by `148656a`
+  (D-P1-64/D-P1-65, CI #41 green) and `b936cff` (CI #42 green).
+  A corrected failure, not a first-attempt pass. Issue #14 stays
+  open until Rune closes it.
+- **E3–E5 passed.** The pre-purge backup was restored
+  successfully, the deletion tombstone was automatically
+  re-applied, the restore marker was cleared, and the D5 query
+  returned zero identifier matches across all 13 inspected
+  database fields. The shared broadcast remained visible. The
+  earlier "suspended before E3" lines in this record and in
+  `test/acceptance.md` are superseded history, kept for the
+  record.
+- **G2 passed.** Ownership epoch 10, zero dashboard job failures,
+  healthy deletion records, all three backups preserved.
+- **D1–D5 and E1 as reconciled (Issue #15).** D5 passed on
+  operator evidence (all zero, 13 fields, fresh WAL-safe
+  snapshot); D4 failed as written and is reconciled (checklist
+  error, not a runtime defect); D2 corrected (hash is the
+  completion receipt). The reconciliation commit `560a21a` is
+  green on CI run #43. Issue #15 stays open until Rune closes it.
+
+### What is still pending
+
+- **Backup expiration (F2 pending).** The recorded pre-purge
+  files' actual expiry has not been verified. Local recovery
+  copies and the updated manifest have been verified, but
+  independent protected storage has not been independently
+  verified by QA.
+- **Independent protected storage (F3 partial).** Local copies
+  and manifest verified; independent protected storage not
+  independently verified by QA. Until it is, ledger recovery
+  (D-P1-63) is documented but not independently proven.
+- **Formal Phase 1 acceptance and baseline tagging** are pending
+  Rune's independent review of the final commit. Issues #14 and
+  #15 remain open until Rune closes them.
+- **Owner steps still outstanding:** confirm the real
+  `DELETION_TOMBSTONE_KEY` and its secure copy (live `/status`
+  reported key/file OK during the run — operator evidence, not an
+  assertion that this is the production key); create the
+  `gremlinbot-privacy` Pages site and set
+  `privacy_statement_url`; run the monthly backup verification
+  routine; confirm schedule times and weekly-focus text (Spec
+  §12).
+
+### Finalization deliverables (this round, documentation only)
+
+- `test/acceptance.md` — completed checklist (26/26 gate checks;
+  Part F recorded separately).
+- `docs/phase-1-report.md` — final for independent review
+  (DRAFT status removed; gate items 1, 2, 4, 7, 8 updated; §5
+  outstanding issues; §7 live results per part; §8 reviewer
+  findings).
+- `docs/developer-handoff.md` (new) — architecture, repository
+  structure, security invariants, testing, deployment, and
+  recovery procedures for the incoming Codex developer.
+- `AGENTS.md` at the repository root (new) — engineering
+  standards and development constraints for the incoming
+  developer.
+- This record — this section.
+
+No runtime code, schema, or dependency changed in this round.
+CI evidence for the finalization chain: run #41 (47226050610)
+`148656a`, run #42 (47228924194) `b936cff`, run #43 (47241248272)
+`560a21a`, run #44 (47242735953) `7dbdfd7` — all green, 30 files /
+544 tests, 0 failed. Runs #43/#44 were delayed/slowed by the
+GitHub Actions incident that began Dec 3, 8:00 PM EST; run #42
+was once misreported as hung from a stale browser log view — it
+was green all along (1m 20s), and that correction is preserved in
+`docs/phase-1-report.md` §3.

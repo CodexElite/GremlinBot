@@ -225,7 +225,9 @@ in `/backups` are preserved.
 - **A restore is gated.** Never delete `restore-pending.json` by
   hand to make the bot start; a failed restore gate means the bot
   refuses to start for a reason. See `docs/backup-and-restore.md`.
-- **No live Discord verification has happened yet.** The automated
-  suite is green, but the live run in `test/acceptance.md` is what
-  completes Slice 6 — do not claim Phase 1 is accepted until it is
-  run and the Phase 1 report is finalized for review.
+- **Live Discord verification has now run (Dec 3, 2026, baseline
+  `b936cff`) and is recorded in `test/acceptance.md` and
+  `docs/phase-1-report.md`.** The automated suite is green and the
+  live run is complete — but do not claim Phase 1 is accepted:
+  formal acceptance and baseline tagging remain pending Rune's
+  independent review.

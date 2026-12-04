@@ -5,12 +5,19 @@ not simply another Twitch notification bot. Built from scratch, inspired by
 the in-universe newspaper bot pattern observed in a friend's server (no source
 code from that system is available or used).
 
-**Current status: Phase 0 skeleton** (Spec v0.2 + Addendum R2, approved;
-Product Owner authorized a NEW Discord bot application, Phases 0–1 only).
-Phase 0 is the repository, TypeScript tooling, Docker packaging, config
-loading, logging, SQLite with migration 001, GitHub Actions CI, and a bot
-that logs in to the test guild and answers `/status`. No dashboard, no
-EventSub, no recap yet — those are Phases 1–3.
+**Current status: Phase 1 complete, pending formal acceptance**
+(Spec v0.2 + Addendum R2, approved; Product Owner authorized a NEW
+Discord bot application, Phases 0–1 only). Phase 0 is the repository,
+TypeScript tooling, Docker packaging, config loading, logging, SQLite
+with migration 001, GitHub Actions CI, and a bot that logs in to the
+test guild and answers `/status`. Phase 1 adds the schedule domain,
+the persistent Components V2 dashboard with dashboard-edit dispatch,
+admin commands, and privacy/deletion with keyed-HMAC tombstones.
+Live acceptance ran Dec 3, 2026 (baseline `b936cff`) and is recorded
+in `test/acceptance.md` and `docs/phase-1-report.md`; formal
+acceptance and baseline tagging remain pending Rune's independent
+review. No EventSub, no recap yet — those are Phases 2–3, both
+unauthorized.
 
 ## Stack
 
