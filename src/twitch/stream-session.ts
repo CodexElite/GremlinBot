@@ -21,6 +21,17 @@ export function createSimulatedStreamSession(options: SessionOptions) {
     permitted,
   );
   const state = new TwitchStreamState({ ...options, helix });
+  let visibilityDirty = false;
+  const flushVisibility = () => {
+    if (!visibilityDirty || !permitted()) return;
+    try {
+      state.enqueueVisibilityEdit();
+      visibilityDirty = false;
+    } catch {
+      // Preserve the signal for the next poll. A failed insert must not
+      // prevent the transport from closing or supersede the prior edit.
+    }
+  };
   const eventSub = new EventSubClient({
     broadcasterId,
     access,
@@ -29,6 +40,12 @@ export function createSimulatedStreamSession(options: SessionOptions) {
     provider: options.eventSubProvider,
     reconcile: (signal) => state.reconcile(signal),
     notification: (raw, signal) => state.ingest(raw, signal),
+    onReadyChange() {
+      visibilityDirty = true;
+      flushVisibility();
+    },
+    onPoll: flushVisibility,
+    onActivePoll: (signal) => state.poll(signal),
   });
   return {
     eventSub,

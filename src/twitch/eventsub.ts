@@ -75,6 +75,9 @@ interface EventSubOptions {
   /** Slice 2 supplies Helix reconciliation. No notification passes a failed barrier. */
   reconcile(signal: AbortSignal): Promise<void>;
   notification(message: unknown, signal: AbortSignal): void | Promise<void>;
+  onReadyChange?(): void;
+  onPoll?(): void;
+  onActivePoll?(signal: AbortSignal): Promise<void>;
 }
 
 function reconnectEndpoint(value: string | null | undefined): string {
@@ -172,6 +175,7 @@ export class EventSubClient {
 
   /** Check welcome, keepalive and backoff deadlines and validate persistent credentials. */
   poll(): Promise<void> {
+    this.options.onPoll?.();
     // The watchdog never waits behind the work it must terminate.
     if (this.enabled) {
       if (!this.options.permitted()) {
@@ -211,6 +215,8 @@ export class EventSubClient {
         !this.options.permitted()
       ) {
         if (this.enabled) this.block();
+      } else if (this.connected && this.options.onActivePoll !== undefined) {
+        await this.wait(this.options.onActivePoll, this.current.deadline);
       }
     });
   }
@@ -368,6 +374,7 @@ export class EventSubClient {
     this.failures = 0;
     this.ready = true;
     this.stateValue = 'active';
+    this.options.onReadyChange?.();
   }
 
   private async handoff(session: Session): Promise<void> {
@@ -399,9 +406,11 @@ export class EventSubClient {
     const replacement = this.replacement;
     this.current = undefined;
     this.replacement = undefined;
+    const wasReady = this.ready;
     this.ready = false;
     current?.socket?.close();
     replacement?.socket?.close();
+    if (wasReady) this.options.onReadyChange?.();
   }
 
   private block(): void {

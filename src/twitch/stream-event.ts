@@ -4,7 +4,10 @@ const instant = z.iso.datetime().transform((value) => Date.parse(value));
 const metadata = z.object({
   message_type: z.literal('notification'),
   message_id: z.string().min(1).max(128),
-  message_timestamp: instant,
+  message_timestamp: z.iso.datetime().transform((value) => ({
+    ms: Date.parse(value),
+    subMs: Number((value.split('.')[1]?.slice(0, -1) ?? '').padEnd(9, '0').slice(3, 9)),
+  })),
   subscription_type: z.enum(['stream.online', 'stream.offline', 'channel.update']),
   subscription_version: z.string(),
 });
@@ -23,7 +26,7 @@ const channel = subject.extend({
   category_name: z.string().max(1000),
 });
 
-export type StreamEvent = { id: string; at: number } & (
+export type StreamEvent = { id: string; at: number; subMs: number } & (
   | { type: 'stream.online'; streamId: string; startedAt: number }
   | { type: 'stream.offline' }
   | { type: 'channel.update'; title: string; categoryId: string | null; categoryName: string }
@@ -45,7 +48,11 @@ export function readStreamEvent(raw: unknown, broadcasterId: string): StreamEven
   const eventSubject = subject.safeParse(payload.event);
   if (!eventSubject.success || eventSubject.data.broadcaster_user_id !== broadcasterId)
     return undefined;
-  const base = { id: header.message_id, at: header.message_timestamp };
+  const base = {
+    id: header.message_id,
+    at: header.message_timestamp.ms,
+    subMs: header.message_timestamp.subMs,
+  };
   switch (type) {
     case 'stream.online': {
       const event = online.safeParse(payload.event);

@@ -32,8 +32,8 @@ export interface HelixStream {
 /** Archive timing evidence. Slice 2 consumes no video link or recap metadata. */
 export interface HelixArchive {
   id: string;
-  startedAt: number;
-  endedAt: number;
+  createdAt: number;
+  durationMs: number;
   title: string;
 }
 
@@ -110,8 +110,8 @@ export class HelixClient {
       if (row.type !== 'archive' || row.stream_id === null || milliseconds === undefined) continue;
       resultRows.push({
         id: row.stream_id,
-        startedAt: row.created_at,
-        endedAt: row.created_at + milliseconds,
+        createdAt: row.created_at,
+        durationMs: milliseconds,
         title: row.title,
       });
     }

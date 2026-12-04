@@ -22,6 +22,7 @@ interface Category {
 interface Snapshot {
   live: HelixStream | null;
   observedAt: number;
+  requestedAt: number;
   archives: HelixArchive[];
 }
 interface StreamStateOptions {
@@ -35,11 +36,21 @@ interface StreamStateOptions {
   permitted(): boolean;
 }
 
+type OnlineEvent = Extract<StreamEvent, { type: 'stream.online' }>;
+const onlineRetryMs = 2_000;
+const onlineRetryWindow = 30_000;
+const archiveRetryMs = 30_000;
+const archiveLookback = 30 * 24 * 60 * 60_000;
+
 /** Single-broadcaster stream state. Only committed evidence can produce publication intent. */
 export class TwitchStreamState {
   // An unended row is historical evidence, not proof that a stream is still live.
   private liveId: string | null | undefined;
-  private observedAt: number | undefined;
+  private archiveFloor: number | undefined;
+  private archiveCandidates = new Map<string, HelixArchive | null>();
+  private nextArchiveCheck = Infinity;
+  private onlineRetry: { event: OnlineEvent; due: number; expires: number } | undefined;
+  private metadataOrder: { id: number; ms: number; subMs: number } | undefined;
   private revision = 0;
 
   constructor(private readonly options: StreamStateOptions) {}
@@ -89,16 +100,56 @@ export class TwitchStreamState {
   /** Buffering is owned by EventSub. Aborted or displaced observations cannot open its barrier. */
   async reconcile(signal: AbortSignal): Promise<void> {
     const revision = ++this.revision;
-    const lastReceipt = this.options.db
-      .prepare('SELECT max(received_at) FROM processed_events')
+    const now = this.options.clock.now();
+    const earliestKnownStart = this.options.db
+      .prepare('SELECT min(started_at) FROM streams WHERE started_at >= ? AND started_at <= ?')
       .pluck()
-      .get() as number | null;
-    const horizon = Math.max(this.observedAt ?? 0, lastReceipt ?? 0) || null;
+      .get(now - archiveLookback, now) as number | null;
+    const floor = this.archiveFloor ?? earliestKnownStart;
+    const horizon = floor === null ? null : Math.max(floor, now - archiveLookback);
     const snapshot = await this.observe(signal, horizon !== null || this.hasUnendedStream());
     if (!this.allowed(signal) || revision !== this.revision)
       throw new Error('Twitch reconciliation became stale');
-    this.apply(signal, undefined, () => this.applySnapshot(snapshot, horizon, 'recovered'));
-    this.observedAt = snapshot.observedAt;
+    const retry = this.onlineRetry;
+    const confirmed =
+      retry !== undefined &&
+      this.options.clock.now() < retry.expires &&
+      snapshot.live?.id === retry.event.streamId &&
+      snapshot.live.startedAt === retry.event.startedAt
+        ? retry.event
+        : undefined;
+    this.apply(signal, confirmed, () =>
+      this.applySnapshot(snapshot, horizon, confirmed === undefined ? 'recovered' : 'observed'),
+    );
+    if (confirmed !== undefined) this.onlineRetry = undefined;
+    // A bounded Get Videos batch cannot prove completeness. Live snapshots
+    // and unrelated receipts cannot close the archive window.
+    this.archiveFloor = floor ?? snapshot.requestedAt;
+    this.nextArchiveCheck = this.options.clock.now() + archiveRetryMs;
+  }
+
+  /** Retry a pending online delivery and periodically read bounded archive evidence. */
+  async poll(signal: AbortSignal): Promise<void> {
+    if (!this.allowed(signal)) return;
+    const now = this.options.clock.now();
+    const retry = this.onlineRetry;
+    if (retry !== undefined && now >= retry.expires) this.onlineRetry = undefined;
+    else if (retry !== undefined && now >= retry.due) {
+      retry.due = now + onlineRetryMs;
+      await this.ingestOnline(retry.event, signal, retry.expires);
+    }
+    if (this.allowed(signal) && this.options.clock.now() >= this.nextArchiveCheck) {
+      await this.reconcile(signal);
+    }
+  }
+
+  /** Readiness changes enqueue even when the durable stream row is unchanged. */
+  enqueueVisibilityEdit(): void {
+    const { db, outbox, guildId, clock } = this.options;
+    if (!this.options.permitted()) return;
+    db.transaction(() =>
+      outbox.enqueueDashboardEdit(guildId, 'twitch-session-visibility', clock.now()),
+    )();
   }
 
   /** Receive validated EventSub evidence. A malformed or foreign delivery cannot change state. */
@@ -120,50 +171,101 @@ export class TwitchStreamState {
           active.started_at !== null &&
           event.at >= active.started_at
         ) {
-          this.updateMetadata(active, event.title, event.categoryId, event.categoryName, event.at);
+          this.updateMetadata(
+            active,
+            event.title,
+            event.categoryId,
+            event.categoryName,
+            event.at,
+            event.subMs,
+          );
         }
         return this.liveId;
       });
       return;
     }
-    if (event.type === 'stream.online' && this.stream(event.streamId) !== undefined) {
-      this.apply(signal, event, () => this.liveId);
+    if (event.type === 'stream.online') {
+      const retry = this.onlineRetry;
+      if (retry?.event.streamId === event.streamId && this.options.clock.now() < retry.expires)
+        return;
+      await this.ingestOnline(event, signal);
       return;
     }
     const revision = ++this.revision;
-    const snapshot = await this.observe(
-      signal,
-      event.type === 'stream.offline' || this.hasUnendedStream(),
-    );
+    const snapshot = await this.observe(signal, true);
     if (!this.allowed(signal) || revision !== this.revision) return;
-    this.apply(signal, event, () => {
-      if (event.type === 'stream.online') {
-        // A late online notification alone cannot prove liveness or supply a title.
-        if (snapshot.live?.id !== event.streamId || snapshot.live.startedAt !== event.startedAt)
+    this.apply(signal, event, () => this.applySnapshot(snapshot, null, 'recovered'));
+  }
+
+  private async ingestOnline(
+    event: OnlineEvent,
+    signal: AbortSignal,
+    expires = Infinity,
+  ): Promise<void> {
+    const known = this.stream(event.streamId);
+    if (known?.started_at != null || known?.ended_at != null) {
+      this.apply(signal, event, () => this.liveId);
+      if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
+      return;
+    }
+    const revision = ++this.revision;
+    const snapshot = await this.observe(signal, this.hasUnendedStream());
+    if (!this.allowed(signal) || revision !== this.revision) return;
+    if (this.options.clock.now() >= expires) {
+      if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
+      return;
+    }
+    if (snapshot.live?.id !== event.streamId || snapshot.live.startedAt !== event.startedAt) {
+      const archive = this.archiveCandidates.get(event.streamId);
+      const endedAt = event.startedAt + (archive?.durationMs ?? 0);
+      if (
+        archive?.createdAt === event.startedAt &&
+        archive.createdAt >= snapshot.observedAt - archiveLookback &&
+        endedAt <= (snapshot.live?.startedAt ?? snapshot.observedAt)
+      ) {
+        this.apply(signal, event, () => {
+          this.options.db
+            .prepare(
+              'INSERT INTO streams (twitch_stream_id, started_at, ended_at, title, is_recovered) VALUES (?, ?, ?, ?, 1)',
+            )
+            .run(event.streamId, event.startedAt, endedAt, archive.title);
           return this.liveId;
-        return this.applySnapshot(snapshot, null, 'observed');
+        });
+        this.archiveCandidates.delete(event.streamId);
+        if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
+        return;
       }
-      // Offline notifications do not identify a stream. Helix identifies any
-      // surviving broadcast and archives establish closure, never the packet alone.
-      return this.applySnapshot(snapshot, null, 'recovered');
-    });
+      const now = this.options.clock.now();
+      const retry = this.onlineRetry;
+      if (
+        expires === Infinity &&
+        (retry === undefined || retry.expires <= now || event.startedAt > retry.event.startedAt)
+      ) {
+        this.onlineRetry = { event, due: now + onlineRetryMs, expires: now + onlineRetryWindow };
+      }
+      return;
+    }
+    this.apply(signal, event, () => this.applySnapshot(snapshot, null, 'observed'));
+    if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
   }
 
   private hasUnendedStream(): boolean {
     return (
-      this.options.db.prepare('SELECT 1 FROM streams WHERE ended_at IS NULL LIMIT 1').get() !==
-      undefined
+      this.options.db
+        .prepare('SELECT 1 FROM streams WHERE ended_at IS NULL AND started_at IS NOT NULL LIMIT 1')
+        .get() !== undefined
     );
   }
 
   private async observe(signal: AbortSignal, includeArchives: boolean): Promise<Snapshot> {
     if (!this.allowed(signal)) throw new Error('Twitch observation blocked');
+    const requestedAt = this.options.clock.now();
     const live = await this.options.helix.getStreams(signal);
     const observedAt = this.options.clock.now();
     if (live !== null && live.startedAt > observedAt) throw new Error('Invalid Helix start time');
     if (!this.allowed(signal)) throw new Error('Twitch observation invalidated');
     const archives = includeArchives ? await this.options.helix.getArchives(signal) : [];
-    return { live, observedAt, archives };
+    return { live, observedAt, requestedAt, archives };
   }
 
   private apply(
@@ -174,6 +276,8 @@ export class TwitchStreamState {
     if (!this.allowed(signal)) throw new Error('Twitch state write blocked');
     const { db, clock, outbox, guildId } = this.options;
     const now = clock.now();
+    const previousOrder = this.metadataOrder;
+    const previousArchives = new Map(this.archiveCandidates);
     const next = db.transaction(() => {
       if (event !== undefined) {
         const receipt = db
@@ -192,9 +296,17 @@ export class TwitchStreamState {
         outbox.enqueueDashboardEdit(guildId, 'twitch-stream-state', now);
       }
       return { applied: true as const, liveId };
-    })();
-    if (next.applied) {
-      this.liveId = next.liveId;
+    });
+    let committed: ReturnType<typeof next>;
+    try {
+      committed = next();
+    } catch (error) {
+      this.metadataOrder = previousOrder;
+      this.archiveCandidates = previousArchives;
+      throw error;
+    }
+    if (committed.applied) {
+      this.liveId = committed.liveId;
       this.revision += 1;
     }
   }
@@ -205,7 +317,7 @@ export class TwitchStreamState {
     source: 'observed' | 'recovered',
   ): string | null {
     const { db, clock } = this.options;
-    const { live, observedAt, archives } = snapshot;
+    const { live, observedAt, requestedAt, archives } = snapshot;
     const bound = live?.startedAt ?? observedAt;
     // Conflicting archive timings are not sufficient evidence to set an end.
     const evidence = new Map<string, HelixArchive | null>();
@@ -215,39 +327,93 @@ export class TwitchStreamState {
         archive.id,
         prev === null ||
           (prev !== undefined &&
-            (prev.startedAt !== archive.startedAt || prev.endedAt !== archive.endedAt))
+            (prev.createdAt !== archive.createdAt || prev.durationMs !== archive.durationMs))
           ? null
           : archive,
       );
     }
-    for (const archive of evidence.values()) {
-      if (archive === null || archive.id === live?.id || archive.endedAt > bound) continue;
-      const row = this.stream(archive.id);
-      if (row?.ended_at === null && (row.started_at === null || row.started_at < archive.endedAt)) {
-        db.prepare('UPDATE streams SET ended_at = ?, is_recovered = 1 WHERE id = ?').run(
-          archive.endedAt,
-          row.id,
+    if (horizon !== null) {
+      for (const [id, archive] of this.archiveCandidates) {
+        if (archive !== null && archive.createdAt < horizon) this.archiveCandidates.delete(id);
+      }
+    }
+    for (const [id, archive] of evidence) {
+      if (id === live?.id) continue;
+      if (archive === null) {
+        if (this.archiveCandidates.has(id)) this.archiveCandidates.set(id, null);
+        continue;
+      }
+      if (archive.createdAt > bound) continue;
+      const row = this.stream(id);
+      if (row === undefined && horizon !== null && archive.createdAt >= horizon) {
+        // Archive creation is useful for candidate discovery only. Do not
+        // persist an untimed row that the stream retention rule cannot age.
+        const prior = this.archiveCandidates.get(id);
+        this.archiveCandidates.set(
+          id,
+          prior === null ||
+            (prior !== undefined &&
+              (prior.createdAt !== archive.createdAt || prior.durationMs !== archive.durationMs))
+            ? null
+            : archive,
         );
-      } else if (row === undefined && horizon !== null && archive.startedAt >= horizon) {
-        db.prepare(
-          'INSERT INTO streams (twitch_stream_id, started_at, ended_at, title, is_recovered) VALUES (?, ?, ?, ?, 1)',
-        ).run(archive.id, archive.startedAt, archive.endedAt, archive.title);
+        if (this.archiveCandidates.size > 100) {
+          const first = this.archiveCandidates.keys().next();
+          if (!first.done) this.archiveCandidates.delete(first.value);
+        }
+      } else if (
+        row?.ended_at === null &&
+        row.started_at !== null &&
+        row.started_at === archive.createdAt
+      ) {
+        const end = row.started_at + archive.durationMs;
+        if (end <= bound)
+          db.prepare('UPDATE streams SET ended_at = ?, is_recovered = 1 WHERE id = ?').run(
+            end,
+            row.id,
+          );
       }
     }
     if (live === null) return null;
     const existing = this.stream(live.id);
-    if (existing !== undefined) {
-      if (existing.ended_at !== null || existing.started_at !== live.startedAt) return null;
-      this.updateMetadata(existing, live.title, live.categoryId, live.categoryName, observedAt);
+    if (
+      existing?.ended_at != null ||
+      (existing?.started_at != null && existing.started_at !== live.startedAt)
+    )
+      return null;
+    if (existing?.started_at != null) {
+      this.updateMetadata(
+        existing,
+        live.title,
+        live.categoryId,
+        live.categoryName,
+        requestedAt,
+        -1,
+      );
     } else {
-      const result = db
-        .prepare(
-          'INSERT INTO streams (twitch_stream_id, started_at, title, is_recovered) VALUES (?, ?, ?, ?)',
-        )
-        .run(live.id, live.startedAt, live.title, source === 'recovered' ? 1 : 0);
-      const streamId = Number(result.lastInsertRowid);
-      this.recordCategory(streamId, live.categoryId, live.categoryName, observedAt);
-      this.reserveAnnouncement(streamId, live.id, source === 'recovered', clock.now());
+      let streamId: number;
+      if (existing === undefined) {
+        const result = db
+          .prepare(
+            'INSERT INTO streams (twitch_stream_id, started_at, title, is_recovered) VALUES (?, ?, ?, ?)',
+          )
+          .run(live.id, live.startedAt, live.title, source === 'recovered' ? 1 : 0);
+        streamId = Number(result.lastInsertRowid);
+      } else {
+        streamId = existing.id;
+        db.prepare('UPDATE streams SET started_at = ?, title = ? WHERE id = ?').run(
+          live.startedAt,
+          live.title,
+          streamId,
+        );
+      }
+      this.recordCategory(streamId, live.categoryId, live.categoryName, requestedAt, -1);
+      this.reserveAnnouncement(
+        streamId,
+        live.id,
+        source === 'recovered' || existing !== undefined,
+        clock.now(),
+      );
     }
     return live.id;
   }
@@ -258,22 +424,38 @@ export class TwitchStreamState {
     categoryId: string | null,
     name: string,
     at: number,
+    subMs: number,
   ): void {
     const previous = this.category(row.id);
-    if (previous !== undefined && at <= previous.observed_at_utc) return;
+    if (previous !== undefined) {
+      const order = this.metadataOrder;
+      // Persistent observations only carry milliseconds. After restart the
+      // previous same-millisecond order is unknown, so preserve stored data.
+      const priorSubMs =
+        order?.id === row.id && order.ms === previous.observed_at_utc ? order.subMs : 999_999;
+      if (at < previous.observed_at_utc || (at === previous.observed_at_utc && subMs <= priorSubMs))
+        return;
+    }
     if (title !== row.title)
       this.options.db.prepare('UPDATE streams SET title = ? WHERE id = ?').run(title, row.id);
     // Record ordered observations even if the category did not change. This
     // persists the channel metadata watermark without a schema change.
-    this.recordCategory(row.id, categoryId, name, at);
+    this.recordCategory(row.id, categoryId, name, at, subMs);
   }
 
-  private recordCategory(id: number, categoryId: string | null, name: string, at: number): void {
+  private recordCategory(
+    id: number,
+    categoryId: string | null,
+    name: string,
+    at: number,
+    subMs: number,
+  ): void {
     this.options.db
       .prepare(
         'INSERT INTO stream_category_history (stream_id, category_id, category_name, observed_at_utc) VALUES (?, ?, ?, ?)',
       )
       .run(id, categoryId, name, at);
+    this.metadataOrder = { id, ms: at, subMs };
   }
 
   private reserveAnnouncement(

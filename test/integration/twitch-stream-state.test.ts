@@ -309,8 +309,14 @@ describe('Slice 2 simulated Helix reconciliation', () => {
         archive('old-unrelated', epoch - 600_000),
       ],
     });
-    await f.createState().reconcile(signal());
+    const restarted = f.createState();
+    await restarted.reconcile(signal());
     expect(f.stream('stream-1')).toMatchObject({ ended_at: oldStart + 100_000, is_recovered: 1 });
+    expect(f.stream('fully-missed')).toBeUndefined();
+    await restarted.ingest(
+      online('corroborates-archive', 'fully-missed', epoch + 10_000, epoch + 10_000),
+      signal(),
+    );
     expect(f.stream('fully-missed')).toMatchObject({
       started_at: epoch + 10_000,
       ended_at: epoch + 55_000,
@@ -321,14 +327,154 @@ describe('Slice 2 simulated Helix reconciliation', () => {
     expect(f.announcements()).toHaveLength(1);
   });
 
-  it('discards a stale online packet when Helix reports the broadcaster offline', async () => {
+  it('keeps an unconfirmed online delivery unconsumed without inventing liveness', async () => {
     const f = fixture();
     f.provider.getStreams.mockResolvedValue({ data: [] });
     await f.state.ingest(offline('end-first'), signal());
     await f.state.ingest(online('old-start', 'stream-1'), signal());
-    expect(f.count('processed_events')).toBe(2);
+    expect(f.count('processed_events')).toBe(1);
     expect(f.count('streams')).toBe(0);
     expect(f.announcements()).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'retries lagging Helix evidence without disconnect (mismatch=%s)',
+    async (mismatch) => {
+      const f = fixture();
+      f.provider.getStreams
+        .mockResolvedValueOnce(mismatch ? live('other-fixture') : { data: [] })
+        .mockResolvedValueOnce(live());
+      const first = online('online-a', 'stream-1');
+      await f.state.ingest(first, signal());
+      await f.state.ingest(first, signal());
+      await f.state.ingest(online('online-b', 'stream-1'), signal());
+      expect(f.count('processed_events')).toBe(0);
+      expect(f.announcements()).toEqual([]);
+      expect(f.provider.getStreams).toHaveBeenCalledOnce();
+      f.clock.now.mockReturnValue(epoch + 2_000);
+      await f.state.poll(signal());
+      await f.state.ingest(first, signal());
+      await f.state.ingest(online('online-b', 'stream-1'), signal());
+      expect(f.count('processed_events')).toBe(2);
+      expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 0 });
+      expect(f.announcements()).toHaveLength(1);
+      expect(f.provider.getStreams).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('expires online retry work without consuming the delivery', async () => {
+    const f = fixture();
+    f.provider.getStreams.mockResolvedValueOnce({ data: [] });
+    await f.state.ingest(online('unconfirmed', 'stream-1'), signal());
+    f.clock.now.mockReturnValue(epoch + 30_000);
+    await f.state.poll(signal());
+    expect(f.provider.getStreams).toHaveBeenCalledOnce();
+    expect(f.count('processed_events')).toBe(0);
+    expect(f.announcements()).toEqual([]);
+  });
+
+  it('rejects a conflicting archive creation time and closes only with agreeing start evidence', async () => {
+    const f = fixture();
+    f.provider.getStreams.mockResolvedValueOnce(live()).mockResolvedValue({ data: [] });
+    await f.state.ingest(online('observed-start', 'stream-1'), signal());
+    f.provider.getVideos.mockResolvedValueOnce({ data: [archive('stream-1', oldStart + 500)] });
+    await f.state.ingest(offline('unconfirmed-end'), signal());
+    expect(f.stream('stream-1')).toMatchObject({
+      started_at: oldStart,
+      ended_at: null,
+      is_recovered: 0,
+    });
+    expect(f.state.readLive()).toBeNull();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [archive('stream-1', oldStart)] });
+    await f.state.reconcile(signal());
+    expect(f.stream('stream-1')).toMatchObject({
+      started_at: oldStart,
+      ended_at: oldStart + 100_000,
+      is_recovered: 1,
+    });
+  });
+
+  it('retains the archive floor across empty batches and unrelated receipts', async () => {
+    const f = fixture();
+    f.provider.getStreams.mockResolvedValue({ data: [] });
+    await f.state.reconcile(signal());
+    f.clock.now.mockReturnValue(epoch + 31_000);
+    await f.state.reconcile(signal());
+    await f.state.ingest(
+      update('unrelated-while-offline', 'Offline title', epoch + 30_000),
+      signal(),
+    );
+    f.clock.now.mockReturnValue(epoch + 61_000);
+    f.provider.getVideos.mockResolvedValue({
+      data: [archive('delayed', epoch + 5_000), archive('predates-floor', epoch - 1)],
+    });
+    await f.state.poll(signal());
+    expect(f.stream('delayed')).toBeUndefined();
+    f.clock.now.mockReturnValue(epoch + 110_000);
+    await f.state.ingest(
+      online('delayed-corroborated', 'delayed', epoch + 5_000, epoch + 5_000),
+      signal(),
+    );
+    await f.state.ingest(online('unrelated-old', 'predates-floor', epoch - 1, epoch), signal());
+    expect(f.stream('delayed')).toMatchObject({
+      started_at: epoch + 5_000,
+      ended_at: epoch + 105_000,
+      is_recovered: 1,
+    });
+    expect(f.stream('predates-floor')).toBeUndefined();
+    expect(f.announcements()).toEqual([]);
+    await f.state.reconcile(signal());
+    expect(f.count('streams')).toBe(1);
+  });
+
+  it('does not reconstruct a lost empty-snapshot floor from unrelated receipts after restart', async () => {
+    const f = fixture();
+    f.provider.getStreams.mockResolvedValue({ data: [] });
+    await f.state.reconcile(signal());
+    f.clock.now.mockReturnValue(epoch + 5000);
+    await f.state.ingest(update('unrelated-receipt', 'Offline title', epoch + 4000), signal());
+    await f.createState().reconcile(signal());
+    expect(f.provider.getVideos).not.toHaveBeenCalled();
+    expect(f.count('streams')).toBe(0);
+  });
+
+  it('orders same-millisecond channel updates at nanosecond precision without changing stored units', async () => {
+    const f = fixture();
+    f.provider.getStreams.mockResolvedValue(live());
+    await f.state.ingest(online('start-sub-ms', 'stream-1'), signal());
+    f.clock.now.mockReturnValue(epoch + 2_000);
+    const updateAt = (id: string, title: string, fraction: string) => {
+      const received = update(id, title, epoch + 1000);
+      received.metadata.message_timestamp = iso(epoch + 1000).replace('.000Z', fraction);
+      return received;
+    };
+    await f.state.ingest(updateAt('early-sub-ms', 'First', '.000100000Z'), signal());
+    await f.state.ingest(updateAt('later-sub-ms', 'Second', '.000900000Z'), signal());
+    await f.state.ingest(updateAt('old-sub-ms', 'Stale', '.000500000Z'), signal());
+    expect(f.state.readLive()?.title).toBe('Second');
+    expect(
+      f.db.prepare('SELECT max(observed_at_utc) FROM stream_category_history').pluck().get(),
+    ).toBe(epoch + 1000);
+    expect(f.count('processed_events')).toBe(4);
+  });
+
+  it('preserves the stored metadata when prior sub-millisecond order is unknown after restart', async () => {
+    const f = fixture();
+    f.provider.getStreams.mockResolvedValue(live());
+    await f.state.ingest(online('start-restart-order', 'stream-1'), signal());
+    f.clock.now.mockReturnValue(epoch + 1000);
+    const committed = update('before-restart', 'Stored title', epoch + 1000);
+    committed.metadata.message_timestamp = iso(epoch + 1000).replace('.000Z', '.000500000Z');
+    await f.state.ingest(committed, signal());
+    const restarted = f.createState();
+    await restarted.reconcile(signal());
+    const ambiguous = update('after-restart', 'Ambiguous title', epoch + 1000);
+    ambiguous.metadata.message_timestamp = iso(epoch + 1000).replace('.000Z', '.000900000Z');
+    await restarted.ingest(ambiguous, signal());
+    expect(restarted.readLive()?.title).toBe('Stored title');
+    f.clock.now.mockReturnValue(epoch + 2000);
+    await restarted.ingest(update('later-ms', 'Newer title', epoch + 2000), signal());
+    expect(restarted.readLive()?.title).toBe('Newer title');
   });
 
   it('lets a new reconciliation proceed when an old session aborts a stalled lookup', async () => {
@@ -457,13 +603,14 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   const barrier = initial.message(welcome('session-1'));
   await startup.entered;
   f.clock.now.mockReturnValue(epoch + 2000);
-  const queued = initial.message(update('queued', 'Latest title', epoch + 2000));
+  const queued = initial.message(update('queued', 'Latest title', epoch + 1500));
   expect(session.readLive()).toBeNull();
   expect(f.count('streams')).toBe(0);
   expect(f.count('processed_events')).toBe(0);
   startup.release(live());
   await Promise.all([barrier, queued]);
   expect(f.count('processed_events')).toBe(1);
+  expect(session.readLive()?.title).toBe('Latest title');
   // Apply a later metadata event before dispatch. Only one pending edit exists.
   f.clock.now.mockReturnValue(epoch + 3000);
   await initial.message(update('newest', 'Final title', epoch + 3000));
@@ -487,6 +634,10 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   f.provider.getStreams.mockImplementationOnce(() => recovered.work());
   await initial.close();
   expect(session.readLive()).toBeNull();
+  expect(f.outbox.getPendingDashboardEdit()).toBeDefined();
+  await dispatcher.poll();
+  expect(fake.callsOf('edit')).toHaveLength(2);
+  expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).not.toContain('LIVE NOW');
   f.clock.now.mockReturnValue(epoch + 5000);
   await session.eventSub.poll();
   const newest = sockets[1]!;
@@ -495,16 +646,20 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   expect(session.readLive()).toBeNull();
   recovered.release(live('stream-1', oldStart, 'Final title'));
   await reconnect;
+  expect(f.outbox.getPendingDashboardEdit()).toBeDefined();
+  await dispatcher.poll();
+  expect(fake.callsOf('edit')).toHaveLength(3);
+  expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).toContain('Final title');
   // Archive lookup and readback use provider/Discord-shaped fixtures.
   f.clock.now.mockReturnValue(epoch + 6000);
   await dispatcher.tick();
-  expect(fake.callsOf('edit')).toHaveLength(1);
+  expect(fake.callsOf('edit')).toHaveLength(3);
   f.provider.getStreams.mockResolvedValueOnce({ data: [] });
   f.provider.getVideos.mockResolvedValueOnce({ data: [archive('stream-1', oldStart)] });
   await newest.message(offline('final-offline', epoch + 6000));
   await dispatcher.poll();
   expect(session.readLive()).toBeNull();
-  expect(fake.callsOf('edit')).toHaveLength(2);
+  expect(fake.callsOf('edit')).toHaveLength(4);
   expect(JSON.stringify(fake.messagesIn(FIXTURES.channelId))).not.toContain('LIVE NOW');
   expect(ds.get(FIXTURES.guildId)?.message_id).toBe(messageId);
   expect(f.announcements()).toHaveLength(1);
@@ -516,5 +671,46 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
     '1',
     '2',
   ]);
+  await session.eventSub.stop();
+});
+
+it('uses the active EventSub poll to retry lag without reconnecting or duplicating publication', async () => {
+  const f = fixture();
+  f.provider.getStreams
+    .mockResolvedValueOnce({ data: [] })
+    .mockResolvedValueOnce({ data: [] })
+    .mockResolvedValueOnce(live());
+  type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
+  let handlers!: Handlers;
+  const eventSubProvider = {
+    simulated: true as const,
+    open: vi.fn((_url: string, callbacks: Handlers) => {
+      handlers = callbacks;
+      return { close: vi.fn() };
+    }),
+    subscribe: vi.fn<SimulatedEventSubProvider['subscribe']>().mockResolvedValue(undefined),
+  };
+  const session = createSimulatedStreamSession({
+    ...f,
+    broadcasterId: broadcaster,
+    eventSubProvider,
+    helixProvider: f.provider,
+  });
+  await session.eventSub.start();
+  await handlers.message({
+    metadata: { message_type: 'session_welcome', message_id: 'lag-session' },
+    payload: { session: { id: 'lag-session', keepalive_timeout_seconds: 30 } },
+  });
+  const packet = online('lagged-online', 'stream-1');
+  await handlers.message(packet);
+  await handlers.message(packet);
+  expect(f.count('processed_events')).toBe(0);
+  expect(f.announcements()).toHaveLength(0);
+  f.clock.now.mockReturnValue(epoch + 2000);
+  await session.eventSub.poll();
+  expect(session.readLive()?.title).toBe('Fixture broadcast');
+  expect(f.count('processed_events')).toBe(1);
+  expect(f.announcements()).toHaveLength(1);
+  expect(eventSubProvider.open).toHaveBeenCalledOnce();
   await session.eventSub.stop();
 });
