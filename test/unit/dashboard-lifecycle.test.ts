@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { LockLostError, NotAuthorizedError } from '../../src/core/errors.js';
@@ -33,7 +33,7 @@ const BOT_ID = '999999999999999999';
 // Monday Dec 7 2026, noon EST.
 const NOW = Date.UTC(2026, 11, 7, 17, 0);
 
-function buildHarness(opts: { channelConfigured?: boolean } = {}) {
+function buildHarness(opts: { channelConfigured?: boolean; twitchProjection?: boolean } = {}) {
   const db = createTestDb();
   const audit = new AuditRepository(db);
   const settings = new SettingsService(db, new SettingsRepository(db), audit, testLogger);
@@ -60,6 +60,7 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     audit,
     settings,
     schedule,
+    ...(opts.twitchProjection ? { live: () => null } : {}),
     gateway,
     lock,
     clock: { now: () => NOW },
@@ -944,3 +945,44 @@ describe('dashboard lifecycle — tombstone publish gate (Slice 5, P1-24/F-5)', 
     expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
   });
 });
+
+it.each(['edit', 'no-op', 'created'] as const)(
+  'returns diagnostics from the render used for %s',
+  async (action) => {
+    const { lifecycle, gateway, db, owner } = buildHarness({ twitchProjection: true });
+    const repository = new SettingsRepository(db);
+    if (action !== 'created') await lifecycle.ensureDashboard();
+    if (action === 'edit') repository.upsert('twitch_channel_url', 'invalid-link', owner.id);
+    const updateSettings = () => {
+      if (action !== 'edit') repository.upsert('twitch_channel_url', 'invalid-link', owner.id);
+      else repository.upsert('twitch_channel_url', 'https://www.twitch.tv/fixture', owner.id);
+    };
+    if (action === 'created') {
+      const search = gateway.searchChannel.bind(gateway);
+      vi.spyOn(gateway, 'searchChannel').mockImplementationOnce(async (...args) => {
+        const result = await search(...args);
+        updateSettings();
+        return result;
+      });
+    } else {
+      const fetch = gateway.fetchMessage.bind(gateway);
+      vi.spyOn(gateway, 'fetchMessage').mockImplementationOnce(async (...args) => {
+        const message = await fetch(...args);
+        updateSettings();
+        return message;
+      });
+    }
+    const result = await lifecycle.refresh(owner);
+    expect(result).toMatchObject({
+      outcome: 'delivered',
+      action: action === 'edit' ? 'edited' : action,
+    });
+    if (action === 'edit') {
+      expect(result.diagnostics).toBeUndefined();
+      expect(gateway.callsOf('edit')).toHaveLength(1);
+    } else {
+      expect(result.diagnostics).toEqual([{ field: 'twitchUrl', reason: 'invalid-url' }]);
+      expect(gateway.callsOf('edit')).toHaveLength(0);
+    }
+  },
+);

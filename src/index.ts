@@ -215,6 +215,7 @@ async function main(): Promise<void> {
         unfinished: tombstoneStore.countUnfinished(),
         unverifiable: tombstoneStore.listUnverifiable().length,
         restorePending: tombstoneStore.restoreMarkerPresent(),
+        twitchHistoryDegraded: tombstoneStore.privacyBoundary === null,
         degraded: tombstoneStore.isDegraded(),
       },
     });

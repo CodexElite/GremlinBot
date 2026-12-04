@@ -66,10 +66,12 @@ export function liveNowBlock(
   title: string,
   category: string | null,
   startedAtUtcMs: number,
+  recovered = false,
 ): TextDisplayBuilder {
   const started = `<t:${Math.floor(startedAtUtcMs / 1000)}:R>`;
   const categoryLine = category === null ? '' : ` · ${category}`;
-  return textDisplay(`**LIVE NOW — ${title}**${categoryLine}\nStarted ${started}`);
+  const timing = recovered ? 'Start reported by Twitch' : 'Started';
+  return textDisplay(`**LIVE NOW — ${title}**${categoryLine}\n${timing} ${started}`);
 }
 
 /** Reserved support / countdown slot. Rendered only when the setting

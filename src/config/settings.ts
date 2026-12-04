@@ -206,6 +206,12 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
   },
   {
+    key: 'late_announce_enabled',
+    policy: 'owner-only',
+    description: 'Allow a labeled late announcement for a recovered stream (default true)',
+    sensitive: false,
+  },
+  {
     key: 'recap_enabled',
     policy: 'moderator',
     description: 'Whether post-stream recaps post',
@@ -226,6 +232,7 @@ export const REQUIRED_OWNER_ONLY_KEYS = [
   'twitch_credentials_managed',
   'instance_control_enabled',
   'guild_purge_enabled',
+  'late_announce_enabled',
 ] as const;
 
 /** Startup validation — fail closed. Throws on duplicate keys, missing policy,
