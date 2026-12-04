@@ -85,6 +85,8 @@ describe('pruneRetention', () => {
       auditPruned: 1,
       processedEventsPruned: 1,
       streamsPruned: 1,
+      deliveredJobsPruned: 0,
+      publicationsPruned: 0,
       auditRetentionDays: 90,
       auditRetentionInvalid: false,
     });
@@ -142,4 +144,36 @@ describe('pruneRetention', () => {
     });
     expect(report.streamsPruned).toBe(1);
   });
+});
+
+it('expires delivered jobs and publications strictly after 90 days and preserves unresolved evidence', () => {
+  const h = buildHarness();
+  const old = NOW - 90 * DAY - 1;
+  const cut = NOW - 90 * DAY;
+  const addJob = h.db.prepare(
+    "INSERT INTO outbox_jobs(idempotency_key, kind, payload, state, created_at, updated_at) VALUES (?, 'announce', '{}', ?, ?, ?)",
+  );
+  const addPub = h.db.prepare(
+    "INSERT INTO publications(type, channel_id, idempotency_key, published_at) VALUES ('announcement', ?, ?, ?)",
+  );
+  addPub.run(FIXTURES.channelId, 'old', old);
+  addPub.run(FIXTURES.channelId, 'edge', cut);
+  addPub.run(FIXTURES.channelId, 'unsettled', old);
+  const stream = h.db
+    .prepare("INSERT INTO streams(twitch_stream_id, started_at) VALUES ('protected', ?)")
+    .run(NOW - 400 * DAY);
+  h.db
+    .prepare("UPDATE publications SET stream_id = ? WHERE idempotency_key = 'unsettled'")
+    .run(stream.lastInsertRowid);
+  addJob.run('old', 'delivered', old, NOW); // later scrub does not reset delivery age
+  addJob.run('edge', 'delivered', cut, cut);
+  addJob.run('unsettled', 'needs_review', old, old);
+  const report = pruneRetention({ ...h, logger: testLogger, clock: { now: () => NOW } });
+  expect(report).toMatchObject({ deliveredJobsPruned: 1, publicationsPruned: 1, streamsPruned: 0 });
+  expect(
+    h.db.prepare('SELECT idempotency_key FROM publications ORDER BY id').pluck().all(),
+  ).toEqual(['edge', 'unsettled']);
+  expect(h.db.prepare('SELECT idempotency_key FROM outbox_jobs ORDER BY id').pluck().all()).toEqual(
+    ['edge', 'unsettled'],
+  );
 });

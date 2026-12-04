@@ -229,6 +229,17 @@ export const OWNER_COMMAND = new SlashCommandBuilder()
       ),
   );
 
+export const ANNOUNCE_COMMAND = new SlashCommandBuilder()
+  .setName('announce')
+  .setDescription('Queue a manual announcement without pings');
+ANNOUNCE_COMMAND.addStringOption((option) =>
+  option
+    .setName('message')
+    .setDescription('Announcement text')
+    .setRequired(true)
+    .setMaxLength(2000),
+);
+
 /** All admin command definitions, for guild-scoped registration. */
 export const ADMIN_COMMANDS: (SlashCommandBuilder | SlashCommandSubcommandsOnlyBuilder)[] = [
   SCHEDULE_COMMAND,
@@ -236,6 +247,7 @@ export const ADMIN_COMMANDS: (SlashCommandBuilder | SlashCommandSubcommandsOnlyB
   CONFIG_COMMAND,
   PRIVACY_COMMAND,
   OWNER_COMMAND,
+  ANNOUNCE_COMMAND,
 ];
 
 /** Command names the admin router handles. */
@@ -245,4 +257,5 @@ export const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set([
   'config',
   'privacy',
   'owner',
+  'announce',
 ]);

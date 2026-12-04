@@ -7,12 +7,11 @@ import type { AuditRepository } from '../../db/repositories/audit-repository.js'
 /**
  * Retention pruning (Phase 1, Slice 5; Spec §7, plan P1-14).
  *
- * Three windows, one job: the audit log at the owner-configurable
+ * One maintenance job applies the configured retention windows to the audit log at the owner-configurable
  * `audit_retention_days` (default 90, clamped 30–365 — an invalid
  * stored value falls back to 90 with a warning, never to a
  * fail-open zero), `processed_events` at 30 days, stream records
- * at 12 months. No stream rows exist in Phase 1, but the prune is
- * written now so Phase 2/3 only add rows, not a new job — the
+ * at 12 months and delivered jobs/publications at 90 days. The
  * streams delete cascades to category history and viewer samples
  * through the schema's `ON DELETE CASCADE`, so no child cleanup is
  * needed. The job runs daily as a non-critical scheduler job: a
@@ -31,12 +30,15 @@ export const MIN_AUDIT_RETENTION_DAYS = 30;
 export const MAX_AUDIT_RETENTION_DAYS = 365;
 export const PROCESSED_EVENTS_RETENTION_DAYS = 30;
 export const STREAM_RETENTION_MONTHS = 12;
+export const DELIVERY_RETENTION_DAYS = 90;
 
 /** What one pruning run removed, per table, plus the audit window it used. */
 export interface RetentionReport {
   auditPruned: number;
   processedEventsPruned: number;
   streamsPruned: number;
+  deliveredJobsPruned: number;
+  publicationsPruned: number;
   auditRetentionDays: number;
   auditRetentionInvalid: boolean;
 }
@@ -72,10 +74,8 @@ export interface RetentionDeps {
 }
 
 /**
- * Prune expired rows. Each table is its own delete (no cross-table
- * transaction — the tables are independent, and a failure on one
- * must not roll back the others; the job reports per-table counts
- * and logs the failure). Returns the counts.
+ * Prune expired rows. Delivered jobs and publications expire together;
+ * outstanding work retains the evidence it needs.
  */
 export function pruneRetention(deps: RetentionDeps): RetentionReport {
   const now = deps.clock.now();
@@ -92,7 +92,12 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
   // 12 calendar months back, not 365 days: a stream from Feb 29
   // ages out on Feb 28 the next year, not Mar 1.
   const streamDate = new Date(now);
+  const day = streamDate.getUTCDate();
+  streamDate.setUTCDate(1);
   streamDate.setUTCMonth(streamDate.getUTCMonth() - STREAM_RETENTION_MONTHS);
+  const lastDay = new Date(streamDate);
+  lastDay.setUTCMonth(lastDay.getUTCMonth() + 1, 0);
+  streamDate.setUTCDate(Math.min(day, lastDay.getUTCDate()));
   const streamCutoff = streamDate.getTime();
 
   const auditPruned = deps.audit.pruneOlderThan(auditCutoff);
@@ -100,11 +105,48 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
     .prepare('DELETE FROM processed_events WHERE received_at < ?')
     .run(processedCutoff).changes;
   const streamsPruned = deps.db
-    .prepare('DELETE FROM streams WHERE COALESCE(ended_at, started_at) < ?')
+    .prepare(
+      `DELETE FROM streams WHERE COALESCE(ended_at, started_at) < ?
+      AND NOT EXISTS (
+        SELECT 1 FROM publications p JOIN outbox_jobs j ON j.idempotency_key = p.idempotency_key
+        WHERE p.stream_id = streams.id AND j.state IN ('pending', 'dispatching', 'needs_review')
+      )`,
+    )
     .run(streamCutoff).changes;
-  if (auditPruned > 0 || processedEventsPruned > 0 || streamsPruned > 0) {
+  const cutoff = now - DELIVERY_RETENTION_DAYS * dayMs;
+  const { deliveredJobsPruned, publicationsPruned } = deps.db.transaction(() => {
+    const deliveredJobsPruned = deps.db
+      .prepare(
+        `DELETE FROM outbox_jobs
+      WHERE state = 'delivered' AND coalesce(
+        (SELECT published_at FROM publications p WHERE p.idempotency_key = outbox_jobs.idempotency_key),
+        updated_at
+      ) < ?`,
+      )
+      .run(cutoff).changes;
+    const publicationsPruned = deps.db
+      .prepare(
+        `DELETE FROM publications
+      WHERE published_at < ? AND NOT EXISTS (
+        SELECT 1 FROM outbox_jobs j WHERE j.idempotency_key = publications.idempotency_key
+      )`,
+      )
+      .run(cutoff).changes;
+    return { deliveredJobsPruned, publicationsPruned };
+  })();
+  if (
+    auditPruned + processedEventsPruned + streamsPruned + deliveredJobsPruned + publicationsPruned >
+    0
+  ) {
     deps.logger.info(
-      { auditPruned, processedEventsPruned, streamsPruned, auditRetentionDays: days },
+      {
+        auditPruned,
+        processedEventsPruned,
+        streamsPruned,
+        deliveredJobsPruned,
+        publicationsPruned,
+        auditRetentionDays: days,
+      },
       'retention pruning removed expired rows',
     );
   }
@@ -112,6 +154,8 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
     auditPruned,
     processedEventsPruned,
     streamsPruned,
+    deliveredJobsPruned,
+    publicationsPruned,
     auditRetentionDays: days,
     auditRetentionInvalid: invalid,
   };
