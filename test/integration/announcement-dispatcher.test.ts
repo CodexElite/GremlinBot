@@ -543,3 +543,33 @@ it.each([
     ).toContain(state === 'dead' ? 'abandon' : 'abandon-refused-unresolved');
   },
 );
+
+it.each([false, true, undefined, 'false'] as const)(
+  'preserves only explicit no-send evidence when parking an invalid dispatching reservation (%j)',
+  async (sendStarted) => {
+    const f = fixture();
+    f.db
+      .prepare("UPDATE outbox_jobs SET state = 'dispatching', attempts = 1, payload = ?")
+      .run(JSON.stringify({ sendStarted }));
+    const worker = f.makeDispatcher();
+    await worker.poll(f.signal);
+    expect(f.job()).toMatchObject({ state: 'needs_review', attempts: 1 });
+    const parked = JSON.parse(f.job()!.payload);
+    expect(parked.parkedReason).toBe('invalid-reservation');
+    expect(parked.sendStarted).toBe(sendStarted === false ? false : undefined);
+    expect(new OutboxRepository(f.db).countUnresolvedAnnouncementSends()).toBe(
+      sendStarted === false ? 0 : 1,
+    );
+
+    const actor = {
+      userId: FIXTURES.ownerId,
+      guildOwnerId: FIXTURES.ownerId,
+      memberPresent: true,
+      roleIds: [],
+    };
+    await worker.disposition(actor, f.id, 'abandon', f.signal);
+    expect(f.job()?.state).toBe(sendStarted === false ? 'dead' : 'needs_review');
+    expect(f.gateway.send).not.toHaveBeenCalled();
+    expect(f.gateway.history).not.toHaveBeenCalled();
+  },
+);

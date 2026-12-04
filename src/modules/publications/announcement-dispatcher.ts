@@ -449,7 +449,9 @@ export class AnnouncementDispatcher {
         'needs_review',
         JSON.stringify({
           ...payload,
-          ...(job.state === 'pending' ? { sendStarted: false } : {}),
+          ...(job.state === 'pending' || provenUnsent.safeParse(readPayload(job)).success
+            ? { sendStarted: false }
+            : {}),
           parkedReason: reason,
         }),
       );
