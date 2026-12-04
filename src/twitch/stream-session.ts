@@ -5,11 +5,14 @@ import { TwitchStreamState } from './stream-state.js';
 
 type StateOptions = Omit<
   ConstructorParameters<typeof TwitchStreamState>[0],
-  'helix' | 'privacyGeneration'
+  'helix' | 'privacyGeneration' | 'privacyBoundary' | 'scrubProviderText'
 >;
 
 interface SessionOptions extends StateOptions {
-  tombstones: Pick<TombstoneStore, 'privacyGeneration' | 'canPublish'>;
+  tombstones: Pick<
+    TombstoneStore,
+    'privacyGeneration' | 'privacyBoundary' | 'scrubProviderText' | 'canPublish'
+  >;
   broadcasterId: string;
   eventSubProvider: SimulatedEventSubProvider;
   helixProvider: SimulatedHelixProvider;
@@ -27,7 +30,14 @@ export function createSimulatedStreamSession(options: SessionOptions) {
     (signal) => access('periodic', signal),
     permitted,
   );
-  const state = new TwitchStreamState({ ...options, helix, permitted, privacyGeneration });
+  const state = new TwitchStreamState({
+    ...options,
+    helix,
+    permitted,
+    privacyGeneration,
+    privacyBoundary: () => tombstones.privacyBoundary,
+    scrubProviderText: (value) => tombstones.scrubProviderText(value),
+  });
   let visibilityDirty = false;
   const flushVisibility = () => {
     if (!visibilityDirty || !permitted()) return;

@@ -213,11 +213,11 @@ export class EventSubClient {
         (this.replacement !== undefined && now >= this.replacement.deadline)
       ) {
         this.backoff();
+      } else if (!this.ready) {
+        // The fresh subscription path owns access validation until readiness.
+        return;
       } else if (
-        (await this.wait(
-          (signal) => this.options.access('periodic', signal),
-          this.current?.deadline,
-        )) === undefined ||
+        (await this.wait((signal) => this.options.access('periodic', signal))) === undefined ||
         !this.sessionPermitted(this.current)
       ) {
         if (this.enabled) this.block();
@@ -349,7 +349,7 @@ export class EventSubClient {
     if (type === 'notification') {
       this.background?.controller.abort();
       this.background = undefined;
-      await this.wait(async (signal) => this.options.notification(raw, signal), session.deadline);
+      await this.wait(async (signal) => this.options.notification(raw, signal));
     }
     if (
       type === 'session_reconnect' &&
@@ -359,10 +359,7 @@ export class EventSubClient {
       const {
         payload: { session: data },
       } = sessionMessage.parse(raw);
-      const token = await this.wait(
-        (signal) => this.options.access('reconnect', signal),
-        this.current?.deadline,
-      );
+      const token = await this.wait((signal) => this.options.access('reconnect', signal));
       if (!this.enabled || session !== this.current) return;
       if (token === undefined || !this.sessionPermitted(session)) {
         this.block();
@@ -437,7 +434,7 @@ export class EventSubClient {
   private async handoff(session: Session): Promise<void> {
     const userToken = await this.wait(
       (signal) => this.options.access('periodic', signal),
-      this.current?.deadline,
+      session.deadline,
     );
     if (!this.enabled || this.replacement !== session) return;
     if (!this.sessionPermitted(session) || userToken === undefined) {

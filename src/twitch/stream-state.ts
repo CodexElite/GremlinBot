@@ -36,6 +36,8 @@ interface StreamStateOptions {
   /** Same publisher/restore/purge gate used by the simulated composition. */
   permitted(): boolean;
   privacyGeneration(): number;
+  privacyBoundary(): number;
+  scrubProviderText(value: string): string;
 }
 
 type OnlineEvent = Extract<StreamEvent, { type: 'stream.online' }>;
@@ -57,10 +59,12 @@ export class TwitchStreamState {
   private revision = 0;
 
   private generation: number;
-  private privacyFloor = -Infinity;
+  private privacyFloor: number;
 
   constructor(private readonly options: StreamStateOptions) {
     this.generation = options.privacyGeneration();
+    this.privacyFloor = options.privacyBoundary();
+    if (this.privacyFloor !== -Infinity) this.archiveFloor = this.privacyFloor;
   }
 
   private syncPrivacy(): void {
@@ -72,7 +76,7 @@ export class TwitchStreamState {
     this.onlineRetry = undefined;
     this.metadataOrder = undefined;
     this.archiveCandidates.clear();
-    this.privacyFloor = this.options.clock.now();
+    this.privacyFloor = this.options.privacyBoundary();
     this.archiveFloor = this.privacyFloor;
     this.nextArchiveCheck = Infinity;
   }
@@ -88,8 +92,8 @@ export class TwitchStreamState {
     const row = this.stream(id);
     if (row === undefined || row.started_at === null || row.ended_at !== null) return null;
     return {
-      title: row.title || 'Twitch stream',
-      category: this.category(row.id)?.category_name || null,
+      title: row.title ? this.options.scrubProviderText(row.title) : 'Twitch stream',
+      category: this.options.scrubProviderText(this.category(row.id)?.category_name ?? '') || null,
       startedAtUtcMs: row.started_at,
       ...(row.is_recovered ? { recovered: true } : {}),
     };
@@ -132,7 +136,10 @@ export class TwitchStreamState {
       .get(now - archiveLookback, now) as number | null;
     const floor = this.archiveFloor ?? earliestKnownStart;
     const horizon = floor === null ? null : Math.max(floor, now - archiveLookback);
-    const snapshot = await this.observe(signal, horizon !== null || this.hasUnendedStream());
+    const snapshot = await this.observe(
+      signal,
+      (horizon !== null && Number.isFinite(horizon)) || this.hasUnendedStream(),
+    );
     if (!this.allowed(signal) || revision !== this.revision)
       throw new Error('Twitch reconciliation became stale');
     const retry = this.onlineRetry;
@@ -162,7 +169,13 @@ export class TwitchStreamState {
     const retry = this.onlineRetry;
     if (retry !== undefined && now >= retry.expires) {
       this.onlineRetry = undefined;
-      if (retry.event.streamId !== this.liveId) this.apply(signal, undefined, () => null);
+      const start = this.projectedStart();
+      if (
+        start !== undefined &&
+        retry.event.streamId !== this.liveId &&
+        retry.event.startedAt > start
+      )
+        this.apply(signal, undefined, () => null);
     } else if (retry !== undefined && now >= retry.due) {
       retry.due = now + onlineRetryMs;
       await this.ingestOnline(retry.event, signal, retry.expires);
@@ -195,9 +208,12 @@ export class TwitchStreamState {
       return;
     if (event.type === 'channel.update') {
       const pending = this.onlineRetry?.event;
+      const start = this.projectedStart();
       if (
         pending !== undefined &&
         pending.streamId !== this.liveId &&
+        start !== undefined &&
+        pending.startedAt >= start &&
         event.at >= pending.startedAt
       )
         return;
@@ -235,6 +251,10 @@ export class TwitchStreamState {
     this.apply(signal, event, () => this.applySnapshot(snapshot, null, 'recovered'));
   }
 
+  private projectedStart(): number | undefined {
+    return this.liveId == null ? undefined : (this.stream(this.liveId)?.started_at ?? undefined);
+  }
+
   private async ingestOnline(
     event: OnlineEvent,
     signal: AbortSignal,
@@ -249,7 +269,11 @@ export class TwitchStreamState {
     const revision = ++this.revision;
     const snapshot = await this.observe(
       signal,
-      this.hasUnendedStream() || this.archiveCandidates.has(event.streamId),
+      this.hasUnendedStream() ||
+        this.archiveCandidates.has(event.streamId) ||
+        (expires !== Infinity &&
+          event.startedAt >= (this.archiveFloor ?? Infinity) &&
+          event.startedAt >= this.options.clock.now() - archiveLookback),
     );
     if (!this.allowed(signal) || revision !== this.revision) return;
     if (this.options.clock.now() >= expires) return;
@@ -312,7 +336,12 @@ export class TwitchStreamState {
          ON CONFLICT(twitch_stream_id) DO UPDATE SET ended_at = excluded.ended_at, is_recovered = 1
          WHERE streams.ended_at IS NULL AND streams.started_at = excluded.started_at`,
       )
-      .run(event.streamId, event.startedAt, event.startedAt + archive.durationMs, archive.title);
+      .run(
+        event.streamId,
+        event.startedAt,
+        event.startedAt + archive.durationMs,
+        this.options.scrubProviderText(archive.title),
+      );
     this.archiveCandidates.delete(event.streamId);
   }
 
@@ -468,6 +497,7 @@ export class TwitchStreamState {
       }
     }
     if (live === null) return null;
+    const title = this.options.scrubProviderText(live.title);
     const existing = this.stream(live.id);
     if (
       existing?.ended_at != null ||
@@ -490,13 +520,13 @@ export class TwitchStreamState {
           .prepare(
             'INSERT INTO streams (twitch_stream_id, started_at, title, is_recovered) VALUES (?, ?, ?, ?)',
           )
-          .run(live.id, live.startedAt, live.title, source === 'recovered' ? 1 : 0);
+          .run(live.id, live.startedAt, title, source === 'recovered' ? 1 : 0);
         streamId = Number(result.lastInsertRowid);
       } else {
         streamId = existing.id;
         db.prepare('UPDATE streams SET started_at = ?, title = ? WHERE id = ?').run(
           live.startedAt,
-          live.title,
+          title,
           streamId,
         );
       }
@@ -529,8 +559,9 @@ export class TwitchStreamState {
       if (at < previous.observed_at_utc || (at === previous.observed_at_utc && subMs <= priorSubMs))
         return;
     }
-    if (title !== row.title)
-      this.options.db.prepare('UPDATE streams SET title = ? WHERE id = ?').run(title, row.id);
+    const safeTitle = this.options.scrubProviderText(title);
+    if (safeTitle !== row.title)
+      this.options.db.prepare('UPDATE streams SET title = ? WHERE id = ?').run(safeTitle, row.id);
     // Record ordered observations even if the category did not change. This
     // persists the channel metadata watermark without a schema change.
     this.recordCategory(row.id, categoryId, name, at, subMs);
@@ -547,7 +578,14 @@ export class TwitchStreamState {
       .prepare(
         'INSERT INTO stream_category_history (stream_id, category_id, category_name, observed_at_utc) VALUES (?, ?, ?, ?)',
       )
-      .run(id, categoryId, name, at);
+      .run(
+        id,
+        categoryId === null || this.options.scrubProviderText(categoryId) !== categoryId
+          ? null
+          : categoryId,
+        this.options.scrubProviderText(name),
+        at,
+      );
     this.metadataOrder = { id, ms: at, subMs };
   }
 

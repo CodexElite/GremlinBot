@@ -381,3 +381,74 @@ it('drains aborted delivery while adapter cleanup remains the callback responsib
   expect(cleaned).toHaveBeenCalledOnce();
   expect(committed).not.toHaveBeenCalled();
 });
+
+it.each(['releases', 'denies', 'expires'] as const)(
+  'keeps an independent periodic access bound when access %s',
+  async (outcome) => {
+    const f = fixture();
+    await f.client.start();
+    await f.socket(1).handlers.message(welcome('old'));
+    const access = stalled<string | undefined>();
+    f.access.mockImplementationOnce((_reason, signal) => access.work(signal));
+    f.clock.now.mockReturnValue(20000);
+    const polling = f.client.poll();
+    const signal = await access.entered;
+    f.clock.now.mockReturnValue(20500);
+    const keepalive = f.socket(1).handlers.message(message('session_keepalive', 'renew'));
+    f.clock.now.mockReturnValue(22000);
+    const watchdog = f.client.poll();
+    expect(signal.aborted).toBe(false);
+    expect(f.client.connected).toBe(true);
+    if (outcome === 'expires') {
+      f.clock.now.mockReturnValue(30000);
+      await f.client.poll();
+      expect(signal.aborted).toBe(true);
+      access.resolve(token);
+    } else {
+      access.resolve(outcome === 'denies' ? undefined : token);
+    }
+    await Promise.all([polling, keepalive, watchdog]);
+    expect(f.client.state).toBe(
+      { releases: 'active', denies: 'credential-blocked', expires: 'backoff' }[outcome],
+    );
+    expect(f.provider.open).toHaveBeenCalledOnce();
+    await f.client.stop();
+  },
+);
+
+it('lets a directed handoff validate access past the renewed old socket deadline', async () => {
+  const f = fixture();
+  await f.client.start();
+  await f
+    .socket(1)
+    .handlers.message(
+      message('session_welcome', 'old', { id: 'old', keepalive_timeout_seconds: 5 }),
+    );
+  await f.socket(1).handlers.message(reconnect());
+  const gate = stalled<string | undefined>();
+  f.access.mockImplementationOnce((_reason, signal) => gate.work(signal));
+  f.clock.now.mockReturnValue(2000);
+  const replacing = f.socket(2).handlers.message(welcome('replacement'));
+  const accessSignal = await gate.entered;
+  f.clock.now.mockReturnValue(5900);
+  const keepalive = f.socket(1).handlers.message(message('session_keepalive', 'stay-live'));
+  f.clock.now.mockReturnValue(6500);
+  const watchdog = f.client.poll();
+  expect(accessSignal.aborted).toBe(false);
+  gate.resolve(token);
+  await Promise.all([watchdog, keepalive, replacing]);
+  expect(f.client.connected).toBe(true);
+  expect(f.socket(1).close).toHaveBeenCalledOnce();
+  expect(f.provider.subscribe).toHaveBeenCalledTimes(3);
+  await f.client.stop();
+});
+
+it('does not queue periodic credential work ahead of a fresh welcome', async () => {
+  const f = fixture();
+  await f.client.start();
+  await f.client.poll();
+  expect(f.access.mock.calls.map(([reason]) => reason)).toEqual(['reconnect']);
+  await f.socket(1).handlers.message(welcome('fresh'));
+  expect(f.client.connected).toBe(true);
+  await f.client.stop();
+});

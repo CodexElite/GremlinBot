@@ -1,3 +1,4 @@
+import type { Clock } from '../src/core/clock.js';
 import Database from 'better-sqlite3';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
@@ -38,17 +39,23 @@ export const FIXTURES = {
  * plain string, not a quoted token-looking literal. Returns the
  * store and its directory (for restore-marker tests).
  */
-export function makeTestTombstones(): { store: TombstoneStore; dir: string } {
+export function makeTestTombstones(clock?: Clock): {
+  store: TombstoneStore;
+  dir: string;
+  reopen: () => TombstoneStore;
+} {
   const dir = mkdtempSync(join(tmpdir(), 'gremlinbot-tombstones-'));
-  const store = new TombstoneStore({
-    dir,
-    keys: loadTombstoneKeys({
-      ...process.env,
-      DELETION_TOMBSTONE_KEY: 'test-only-tombstone-key-for-slice-5-tests',
-    }),
-    logger: testLogger,
-  });
-  return { store, dir };
+  const reopen = () =>
+    new TombstoneStore({
+      dir,
+      ...(clock === undefined ? {} : { clock }),
+      keys: loadTombstoneKeys({
+        ...process.env,
+        DELETION_TOMBSTONE_KEY: 'test-only-tombstone-key-for-slice-5-tests',
+      }),
+      logger: testLogger,
+    });
+  return { store: reopen(), dir, reopen };
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));

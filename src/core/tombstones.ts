@@ -12,6 +12,8 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { Logger } from './logger.js';
+import { systemClock, type Clock } from './clock.js';
+import { ANONYMIZED_ACTOR } from './constants.js';
 import { ConfigError } from './errors.js';
 
 /**
@@ -455,6 +457,8 @@ export class TombstoneStore {
    */
   private degraded = false;
   private evidenceGeneration = 0;
+  private transientBoundary = -Infinity;
+  private readonly clock: Clock;
   /**
    * The exact bytes the last save intended to land, while a save is
    * in flight — the reference `attemptRecovery()` compares the disk
@@ -462,7 +466,14 @@ export class TombstoneStore {
    */
   private lastIntended: string | null = null;
 
-  constructor(opts: { dir: string; keys: TombstoneKeySet; logger: Logger; fs?: TombstoneFs }) {
+  constructor(opts: {
+    dir: string;
+    keys: TombstoneKeySet;
+    logger: Logger;
+    fs?: TombstoneFs;
+    clock?: Clock;
+  }) {
+    this.clock = opts.clock ?? systemClock;
     this.dir = opts.dir;
     this.filePath = join(opts.dir, TOMBSTONE_FILENAME);
     this.sentinelPath = join(opts.dir, TOMBSTONE_SENTINEL_FILENAME);
@@ -600,6 +611,7 @@ export class TombstoneStore {
       }
     }
     this.evidenceGeneration += 1;
+    this.transientBoundary = this.clock.now();
     this.entriesCache = onDisk.entries;
     this.fileState = onDisk.state;
     this.ledgerEstablished = onDisk.established;
@@ -807,6 +819,46 @@ export class TombstoneStore {
     return this.evidenceGeneration;
   }
 
+  /**
+   * Last recorded privacy boundary. Purge completion survives restart in the
+   * ledger. Restore and ledger recovery record their local completion time.
+   * An ambiguous ledger timestamp bars creation of new history.
+   */
+  get privacyBoundary(): number {
+    let boundary = this.transientBoundary;
+    for (const entry of this.entriesCache) {
+      if (entry.status !== 'completed') continue;
+      const at = entry.completedAt;
+      if (at === undefined || !Number.isSafeInteger(at) || at < 0) return Infinity;
+      boundary = Math.max(boundary, at);
+    }
+    return boundary;
+  }
+
+  /** Apply the person purge's literal identifier rule to incoming provider text. */
+  scrubProviderText(value: string): string {
+    if (!this.canPublish()) throw new TombstoneKeyError('Provider metadata is blocked');
+    const hashes = new Set(
+      this.entriesCache.filter((entry) => entry.kind === 'person').map((entry) => entry.hash),
+    );
+    if (hashes.size === 0) return value;
+    const keys = [this.keys.current, ...this.keys.retired].filter((key) => key !== undefined);
+    const checked = new Map<string, boolean>();
+    return value.replace(/[0-9]{16,}/g, (digits) => {
+      for (let start = 0; start + 16 <= digits.length; start += 1) {
+        for (let length = 16; length <= 20 && start + length <= digits.length; length += 1) {
+          const candidate = digits.slice(start, start + length);
+          const matches =
+            checked.get(candidate) ??
+            keys.some((key) => hashes.has(hashIdentifier('person', candidate, key)));
+          if (matches) return ANONYMIZED_ACTOR;
+          checked.set(candidate, false);
+        }
+      }
+      return digits;
+    });
+  }
+
   /** Entries not yet completed (in-progress or failed) — the purges
    * to resume on startup and before dispatch. A `failed` entry is
    * resumable: its attempt ended without completing, and re-running
@@ -936,6 +988,7 @@ export class TombstoneStore {
   clearRestoreMarker(): void {
     this.evidenceGeneration += 1;
     this.fs.rmSync(join(this.dir, RESTORE_MARKER_FILENAME), { force: true });
+    this.transientBoundary = this.clock.now();
   }
 
   /**
