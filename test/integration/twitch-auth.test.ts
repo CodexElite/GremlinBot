@@ -273,6 +273,8 @@ describe('guard, encryption and token lifecycle', () => {
     });
     expect(await f.auth.revoke(async () => undefined)).toBe(false);
     expect(f.auth.status).toBe('revocation-pending');
+    expect(f.provider.revoke).toHaveBeenCalledOnce();
+    expect(f.guard.inspect().state).toBe('blocked');
     expect(f.store.hasRecord()).toBe(false);
     const blocked = readFileSync(f.filesAt('guard'));
     // Model a database restore of the old grants with the external guard left in place.
