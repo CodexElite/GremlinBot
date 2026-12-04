@@ -342,7 +342,7 @@ it('cannot infer uniqueness at the ten page cap but can prove it on page ten', a
   }
 });
 
-it('matches exact boundaries and ignores other authors, future messages, and near markers', async () => {
+it('includes the exact lower edge and ignores other authors, future messages, and near markers', async () => {
   const items = [
     msg('900000000000000110', base + 1),
     msg('900000000000000109', base, marker, FIXTURES.memberId),
@@ -393,16 +393,26 @@ it('serializes a waiting purge behind POST and preserves an aborted claim for re
     return { kind: 'accepted', message: msg() };
   });
   const sending = f.makeDispatcher().poll(abort.signal);
-  await entered;
   const purged = vi.fn(async () => {
     expect(f.job()?.state).toBe('dispatching');
     expect(f.publication()).toMatchObject({ message_id: null });
   });
-  const queuedPurge = f.runPurge(purged);
-  expect(purged).not.toHaveBeenCalled();
-  abort.abort();
-  release();
-  await Promise.all([sending, queuedPurge]);
+  let queuedPurge: Promise<void> | undefined;
+  try {
+    await Promise.race([
+      entered,
+      sending.then(() => {
+        throw new Error('Polling finished before entering the POST fixture');
+      }),
+    ]);
+    queuedPurge = f.runPurge(purged);
+    expect(purged).not.toHaveBeenCalled();
+  } finally {
+    abort.abort();
+    release();
+    const outcomes = await Promise.allSettled([sending, queuedPurge]);
+    for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
+  }
   expect(purged).toHaveBeenCalledOnce();
   expect(f.gateway.history).not.toHaveBeenCalled();
 });
@@ -423,4 +433,82 @@ it('blocks publishing and claiming while a purge is unfinished', async () => {
   await f.makeDispatcher().poll(f.signal);
   expect(f.job()).toMatchObject({ state: 'pending', attempts: 0 });
   expect(f.gateway.send).not.toHaveBeenCalled();
+});
+it('includes the exact upper edge', async () => {
+  const edge = msg('900000000000000109', base);
+  await expect(
+    pageSearch(async () => ({ messages: [edge], exhausted: true })),
+  ).resolves.toMatchObject({ kind: 'found', messageId: edge.id, publishedAt: base });
+});
+
+it('excludes timestamps just beyond the frozen upper edge at input precision', async () => {
+  const beyond = {
+    ...msg('900000000000000110', base),
+    timestamp: new Date(base).toISOString().replace('.000Z', '.0000000001Z'),
+  };
+  await expect(pageSearch(async () => ({ messages: [beyond], exhausted: true }))).resolves.toEqual({
+    kind: 'absent',
+  });
+});
+
+it.each([30_000.5, 45_000])(
+  'schedules Retry-After %s at a safe rounded deadline',
+  async (delay) => {
+    const f = fixture();
+    f.gateway.send.mockResolvedValueOnce({ kind: 'not-delivered', retryAfterMs: delay });
+    await f.makeDispatcher().poll(f.signal);
+    expect(f.job()).toMatchObject({ state: 'pending', next_attempt_at: base + Math.ceil(delay) });
+  },
+);
+
+it('retains definitive rejection across an invalid deadline and permits a safe recheck', async () => {
+  const f = fixture();
+  f.gateway.send.mockResolvedValueOnce({ kind: 'not-delivered', retryAfterMs: Infinity });
+  const worker = f.makeDispatcher();
+  await worker.poll(f.signal);
+  expect(f.job()).toMatchObject({ state: 'needs_review', attempts: 1 });
+  expect(JSON.parse(f.job()!.payload)).toMatchObject({
+    sendStarted: false,
+    parkedReason: 'invalid-retry-after',
+  });
+  const actor = {
+    userId: FIXTURES.ownerId,
+    guildOwnerId: FIXTURES.ownerId,
+    memberPresent: true,
+    roleIds: [],
+  };
+  f.gateway.history.mockResolvedValueOnce({ messages: [], exhausted: true });
+  await worker.disposition(actor, f.id, 'recheck', f.signal);
+  expect(f.job()).toMatchObject({ state: 'pending', next_attempt_at: base + 30_000 });
+});
+
+it('does not complete an accepted response carrying an out-of-range snowflake', async () => {
+  const f = fixture();
+  f.gateway.send.mockResolvedValueOnce({ kind: 'accepted', message: msg('18446744073709551616') });
+  f.gateway.history.mockResolvedValueOnce({ messages: [], exhausted: true });
+  await f.makeDispatcher().poll(f.signal);
+  expect(f.job()).toMatchObject({ state: 'needs_review', result_message_id: null });
+  expect(f.publication()).toMatchObject({ message_id: null });
+});
+
+it('does not allow abandonment to erase an unsettled send', async () => {
+  const f = fixture();
+  f.gateway.send.mockResolvedValueOnce({ kind: 'unknown' });
+  f.gateway.history.mockResolvedValueOnce({ messages: [], exhausted: true });
+  const worker = f.makeDispatcher();
+  await worker.poll(f.signal);
+  await worker.disposition(
+    { userId: FIXTURES.ownerId, guildOwnerId: FIXTURES.ownerId, memberPresent: true, roleIds: [] },
+    f.id,
+    'abandon',
+    f.signal,
+  );
+  expect(f.job()?.state).toBe('needs_review');
+  expect(JSON.parse(f.job()!.payload).sendStarted).toBe(true);
+  expect(
+    f.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'announcement.disposition'")
+      .pluck()
+      .get(),
+  ).toContain('abandon-refused-unresolved');
 });

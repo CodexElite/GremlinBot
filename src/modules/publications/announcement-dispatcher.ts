@@ -134,8 +134,16 @@ export class AnnouncementDispatcher {
           : undefined;
       this.guard(fence);
       this.options.db.transaction(() => {
-        this.audit(job.id, actor.userId, 'announcement.disposition', action);
-        if (action === 'abandon') this.transition(job, fence, 'dead', job.payload);
+        this.audit(
+          job.id,
+          actor.userId,
+          'announcement.disposition',
+          action === 'abandon' && payload?.sendStarted !== false
+            ? 'abandon-refused-unresolved'
+            : action,
+        );
+        if (action === 'abandon' && payload?.sendStarted === false)
+          this.transition(job, fence, 'dead', job.payload);
         else if (result?.kind === 'found') this.complete(job, fence, result, true);
         else if (result?.kind === 'absent' && payload?.sendStarted === false) {
           this.retry(job, fence);
@@ -344,26 +352,30 @@ export class AnnouncementDispatcher {
     result?: Extract<SendResult, { kind: 'not-delivered' }>,
   ): void {
     const delay = delays[job.attempts - 1];
-    if (result?.permanent === true || delay === undefined) {
-      this.transition(job, fence, 'dead', job.payload);
-    } else {
-      const retryAfter = result?.retryAfterMs ?? 0;
-      if (
-        !Number.isFinite(retryAfter) ||
-        retryAfter < 0 ||
-        !Number.isSafeInteger(this.options.clock.now() + Math.max(delay, retryAfter))
-      ) {
-        this.park(job, fence, 'invalid-retry-after');
-        return;
-      }
-      this.transition(
-        job,
-        fence,
-        'pending',
-        job.payload,
-        this.options.clock.now() + Math.max(delay, retryAfter),
-      );
+    const payload = this.parse(job);
+    if (payload === undefined) {
+      this.park(job, fence, 'invalid-reservation');
+      return;
     }
+    // A definitive rejection has no unsettled POST, even when its deadline
+    // cannot be scheduled. Keep that proof available for an authorized recheck.
+    const safeJob = { ...job, payload: JSON.stringify({ ...payload, sendStarted: false }) };
+    if (result?.permanent === true || delay === undefined) {
+      this.transition(safeJob, fence, 'dead', safeJob.payload);
+      return;
+    }
+    const retryAfter = result?.retryAfterMs ?? 0;
+    const selected = Math.max(delay, retryAfter);
+    if (!Number.isFinite(selected) || selected < 0 || retryAfter < 0) {
+      this.park(safeJob, fence, 'invalid-retry-after');
+      return;
+    }
+    const deadline = this.options.clock.now() + Math.ceil(selected);
+    if (!Number.isSafeInteger(deadline)) {
+      this.park(safeJob, fence, 'invalid-retry-after');
+      return;
+    }
+    this.transition(safeJob, fence, 'pending', safeJob.payload, deadline);
   }
 
   private async search(
@@ -433,7 +445,11 @@ export class AnnouncementDispatcher {
         job,
         fence,
         'needs_review',
-        JSON.stringify({ ...payload, parkedReason: reason }),
+        JSON.stringify({
+          ...payload,
+          ...(job.state === 'pending' ? { sendStarted: false } : {}),
+          parkedReason: reason,
+        }),
       );
       this.audit(job.id, 'system', 'announcement.reconciliation', reason);
     })();

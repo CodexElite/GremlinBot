@@ -1222,6 +1222,21 @@ export class PurgeService {
       };
     }
     try {
+      // Keep the job and reservation intact until the possible remote send
+      // can be reconciled. A new tombstone here would block that reconciliation.
+      const unresolved = this.deps.outbox.countUnresolvedAnnouncementSends();
+      if (unresolved > 0) {
+        return {
+          hash,
+          completed: false,
+          alreadyCompleted: false,
+          counts: {},
+          remaining: { ...preCounts, unresolvedAnnouncementSends: unresolved },
+          ageOut,
+          error: 'announcement-outcome-unresolved',
+          dashboardRefreshQueued: false,
+        };
+      }
       return await this.executeGuildLocked(actorId, hash, keyVersion, entry, ageOut, now);
     } finally {
       lock.release();

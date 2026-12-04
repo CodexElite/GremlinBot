@@ -207,6 +207,7 @@ async function main(): Promise<void> {
       dashboardJobs: dispatcher?.getJobCounts() ?? { pending: 0, needsReview: 0, dead: 0 },
       announcementJobs: {
         pending: outboxRepository.countByKindAndState('announce', 'pending'),
+        dispatching: outboxRepository.countByKindAndState('announce', 'dispatching'),
         needsReview: outboxRepository.countByKindAndState('announce', 'needs_review'),
         dead: outboxRepository.countByKindAndState('announce', 'dead'),
         recovery: auditRepository.announcementReconciliationCounts(),

@@ -41,6 +41,7 @@ export interface BotStatus {
   dashboardJobs: { pending: number; needsReview: number; dead: number };
   announcementJobs?: {
     pending: number;
+    dispatching: number;
     needsReview: number;
     dead: number;
     recovery: { delivered: number; missing: number; uncertain: number };
@@ -140,7 +141,7 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
   const announcements = status.announcementJobs;
   if (announcements !== undefined)
     lines.push(
-      `Announcement jobs: ${announcements.pending} pending · ${announcements.needsReview} need review · ${announcements.dead} dead`,
+      `Announcement jobs: ${announcements.pending} pending · ${announcements.dispatching} dispatching · ${announcements.needsReview} need review · ${announcements.dead} dead`,
       `Announcement recovery: ${announcements.recovery.delivered} adopted · ${announcements.recovery.missing} confirmed missing · ${announcements.recovery.uncertain} uncertain`,
     );
   if (status.tombstones.twitchHistoryDegraded)

@@ -1149,3 +1149,51 @@ describe('guild-purge gate recheck inside the executor (P1-R24 follow-up, D-P1-5
     expect(entry?.steps.some((step) => step.name === 'recovery-bypass')).toBe(true);
   });
 });
+
+it.each(['dispatching', 'needs_review'] as const)(
+  'retains a %s announcement and its reservation until the send is resolved',
+  async (state) => {
+    const h = buildGuildHarness();
+    seedGuildData(h, h.gateway);
+    const streamId = h.db
+      .prepare("SELECT id FROM streams WHERE twitch_stream_id = 's1'")
+      .pluck()
+      .get();
+    const marker = 'announce:stream:s1';
+    h.db
+      .prepare(
+        `INSERT INTO publications(type, stream_id, channel_id, idempotency_key)
+    VALUES ('announcement', ?, ?, ?)`,
+      )
+      .run(streamId, CHANNEL_ID, marker);
+    h.db
+      .prepare(
+        `INSERT INTO outbox_jobs(idempotency_key, kind, payload, state, created_at, updated_at)
+    VALUES (?, 'announce', ?, ?, ?, ?)`,
+      )
+      .run(marker, JSON.stringify({ sendStarted: true }), state, NOW, NOW);
+    const preview = h.purge.previewGuild();
+    const result = await h.purge.executeGuild(preview.confirmCode, OWNER.id);
+    expect(result).toMatchObject({
+      completed: false,
+      counts: {},
+      error: 'announcement-outcome-unresolved',
+      remaining: { unresolvedAnnouncementSends: 1 },
+    });
+    expect(h.tombstones.getEntry(preview.hash)).toBeUndefined();
+    expect(h.tombstones.canPublish()).toBe(true);
+    expect(h.gateway.messagesIn(CHANNEL_ID)).toHaveLength(1);
+    expect(
+      h.db.prepare('SELECT state FROM outbox_jobs WHERE idempotency_key = ?').pluck().get(marker),
+    ).toBe(state);
+    expect(h.db.prepare('SELECT count(*) FROM publications').pluck().get()).toBe(1);
+
+    h.db
+      .prepare("UPDATE outbox_jobs SET state = 'delivered' WHERE idempotency_key = ?")
+      .run(marker);
+    const next = h.purge.previewGuild();
+    expect((await h.purge.executeGuild(next.confirmCode, OWNER.id)).completed).toBe(true);
+    expect(h.db.prepare('SELECT count(*) FROM publications').pluck().get()).toBe(0);
+    expect(h.db.prepare('SELECT count(*) FROM outbox_jobs').pluck().get()).toBe(0);
+  },
+);

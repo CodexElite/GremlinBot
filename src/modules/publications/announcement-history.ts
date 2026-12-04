@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
-export const snowflake = z.string().regex(/^\d{16,20}$/);
+export const snowflake = z
+  .string()
+  .regex(/^\d{16,20}$/)
+  .pipe(z.string().refine((id) => BigInt(id) <= 18_446_744_073_709_551_615n));
 const identity = z.object({
   id: snowflake,
   channel_id: snowflake,
@@ -37,6 +40,15 @@ export type HistoryResult =
   | { kind: 'absent' }
   | { kind: 'uncertain'; reason: string };
 
+// Date.parse supplies floor milliseconds. Retain the remaining fraction for
+// ordering and comparisons against integer bounds, including offset timestamps.
+function timestamp(value: string): { ms: number; remaining: string } {
+  return {
+    ms: Date.parse(value),
+    remaining: (/\.(\d+)/.exec(value)?.[1] ?? '').slice(3).replace(/0+$/, ''),
+  };
+}
+
 /** Search a frozen interval and prove uniqueness before adopting a match. */
 export async function searchAnnouncement(options: {
   channel: string;
@@ -48,7 +60,7 @@ export async function searchAnnouncement(options: {
 }): Promise<HistoryResult> {
   const lower = options.createdAt - 5 * 60_000;
   let before: string | undefined;
-  let previousAt = Infinity;
+  let previous = { ms: Infinity, remaining: '' };
   let match: Extract<HistoryResult, { kind: 'found' }> | undefined;
   for (let i = 0; i < 10; i += 1) {
     const page = await options.fetch(before);
@@ -60,17 +72,23 @@ export async function searchAnnouncement(options: {
       const message = header.data;
       if (message.channel_id !== options.channel)
         return { kind: 'uncertain', reason: 'unexpected-channel' };
-      const at = Date.parse(message.timestamp);
+      const at = timestamp(message.timestamp);
       if (
-        !Number.isFinite(at) ||
-        at > previousAt ||
+        !Number.isFinite(at.ms) ||
+        at.ms > previous.ms ||
+        (at.ms === previous.ms && at.remaining > previous.remaining) ||
         (before !== undefined && BigInt(message.id) >= BigInt(before))
       )
         return { kind: 'uncertain', reason: 'invalid-page-order' };
-      previousAt = at;
+      previous = at;
       before = message.id;
-      if (at < lower) crossed = true;
-      if (at < lower || at > options.upper) continue;
+      if (at.ms < lower) crossed = true;
+      if (
+        at.ms < lower ||
+        at.ms > options.upper ||
+        (at.ms === options.upper && at.remaining !== '')
+      )
+        continue;
       const evidence = readPublication(raw, options.channel, options.bot, options.marker);
       if (evidence.kind === 'unreadable')
         return { kind: 'uncertain', reason: 'unreadable-metadata' };
@@ -80,7 +98,7 @@ export async function searchAnnouncement(options: {
         kind: 'found',
         messageId: message.id,
         threadId: evidence.threadId,
-        publishedAt: at,
+        publishedAt: at.ms,
       };
     }
     if (crossed || page.exhausted === true) return match ?? { kind: 'absent' };

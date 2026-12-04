@@ -364,6 +364,20 @@ export class OutboxRepository {
     return row.n;
   }
 
+  /** Count claims that might still have an externally visible POST. */
+  countUnresolvedAnnouncementSends(): number {
+    return this.db
+      .prepare(
+        `SELECT count(*) FROM outbox_jobs
+       WHERE kind = 'announce' AND state IN ('dispatching', 'needs_review')
+         AND CASE WHEN json_valid(payload)
+           THEN coalesce(json_type(payload, '$.sendStarted') != 'false', 1)
+           ELSE 1 END`,
+      )
+      .pluck()
+      .get() as number;
+  }
+
   /** Search for any job whose payload names an identifier (deletion verification, R2-006). */
   countNaming(identifier: string): number {
     const row = this.db
