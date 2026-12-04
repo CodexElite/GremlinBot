@@ -6,9 +6,7 @@
 restore leg (E3–E5) and the corrected-runtime checks passed. This
 report records the completed results, the failures that were found
 and corrected along the way, and the items that remain outstanding.
-It is **not** a claim of formal Phase 1 acceptance: Issues #14 and
-#15 remain open, and formal acceptance and baseline tagging are
-pending Rune's independent review of this final commit.
+It is **not** a claim of formal Phase 1 acceptance: Issues #14 and #15 are closed; Issue #17 reconciles documentation. Formal acceptance and tagging require Product Owner approval after QA.
 
 **Baseline:** Specification v0.2, Addendum R2, approved P0-R22
 kernel-lock deviation. **Authorization:** Phase 0 formally accepted
@@ -178,14 +176,13 @@ refresh/rebuild`, `/config view/set`, `/privacy`; one guild-scoped
   constraints).
 - **Issue #13 corrective (closed Dec 3, 2026):** checklist
   corrections in `e520151` (E1 ordering + independent backup
-  verification, B3 replacement ID, F2 pending-expiry reporting, D5
+  verification, B3 replacement ID, F2 procedure passed; actual expiration pending-expiry reporting, D5
   aligned with `PERSON_COVERAGE` + WAL-safe copy, Docker Linux
   runtime only, C1 platform-vs-handler denial evidence, B2 date
   window, Slice 1 CI evidence `f6cdd18` run 46963642319, count
   reconciled to 26 gate checks + 3 monthly + 5 prerequisites). CI
   run #39 green.
-- **Issue #14 — live B5 failure and corrective (open, pending
-  Rune's review of the final commit):** B5 FAILED on `d24816a` —
+- **Issue #14 — live B5 failure and corrective (closed):** B5 FAILED on `d24816a` —
   every 5-minute tick PATCHed an unchanged dashboard because
   Discord's GET response adds sequential component `id`s the
   fetched-hash compare did not normalise away. Fixed by
@@ -205,8 +202,7 @@ refresh/rebuild`, `/config view/set`, `/privacy`; one guild-scoped
   directive, Dec 3, 2026. The original failure is preserved in
   §7 and in `docs/phase-1-slice-6.md`: a corrected failure is not
   a first-attempt pass.
-- **Issue #15 — acceptance checklist reconciliation (open, pending
-  Rune's review of the final commit):** the live deletion drill ran
+- **Issue #15 — acceptance checklist reconciliation (closed):** the live deletion drill ran
   on `b936cff` (D1–D3, D5). D5 passes on operator evidence — all
   zero across all 13 checklist fields on a fresh WAL-safe
   post-purge snapshot; `/status` healthy (tombstone key/file OK,
@@ -230,7 +226,7 @@ refresh/rebuild`, `/config view/set`, `/privacy`; one guild-scoped
   `docs/phase-1-slice-6.md`.
 - **Live run complete (Dec 3, 2026, baseline `b936cff`):** 26 of 26
   gate checks passed; Part F recorded separately (F1 passed, F2
-  pending — backup expiration unverified, F3 partial —
+  procedure passed — actual expiration unverified, F3 partial —
   independent protected storage not independently verified by
   QA). Full results in §7 and `test/acceptance.md`.
 - **Record:** `docs/phase-1-slice-6.md`.
@@ -272,20 +268,14 @@ invented IDs and titles only (Spec §9).
 | 5. Build, typecheck, lint, format                                               | **Pass**                                             | All clean at the baseline.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 6. No secret in repo, DB plaintext, logs, or Discord output                     | **Pass**                                             | Logger redaction tests; `.env.example` names only; re-verified for the new code paths in each slice review.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | 7. Restart reattach (P1-18) + corrected-runtime dashboard check                 | **Automated: pass. Live: pass**                      | Recovery tests: restart reattaches, no duplicate. Live: Parts B6 and G passed on `b936cff` (restart reattach, no duplicate; container persistence — ownership epoch 10, zero dashboard job failures, healthy deletion records, all three backups preserved).                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| 8. Report submitted for independent review; findings dispositioned; PO approves | **Submitted for review — formal acceptance pending** | This document. Issues #14 and #15 remain open pending Rune's independent review of the final commit; formal Phase 1 acceptance and baseline tagging are pending that review. Phase 2 does not start before this item clears.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| 8. Report submitted for independent review; findings dispositioned; PO approves | **Submitted for review — formal acceptance pending** | Issues #14 and #15 closed; Issue #17 documentation reconciliation. Product Owner approval required after QA. |
 
 ## 5. Outstanding issues
 
-- **Backup expiration remains pending (F2).** The monthly
-  verification has not confirmed that the backups recorded on the
-  drill tombstone entry (`backupsAtPurge`) have actually aged out:
-  local recovery copies and the updated manifest have been
-  verified, but independent protected storage has NOT been
-  independently verified by QA. Until that verification happens,
-  the purge reply's predicted age-out date is a prediction, not a
-  verified fact — and the checklist records F2 as pending, not
-  passed. This is the one Part F item that gates nothing in the
-  live run but must not be read as done.
+- **F2 inventory procedure passed; actual expiration pending.** All three
+  recorded backups matched the inventory. Predicted age-out: Dec 9 at
+  19:41/19:46 UTC and Dec 11 at 00:48 UTC. Verify actual rotation later;
+  do not delete backups to pass the check.
 - **Independent protected storage unverified by QA (F3 partial).**
   The separately protected ledger copy (ledger +
   `deletion-tombstones.established`, kept outside the database
@@ -305,13 +295,9 @@ invented IDs and titles only (Spec §9).
   never in chat or the repo, and without it the bot starts
   degraded (publishing refused). The owner must confirm the key
   and its secure copy as part of the handoff.
-- **`gremlinbot-privacy` Pages site not yet created.** The GitHub
-  connector cannot create repositories, so the owner creates the
-  public repo, adds the statement as `index.md`, enables Pages from
-  `main`, then sets `privacy_statement_url` via `/config set` and
-  links it in the Developer Portal. Until then `/privacy` honestly
-  reports the URL as unset (check C5 passed on that honest
-  reporting).
+- **Public privacy statement published.** The owner configured
+  https://codexelite.github.io/gremlinbot-privacy/ and verified `/privacy`.
+  The Developer Portal shows the privacy link requirement satisfied.
 - **Monthly backup verification routine.** The runbook check
   (newest backup < 48 h, oldest < 8 days, recorded pre-purge files
   actually gone) and the separately protected ledger copy (ledger
@@ -332,12 +318,10 @@ invented IDs and titles only (Spec §9).
   fetched-hash compare; see `docs/phase-1-slice-6.md`); 16
   regression tests pass locally. The strengthened live retest
   passed on the corrected baseline `b936cff` per the Product Owner
-  directive, Dec 3, 2026. Issue #14 itself stays OPEN until Rune
-  closes it.
+  directive, Dec 3, 2026. Issue #14 is closed.
 - **Restore leg (E3–E5).** Live acceptance was suspended before E3
   until Rune reviewed the Issue #15 reconciliation; E3–E5 have now
-  run and passed (see §7). Issue #15 itself stays OPEN until Rune
-  closes it.
+  run and passed (see §7). Issue #15 is closed.
 - **Owner prerequisite — corrective commit pulled clean
   (completed).** The owner synchronized the local repository to
   corrective commit `148656a` with a clean pull (per Rune's comment
@@ -369,7 +353,7 @@ invented IDs and titles only (Spec §9).
   record of why; making set, audit, and enqueue one transaction
   means a failure rolls all three back, and the 5-minute tick is
   the demonstrably recoverable fallback.
-- **D-P1-55 / D-P1-60 — fail closed on total key loss; no
+- **D-P1-55 / D-P1-60 — fail closed on loss of any required key; no
   destructive reset (owner decision Dec 2, 2026; corrected per
   Rune's review of `7cf9a95`).** D-P1-55 authorized fail closed,
   not a reset: acknowledged loss is a marker only and publishing
@@ -403,7 +387,7 @@ invented IDs and titles only (Spec §9).
 
 **COMPLETE — Dec 3, 2026, operator: Product Owner, baseline:
 `b936cff`.** 26 of 26 gate checks passed; Part F recorded
-separately (F1 passed, F2 pending, F3 partial). Full per-check
+separately (F1 passed, F2 procedure passed; actual expiration pending, F3 partial). Full per-check
 results are in `test/acceptance.md`. Per-check detail for checks
 A1–A2, B1–B4, B6–B7, C1–C5, E2, F1, and G1 is operator-held and not
 retained in this record — those checks are recorded as passed on
@@ -415,28 +399,20 @@ invented for them here.
 | --------------------------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A — Healthy startup                                 | Pass (2/2)                      | Operator evidence (aggregate Product Owner statement, Dec 3, 2026); per-check detail operator-held.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | B — Dashboard (criteria 1, 6, 11; P1-18)            | Pass (7/7)                      | B5 FAILED on `d24816a` (Issue #14): during an idle period the dashboard's last-updated timestamp advanced every 5 minutes (21:05:46Z → 21:23:16Z → 22:58:16Z — 19 five-minute ticks) and Discord showed an "(edited)" marker, with no schedule/config changes. Corrected by `148656a` (D-P1-64/D-P1-65, CI #41) and `b936cff` (CI #42); the strengthened retest passed on `b936cff` (15 idle minutes, three ticks, no spurious edit). A corrected failure, not a first-attempt pass. Other B checks passed on operator evidence (aggregate).                                                 |
-| C — Admin command suite (criterion 5)               | Pass (5/5)                      | Operator evidence (aggregate). C5: the privacy URL is unset (Pages site pending), honestly reported — an owner step, not a failure of the command.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| C — Admin command suite (criterion 5)               | Pass (5/5)                      | Operator evidence: C5 published privacy URL and verified `/privacy`. |
 | D — Live deletion drill (R2-006, P1-11)             | Pass (5/5, reconciled)          | D1 seeded the synthetic identifier in a private note; E1's pre-purge backup independently returned 1 match. D2's preview reported 1 affected row with a 15-minute confirmation code and no hash. D3 completed with `instancesScrubbed: 1` and zero matches, the hash on the completion reply. D4 FAILED as written (the broadcast remains visible) and is reconciled — the checklist, not the runtime, was wrong (shared entry preserved per D-P1-03, note never rendered). D5 passes on operator evidence: all zero across all 13 checklist fields on a fresh WAL-safe post-purge snapshot. |
 | E — Backup / restore validation                     | Pass (5/5)                      | E1 backup taken after D1 and independently verified to contain the seed (count ≥ 1). E3: the pre-purge backup was restored successfully, the integrity check returned ok, and the restore marker was created before startup. E4: the deletion tombstone was automatically re-applied and the restore marker cleared. E5: the D5 query on a fresh WAL-safe copy of the restored database returned zero identifier matches across all 13 fields. The shared broadcast remained visible.                                                                                                        |
-| F — Monthly backup verification                     | F1 pass; F2 pending; F3 partial | F1 passed on operator evidence (aggregate). F2 pending: backup expiration unverified — local recovery copies and the updated manifest have been verified, but independent protected storage has not been independently verified by QA. F3 partial: local copies and manifest verified; independent protected storage unverified by QA.                                                                                                                                                                                                                                                       |
+| F — Monthly backup verification                     | F1 pass; F2 procedure passed; actual expiration pending; F3 partial | F1 inventory thresholds passed; F2 all three recorded files matched, actual expiry pending; F3 refreshed ledger/sentinel hashes matched and manifest regenerated, independent protected storage unverified. |
 | G — Corrected-runtime dashboard check (gate item 7) | Pass (2/2)                      | G2: ownership epoch 10, zero dashboard job failures, healthy deletion records, all three backups preserved. G1 passed on operator evidence (aggregate).                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 ## 8. Reviewer findings
 
-Issues #6–#13 are closed. Two issues remain open, and both stay
-open until Rune closes them after reviewing this final commit:
+Issues #6–#15 are closed. Issue #16 (Terms of Service and Discord
+verification) is deferred. Issue #17 reconciles final documentation.
+Formal Phase 1 acceptance and baseline tagging require Product Owner
+approval after QA and green CI. Phase 2 and production deployment remain
+unauthorized.
 
-- **Issue #14 (open) — live B5 failure, P1-R25.** Corrective
-  delivered at `148656a` (CI #41 green) and follow-up at `b936cff`
-  (CI #42 green); the strengthened live retest passed on `b936cff`.
-  Awaiting Rune's review of the final commit and his decision to
-  close.
-- **Issue #15 (open) — D2/D4/E5 checklist reconciliation.**
-  Reconciliation delivered at `560a21a` (CI #43 green); the
-  restore leg (E3–E5) has since run and passed. Awaiting Rune's
-  review of the final commit and his decision to close.
-
-Formal Phase 1 acceptance and baseline tagging are PENDING Rune's
-independent review of this final commit. Nothing in this report
-claims them. Phase 2 implementation and production deployment
-remain unauthorized.
+CI #45 on `4e4e227` completed successfully (47247048077), independently
+verified by Rune. Issue #17 is documentation-only; its final CI must be
+verified separately. No new runtime tests are claimed.
