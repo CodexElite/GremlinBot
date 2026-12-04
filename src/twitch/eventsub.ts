@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Clock } from '../core/clock.js';
+import { runTwitchOperation } from './operation.js';
 
 /** Normal bot startup has no Twitch adapter installed under the dummy-only gate. */
 export const EVENTSUB_STATE = 'not_implemented' as const;
@@ -25,12 +26,15 @@ interface SocketHandlers {
 export interface SimulatedEventSubProvider {
   readonly simulated: true;
   open(url: string, handlers: SocketHandlers): { close(): void };
-  subscribe(request: {
-    type: SubscriptionType;
-    sessionId: string;
-    userToken: string;
-    broadcasterId: string;
-  }): Promise<void>;
+  subscribe(
+    request: {
+      type: SubscriptionType;
+      sessionId: string;
+      userToken: string;
+      broadcasterId: string;
+    },
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 const sessionMessage = z.object({
@@ -64,11 +68,11 @@ interface EventSubOptions {
   clock: Clock;
   provider: SimulatedEventSubProvider;
   broadcasterId: string;
-  access(reason: 'reconnect' | 'periodic'): Promise<string | undefined>;
+  access(reason: 'reconnect' | 'periodic', signal: AbortSignal): Promise<string | undefined>;
   /** Use the same restore/purge exclusion as TwitchAuth and recheck after each await. */
   permitted(): boolean;
   /** Slice 2 supplies Helix reconciliation. No notification passes a failed barrier. */
-  reconcile(): Promise<void>;
+  reconcile(signal: AbortSignal): Promise<void>;
   notification(message: unknown): void;
 }
 
@@ -99,6 +103,9 @@ export class EventSubClient {
   private failures = 0;
   private lastReconnect: string | undefined;
   private queue = Promise.resolve();
+  private transition = 0;
+  private run = 0;
+  private operation: { controller: AbortController; deadline: number } | undefined;
 
   constructor(private readonly options: EventSubOptions) {
     if (options.provider.simulated !== true)
@@ -116,23 +123,47 @@ export class EventSubClient {
   }
 
   private enqueue(work: () => Promise<void>): Promise<void> {
-    this.queue = this.queue.then(work).catch((error: unknown) => {
-      if (this.enabled)
-        this.backoff(error instanceof EventSubRateLimited ? error.retryAt : undefined);
+    const run = this.run;
+    this.queue = this.queue.then(async () => {
+      if (this.run !== run) return;
+      const transition = this.transition;
+      try {
+        await work();
+      } catch (error) {
+        if (this.enabled && this.transition === transition) {
+          this.backoff(error instanceof EventSubRateLimited ? error.retryAt : undefined);
+        }
+      }
     });
     return this.queue;
+  }
+
+  private async wait<T>(work: (signal: AbortSignal) => Promise<T>, until = Infinity): Promise<T> {
+    const now = this.options.clock.now();
+    const deadline = Math.min(until, now + welcomeTimeout);
+    const controller = new AbortController();
+    const operation = { controller, deadline };
+    this.operation = operation;
+    try {
+      return await runTwitchOperation(work, deadline - now, controller.signal);
+    } finally {
+      if (this.operation === operation) this.operation = undefined;
+    }
   }
 
   /** Start a fresh session, with credential validation before opening the socket. */
   start(): Promise<void> {
     if (this.enabled) return this.queue;
     this.enabled = true;
+    this.stateValue = 'disconnected';
+    this.backoffUntil = 0;
     return this.enqueue(() => this.begin());
   }
 
   /** Stop delivery immediately and wait until the current callback exits. */
   stop(): Promise<void> {
     this.enabled = false;
+    this.run += 1;
     this.closeSessions();
     this.stateValue = 'disconnected';
     return this.queue;
@@ -140,6 +171,23 @@ export class EventSubClient {
 
   /** Check welcome, keepalive and backoff deadlines and validate persistent credentials. */
   poll(): Promise<void> {
+    // The watchdog never waits behind the work it must terminate.
+    if (this.enabled) {
+      if (!this.options.permitted()) {
+        this.block();
+        return this.queue;
+      }
+      const now = this.options.clock.now();
+      if (
+        now >= (this.operation?.deadline ?? Infinity) ||
+        now >= (this.current?.deadline ?? Infinity) ||
+        now >= (this.replacement?.deadline ?? Infinity)
+      ) {
+        this.backoff();
+        return this.queue;
+      }
+    }
+    if (this.operation !== undefined) return this.queue;
     return this.enqueue(async () => {
       if (!this.enabled) return;
       const now = this.options.clock.now();
@@ -155,7 +203,10 @@ export class EventSubClient {
       ) {
         this.backoff();
       } else if (
-        (await this.options.access('periodic')) === undefined ||
+        (await this.wait(
+          (signal) => this.options.access('periodic', signal),
+          this.current?.deadline,
+        )) === undefined ||
         !this.options.permitted()
       ) {
         if (this.enabled) this.block();
@@ -165,7 +216,13 @@ export class EventSubClient {
 
   private async begin(): Promise<void> {
     if (!this.enabled) return;
-    if (!this.options.permitted() || (await this.options.access('reconnect')) === undefined) {
+    if (
+      !this.options.permitted() ||
+      (await this.wait(
+        (signal) => this.options.access('reconnect', signal),
+        this.current?.deadline,
+      )) === undefined
+    ) {
       if (this.enabled) this.block();
       return;
     }
@@ -184,10 +241,10 @@ export class EventSubClient {
     else this.replacement = session;
     session.socket = this.options.provider.open(url, {
       message: (data) => this.enqueue(() => this.message(session, data)),
-      close: () =>
-        this.enqueue(async () => {
-          if (session === this.current || session === this.replacement) this.backoff();
-        }),
+      close: () => {
+        if (session === this.current || session === this.replacement) this.backoff();
+        return this.queue;
+      },
     });
   }
 
@@ -236,7 +293,10 @@ export class EventSubClient {
       const {
         payload: { session: data },
       } = sessionMessage.parse(raw);
-      const token = await this.options.access('reconnect');
+      const token = await this.wait(
+        (signal) => this.options.access('reconnect', signal),
+        this.current?.deadline,
+      );
       if (!this.enabled || session !== this.current) return;
       if (token === undefined || !this.options.permitted()) {
         this.block();
@@ -255,7 +315,10 @@ export class EventSubClient {
     keepaliveDeadline: number,
   ): Promise<void> {
     for (const type of subscriptionTypes) {
-      const userToken = await this.options.access('periodic');
+      const userToken = await this.wait(
+        (signal) => this.options.access('periodic', signal),
+        this.current?.deadline,
+      );
       if (!this.enabled || this.current !== session) return;
       if (!this.options.permitted() || userToken === undefined) {
         this.block();
@@ -265,19 +328,27 @@ export class EventSubClient {
         this.backoff();
         return;
       }
-      await this.options.provider.subscribe({
-        type,
-        sessionId,
-        userToken,
-        broadcasterId: this.options.broadcasterId,
-      });
+      await this.wait(
+        (signal) =>
+          this.options.provider.subscribe(
+            {
+              type,
+              sessionId,
+              userToken,
+              broadcasterId: this.options.broadcasterId,
+            },
+            signal,
+          ),
+        session.deadline,
+      );
     }
     if (!this.enabled || this.current !== session) return;
     if (!this.options.permitted()) {
       this.block();
       return;
     }
-    await this.options.reconcile();
+    session.deadline = keepaliveDeadline;
+    await this.wait((signal) => this.options.reconcile(signal), keepaliveDeadline);
     if (!this.enabled || this.current !== session) return;
     if (!this.options.permitted()) {
       this.block();
@@ -296,7 +367,10 @@ export class EventSubClient {
   }
 
   private async handoff(session: Session): Promise<void> {
-    const userToken = await this.options.access('periodic');
+    const userToken = await this.wait(
+      (signal) => this.options.access('periodic', signal),
+      this.current?.deadline,
+    );
     if (!this.enabled || this.replacement !== session) return;
     if (!this.options.permitted() || userToken === undefined) {
       this.block();
@@ -315,6 +389,8 @@ export class EventSubClient {
   }
 
   private closeSessions(): void {
+    this.transition += 1;
+    this.operation?.controller.abort();
     const current = this.current;
     const replacement = this.replacement;
     this.current = undefined;

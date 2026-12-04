@@ -14,12 +14,16 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { TwitchIdentity } from './token-store.js';
 
-const recordSchema = z.tuple([z.literal(1), z.uuid(), z.enum(['blocked', 'active'])]);
+const recordSchema = z.tuple([
+  z.literal(1),
+  z.uuid(),
+  z.enum(['blocked', 'active', 'refreshing', 'reauthorize']),
+]);
 type RecordBody = z.infer<typeof recordSchema>;
 type RecordKind = 'guard' | 'sentinel';
 export type GuardState =
   | { state: 'missing' | 'unverified' }
-  | { state: 'blocked' | 'active'; generation: string };
+  | { state: RecordBody[2]; generation: string };
 
 /** Injectable durability boundaries for targeted crash/failure simulations. */
 export interface GuardFiles {
@@ -149,8 +153,33 @@ export class CredentialGuard {
   }
 
   /** Commit a new blocked generation before remote revocation invalidates the previous pair. */
-  block(): void {
-    this.commit(randomUUID(), 'blocked');
+  block(): string {
+    const generation = randomUUID();
+    this.commit(generation, 'blocked');
+    return generation;
+  }
+
+  /** Fence the old pair before a provider refresh can spend it. */
+  beginRefresh(generation: string): void {
+    this.transition(generation, 'active', 'refreshing');
+  }
+
+  /** Reopen a completed or definitely unspent refresh attempt. */
+  finishRefresh(generation: string): void {
+    this.transition(generation, 'refreshing', 'active');
+  }
+
+  /** Persist a terminal denial. Neither restart nor a database restore clears it. */
+  requireReauthorization(generation: string, expected: 'active' | 'refreshing'): void {
+    this.transition(generation, expected, 'reauthorize');
+  }
+
+  private transition(generation: string, expected: RecordBody[2], next: RecordBody[2]): void {
+    const current = this.inspect();
+    if (current.state !== expected || current.generation !== generation) {
+      throw new Error('Twitch credential guard changed');
+    }
+    this.commit(generation, next);
   }
 
   /** Re-sign an already authorized generation during an exclusive key rotation. */
@@ -167,7 +196,7 @@ export class CredentialGuard {
     this.commit(generation, 'active');
   }
 
-  private commit(generation: string, state: 'blocked' | 'active'): void {
+  private commit(generation: string, state: RecordBody[2]): void {
     const body: RecordBody = [1, generation, state];
     this.ambiguousWrite = true;
     try {

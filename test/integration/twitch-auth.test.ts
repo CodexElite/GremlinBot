@@ -1,25 +1,32 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TwitchAuth, type SimulatedOAuthProvider } from '../../src/twitch/auth.js';
+import {
+  RefreshNotConsumed,
+  TwitchAuth,
+  type SimulatedOAuthProvider,
+} from '../../src/twitch/auth.js';
 import {
   CredentialGuard,
   durableGuardFiles,
   type GuardFiles,
 } from '../../src/twitch/credential-guard.js';
-import { createOAuthAttempt, TWITCH_REDIRECT } from '../../src/twitch/oauth-loopback.js';
 import {
-  clearRestoredTwitchTokens,
-  TokenCipher,
-  TwitchTokenStore,
-} from '../../src/twitch/token-store.js';
+  createOAuthAttempt,
+  listenForOAuth,
+  TWITCH_REDIRECT,
+} from '../../src/twitch/oauth-loopback.js';
+import { TokenCipher, TwitchTokenStore } from '../../src/twitch/token-store.js';
+import { applyRestoreGate } from '../../src/core/restore-gate.js';
 import { createTestDb } from '../helpers.js';
 
 const identity = { clientId: 'fixture-app', broadcasterId: 'fixture-broadcaster' };
 const key = Buffer.alloc(32, 7);
+const validatedIdentity = { ...identity, scopes: [] };
 const fixturePair = {
   accessToken: 'a'.repeat(59),
   refreshToken: 'b'.repeat(59),
@@ -34,6 +41,7 @@ const rotated = {
 };
 const cleanups: Array<() => void> = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
@@ -61,19 +69,21 @@ function fixture(files?: GuardFiles) {
   };
   let queue: Promise<unknown> = Promise.resolve();
   const permitsTwitch = vi.fn(() => true);
-  const auth = new TwitchAuth({
-    clock,
-    guard,
-    identity,
-    provider,
-    store,
-    permitsTwitch,
-    exclusive(work) {
-      const current = queue.then(work);
-      queue = current.catch(() => undefined);
-      return current;
-    },
-  });
+  const makeAuth = (selectedGuard = guard, selectedStore = store) =>
+    new TwitchAuth({
+      clock,
+      guard: selectedGuard,
+      identity,
+      provider,
+      store: selectedStore,
+      permitsTwitch,
+      exclusive(work) {
+        const current = queue.then(work);
+        queue = current.catch(() => undefined);
+        return current;
+      },
+    });
+  const auth = makeAuth();
   function grant() {
     const generation = guard.stageGrant();
     store.save(fixturePair, generation, clock.now());
@@ -81,7 +91,7 @@ function fixture(files?: GuardFiles) {
     return generation;
   }
   const filesAt = (kind: 'guard' | 'sentinel') => join(dir, `twitch-credential-${kind}.json`);
-  return { db, dir, clock, guard, store, provider, auth, grant, filesAt, permitsTwitch };
+  return { db, dir, clock, guard, store, provider, auth, grant, filesAt, permitsTwitch, makeAuth };
 }
 
 describe('dummy-only Twitch OAuth setup', () => {
@@ -121,7 +131,7 @@ describe('dummy-only Twitch OAuth setup', () => {
   it('passes an IPv4 loopback callback to a simulated exchange and activates persisted ciphertext', async () => {
     const f = fixture();
     f.provider.exchange.mockResolvedValue(fixturePair);
-    f.provider.validate.mockResolvedValue(identity);
+    f.provider.validate.mockResolvedValue(validatedIdentity);
     let response: Promise<number> | undefined;
     await f.auth.authorize((url) => {
       const state = new URL(url).searchParams.get('state');
@@ -141,6 +151,7 @@ describe('dummy-only Twitch OAuth setup', () => {
       });
     }, 'initial');
     expect(await response).toBe(200);
+    await expect(getCallback('/oauth/callback')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
     expect(f.provider.exchange).toHaveBeenCalledOnce();
     expect(f.guard.inspect().state).toBe('active');
     expect(f.auth.status).toBe('ready');
@@ -152,41 +163,51 @@ describe('dummy-only Twitch OAuth setup', () => {
 
 describe('guard, encryption and token lifecycle', () => {
   it.each([
-    'missing guard',
-    'missing sentinel',
-    'corrupt guard',
-    'unreadable sentinel',
-    'mismatched',
-    'blocked',
-    'wrong key',
-  ] as const)(
-    'fails closed on ordinary startup with %s despite an existing token row',
-    async (kind) => {
-      const f = fixture();
-      f.grant();
-      if (kind === 'missing guard') rmSync(f.filesAt('guard'));
-      if (kind === 'missing sentinel') rmSync(f.filesAt('sentinel'));
-      if (kind === 'corrupt guard') writeFileSync(f.filesAt('guard'), 'malformed');
-      if (kind === 'unreadable sentinel') chmodSync(f.filesAt('sentinel'), 0o644);
-      if (kind === 'mismatched') {
-        const previous = readFileSync(f.filesAt('sentinel'));
-        f.guard.block();
-        writeFileSync(f.filesAt('sentinel'), previous);
-      }
-      if (kind === 'blocked') f.guard.block();
-      if (kind === 'wrong key') {
-        const wrong = new CredentialGuard(f.dir, Buffer.alloc(32, 8), identity);
-        expect(wrong.inspect()).toEqual({ state: 'unverified' });
-        f.db.prepare("UPDATE twitch_tokens SET access_token_encrypted = 'invalid'").run();
-      }
-      expect(await f.auth.access('reconnect')).toBeUndefined();
-      expect(f.provider.validate).not.toHaveBeenCalled();
-      expect(f.provider.refresh).not.toHaveBeenCalled();
-      expect(f.store.hasRecord()).toBe(true);
-      if (kind === 'missing guard') expect(() => readFileSync(f.filesAt('guard'))).toThrow();
-      if (kind === 'missing sentinel') expect(() => readFileSync(f.filesAt('sentinel'))).toThrow();
-    },
-  );
+    ['guard', 'missing'],
+    ['sentinel', 'missing'],
+    ['guard', 'corrupt'],
+    ['sentinel', 'corrupt'],
+    ['guard', 'unreadable'],
+    ['sentinel', 'unreadable'],
+  ] as const)('fails closed with %s %s and a valid ciphertext pair', async (record, damage) => {
+    let denyRead = false;
+    const fs: GuardFiles = {
+      ...durableGuardFiles,
+      read(path) {
+        if (denyRead && path.endsWith(`-${record}.json`)) {
+          throw Object.assign(new Error('fixture read denied'), { code: 'EACCES' });
+        }
+        return durableGuardFiles.read(path);
+      },
+    };
+    const f = fixture(fs);
+    const generation = f.grant();
+    if (damage === 'missing') rmSync(f.filesAt(record));
+    if (damage === 'corrupt') writeFileSync(f.filesAt(record), 'malformed');
+    if (damage === 'unreadable') denyRead = true;
+    const fresh = f.makeAuth(new CredentialGuard(f.dir, key, identity, fs));
+    expect(f.store.load(generation)).toEqual(fixturePair);
+    expect(await fresh.access('reconnect')).toBeUndefined();
+    expect(f.provider.validate).not.toHaveBeenCalled();
+    expect(f.provider.refresh).not.toHaveBeenCalled();
+    if (damage === 'missing') expect(() => readFileSync(f.filesAt(record))).toThrow();
+  });
+
+  it('rejects authentic records from different generations and rejects records under the wrong key', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    const previous = readFileSync(f.filesAt('sentinel'));
+    f.guard.block();
+    writeFileSync(f.filesAt('sentinel'), previous);
+    expect(f.store.load(generation)).toEqual(fixturePair);
+    expect(
+      await f.makeAuth(new CredentialGuard(f.dir, key, identity)).access('reconnect'),
+    ).toBeUndefined();
+    const wrong = new CredentialGuard(f.dir, Buffer.alloc(32, 8), identity);
+    expect(wrong.inspect()).toEqual({ state: 'unverified' });
+    expect(await f.makeAuth(wrong).access('reconnect')).toBeUndefined();
+    expect(f.provider.validate).not.toHaveBeenCalled();
+  });
 
   it('authenticates purpose and generation, uses fresh nonces and rotates both fields', async () => {
     const f = fixture();
@@ -211,7 +232,7 @@ describe('guard, encryption and token lifecycle', () => {
   it('validates on startup and hourly, and shares one refresh on concurrent 401 responses', async () => {
     const f = fixture();
     const generation = f.grant();
-    f.provider.validate.mockResolvedValue(identity);
+    f.provider.validate.mockResolvedValue(validatedIdentity);
     f.provider.refresh.mockResolvedValue(rotated);
     expect(await f.auth.access('reconnect')).toBe(fixturePair.accessToken);
     expect(await f.auth.access('periodic')).toBe(fixturePair.accessToken);
@@ -229,7 +250,10 @@ describe('guard, encryption and token lifecycle', () => {
   it('persists a rotated pair before post-refresh validation and blocks a further failed retry', async () => {
     const f = fixture();
     const generation = f.grant();
-    f.provider.validate.mockResolvedValueOnce({ ...identity, broadcasterId: 'unrelated-fixture' });
+    f.provider.validate.mockResolvedValueOnce({
+      ...validatedIdentity,
+      broadcasterId: 'unrelated-fixture',
+    });
     f.provider.refresh.mockResolvedValue(rotated);
     f.provider.validate.mockRejectedValueOnce(new Error('simulated timeout'));
     expect(await f.auth.access('reconnect')).toBeUndefined();
@@ -261,26 +285,47 @@ describe('guard, encryption and token lifecycle', () => {
       expect(await f.auth.access('reconnect')).toBeUndefined();
       expect(f.provider.validate).not.toHaveBeenCalled();
       expect(f.guard.inspect().state).toBe('unverified');
+      const freshGuard = new CredentialGuard(f.dir, key, identity);
+      if (failure === 'before write') {
+        // No durable evidence changed and no remote action ran. The new
+        // instance cannot infer the old process's failed revoke intent.
+        expect(freshGuard.inspect().state).toBe('active');
+        f.provider.validate.mockResolvedValueOnce(validatedIdentity);
+        expect(await f.makeAuth(freshGuard).access('reconnect')).toBe(fixturePair.accessToken);
+      } else {
+        expect(freshGuard.inspect().state).toBe('unverified');
+        expect(await f.makeAuth(freshGuard).access('reconnect')).toBeUndefined();
+      }
     },
   );
 
   it('commits the block before revoke and strips a restored token pair without touching the guard', async () => {
     const f = fixture();
     const generation = f.grant();
+    const observed: string[] = [];
     f.provider.revoke.mockImplementation(async () => {
-      expect(f.guard.inspect().state).toBe('blocked');
+      observed.push(f.guard.inspect().state);
       return false;
     });
     expect(await f.auth.revoke(async () => undefined)).toBe(false);
     expect(f.auth.status).toBe('revocation-pending');
     expect(f.provider.revoke).toHaveBeenCalledOnce();
+    expect(observed).toEqual(['blocked']);
     expect(f.guard.inspect().state).toBe('blocked');
     expect(f.store.hasRecord()).toBe(false);
     const blocked = readFileSync(f.filesAt('guard'));
     // Model a database restore of the old grants with the external guard left in place.
     f.store.save(fixturePair, generation, 1_000);
-    clearRestoredTwitchTokens(f.db);
-    expect(f.store.hasRecord()).toBe(false);
+    const reapplyAfterRestore = vi.fn(async () => {
+      expect(f.store.hasRecord()).toBe(true);
+      return { resumed: 0, completed: 1, failed: [] };
+    });
+    const clearRestoreMarker = vi.fn(() => {
+      expect(f.store.hasRecord()).toBe(false);
+      expect(reapplyAfterRestore).toHaveBeenCalledOnce();
+    });
+    await applyRestoreGate(f.db, { clearRestoreMarker }, { reapplyAfterRestore });
+    expect(clearRestoreMarker).toHaveBeenCalledOnce();
     expect(readFileSync(f.filesAt('guard'))).toEqual(blocked);
     expect(await f.auth.access('reconnect')).toBeUndefined();
     expect(f.provider.validate).not.toHaveBeenCalled();
@@ -290,7 +335,13 @@ describe('guard, encryption and token lifecycle', () => {
     const f = fixture();
     f.grant();
     rmSync(f.filesAt('guard'));
-    clearRestoredTwitchTokens(f.db);
+    await applyRestoreGate(
+      f.db,
+      { clearRestoreMarker: vi.fn() },
+      {
+        reapplyAfterRestore: async () => ({ resumed: 0, completed: 0, failed: [] }),
+      },
+    );
     expect(f.store.hasRecord()).toBe(false);
     expect(await f.auth.access('reconnect')).toBeUndefined();
     expect(f.provider.validate).not.toHaveBeenCalled();
@@ -311,9 +362,9 @@ describe('guard, encryption and token lifecycle', () => {
       entered();
       return response;
     });
-    f.provider.revoke.mockImplementationOnce(async (token) => {
-      expect(token).toBe(rotated.accessToken);
-      expect(f.guard.inspect().state).toBe('blocked');
+    const observed: Array<{ token: string; state: string }> = [];
+    f.provider.revoke.mockImplementationOnce(async (received) => {
+      observed.push({ token: received, state: f.guard.inspect().state });
       return true;
     });
     f.provider.subscriptionsCleared.mockResolvedValueOnce(true);
@@ -324,7 +375,229 @@ describe('guard, encryption and token lifecycle', () => {
     release(rotated);
     expect(await refreshing).toBeUndefined();
     expect(await revoking).toBe(true);
+    expect(observed).toEqual([{ token: rotated.accessToken, state: 'blocked' }]);
     expect(f.store.hasRecord()).toBe(false);
     expect(f.provider.subscriptionsCleared).toHaveBeenCalledOnce();
+  });
+});
+
+function getCallback(path: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    get({ host: '127.0.0.1', port: 43821, path, headers: { Host: 'localhost:43821' } }, (res) => {
+      res.resume();
+      res.once('end', () => resolve(res.statusCode ?? 0));
+      res.once('error', reject);
+    }).once('error', reject);
+  });
+}
+
+describe('QA-24 corrections', () => {
+  it('keeps both the current and reconstructed auth blocked when transport quiesce rejects', async () => {
+    const f = fixture();
+    f.grant();
+    let duringQuiesce: string | undefined;
+    expect(
+      await f.auth.revoke(async () => {
+        duringQuiesce = f.guard.inspect().state;
+        throw new Error('fixture quiesce failed');
+      }),
+    ).toBe(false);
+    expect(duringQuiesce).toBe('blocked');
+    expect(f.auth.status).toBe('revocation-pending');
+    expect(await f.auth.access('reconnect')).toBeUndefined();
+    expect(
+      await f.makeAuth(new CredentialGuard(f.dir, key, identity)).access('reconnect'),
+    ).toBeUndefined();
+    expect(f.provider.revoke).not.toHaveBeenCalled();
+    expect(f.provider.validate).not.toHaveBeenCalled();
+  });
+
+  it.each(['block', 'beginRefresh'] as const)(
+    'refuses a valid pair after a child process dies immediately after durable %s',
+    async (action) => {
+      const f = fixture();
+      const generation = f.grant();
+      const child = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '-e',
+          `import { CredentialGuard } from './src/twitch/credential-guard.ts';
+         const guard = new CredentialGuard(process.env.FIXTURE_GUARD_DIR, Buffer.alloc(32, 7), { clientId: 'fixture-app', broadcasterId: 'fixture-broadcaster' });
+         guard[${JSON.stringify(action)}](process.env.FIXTURE_GENERATION);
+         process.kill(process.pid, 'SIGKILL');`,
+        ],
+        {
+          env: { ...process.env, FIXTURE_GUARD_DIR: f.dir, FIXTURE_GENERATION: generation },
+          timeout: 5000,
+        },
+      );
+      expect(child.signal, child.stderr?.toString()).toBe('SIGKILL');
+      const rebuiltGuard = new CredentialGuard(f.dir, key, identity);
+      expect(rebuiltGuard.inspect().state).toBe(action === 'block' ? 'blocked' : 'refreshing');
+      expect(f.store.load(generation)).toEqual(fixturePair);
+      expect(await f.makeAuth(rebuiltGuard).access('reconnect')).toBeUndefined();
+      expect(f.provider.validate).not.toHaveBeenCalled();
+      expect(f.provider.refresh).not.toHaveBeenCalled();
+    },
+  );
+
+  it('persists terminal refresh failure and never tries the spent pair again after restart', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    f.provider.refresh.mockRejectedValueOnce(new Error('fixture invalid grant'));
+    expect(await f.auth.access('unauthorized')).toBeUndefined();
+    const rebuilt = new CredentialGuard(f.dir, key, identity);
+    expect(rebuilt.inspect()).toEqual({ state: 'reauthorize', generation });
+    const fresh = f.makeAuth(rebuilt);
+    expect(await fresh.access('reconnect')).toBeUndefined();
+    expect(fresh.status).toBe('reauthorize');
+    expect(f.provider.refresh).toHaveBeenCalledOnce();
+    expect(f.provider.validate).not.toHaveBeenCalled();
+  });
+
+  it('backs off a definitively unspent refresh and can retry later', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    f.provider.refresh
+      .mockRejectedValueOnce(new RefreshNotConsumed())
+      .mockResolvedValueOnce(rotated);
+    f.provider.validate.mockResolvedValue(validatedIdentity);
+    expect(await f.auth.access('unauthorized')).toBeUndefined();
+    expect(f.auth.status).toBe('retry-later');
+    expect(new CredentialGuard(f.dir, key, identity).inspect()).toEqual({
+      state: 'active',
+      generation,
+    });
+    expect(await f.auth.access('unauthorized')).toBeUndefined();
+    expect(f.provider.refresh).toHaveBeenCalledOnce();
+    f.clock.now.mockReturnValue(31_000);
+    expect(await f.auth.access('unauthorized')).toBe(rotated.accessToken);
+    expect(f.provider.refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['missing', 'extra'] as const)(
+    'rejects %s scope evidence on validation before exposing a token',
+    async (kind) => {
+      const f = fixture();
+      f.grant();
+      f.provider.validate.mockResolvedValueOnce(
+        kind === 'missing' ? identity : { ...identity, scopes: ['chat:read'] },
+      );
+      expect(await f.auth.access('reconnect')).toBeUndefined();
+      expect(f.guard.inspect().state).toBe('reauthorize');
+      expect(f.provider.refresh).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a refresh pair with additional scopes and leaves the previous row fenced', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    f.provider.refresh.mockResolvedValueOnce({ ...rotated, scopes: ['chat:read'] });
+    expect(await f.auth.access('unauthorized')).toBeUndefined();
+    expect(f.store.load(generation)).toEqual(fixturePair);
+    expect(f.guard.inspect().state).toBe('reauthorize');
+    expect(f.provider.validate).not.toHaveBeenCalled();
+  });
+
+  it('rejects an OAuth exchange with additional scopes and shuts down the local listener', async () => {
+    const f = fixture();
+    f.provider.exchange.mockResolvedValueOnce({ ...fixturePair, scopes: ['chat:read'] });
+    let response: Promise<number> | undefined;
+    await expect(
+      f.auth.authorize((url) => {
+        const state = new URL(url).searchParams.get('state');
+        response = getCallback(`/oauth/callback?code=fixture-code&state=${state}`);
+      }, 'initial'),
+    ).rejects.toThrow('requires owner attention');
+    expect(await response).toBe(200);
+    expect(f.provider.validate).not.toHaveBeenCalled();
+    expect(f.store.hasRecord()).toBe(false);
+    await expect(getCallback('/oauth/callback')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+  });
+
+  it('uses fresh state, then closes a rejected callback and an unanswered attempt at its timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const clock = { now: () => 1_000 };
+    let observed: string | undefined;
+    let firstResponse: Promise<number> | undefined;
+    const rejected = listenForOAuth(clock, identity.clientId, (url) => {
+      observed = new URL(url).searchParams.get('state') ?? undefined;
+      firstResponse = getCallback('/oauth/callback?code=fixture-code&state=wrong');
+    });
+    await expect(rejected).rejects.toThrow('did not complete');
+    expect(await firstResponse).toBe(400);
+    await expect(getCallback('/oauth/callback')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+    let notify!: (url: string) => void;
+    const listening = new Promise<string>((resolve) => {
+      notify = resolve;
+    });
+    const timeout = listenForOAuth(clock, identity.clientId, notify);
+    const capture = expect(timeout).rejects.toThrow('did not complete');
+    const url = await listening;
+    expect(new URL(url).searchParams.get('state')).not.toBe(observed);
+    await vi.advanceTimersByTimeAsync(300_000);
+    await capture;
+    await expect(getCallback('/oauth/callback')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+  });
+
+  it('refuses both keys after rotation is interrupted between authenticated records', async () => {
+    const f = fixture();
+    f.grant();
+    const next = Buffer.alloc(32, 8);
+    const nextGuard = new CredentialGuard(f.dir, next, identity, {
+      ...durableGuardFiles,
+      durableReplace(dir, name, value) {
+        if (name.includes('sentinel'))
+          throw new Error('fixture interruption between rotation writes');
+        durableGuardFiles.durableReplace(dir, name, value);
+      },
+    });
+    await expect(
+      f.auth.rotate(new TokenCipher('next-fixture-key', next, identity), nextGuard),
+    ).rejects.toThrow('owner recovery');
+    for (const material of [key, next]) {
+      const rebuilt = new CredentialGuard(f.dir, material, identity);
+      expect(rebuilt.inspect().state).toBe('unverified');
+      expect(await f.makeAuth(rebuilt).access('reconnect')).toBeUndefined();
+    }
+    expect(f.provider.validate).not.toHaveBeenCalled();
+  });
+
+  it('leaves the restore marker standing if replay or clearing restored tokens fails', async () => {
+    const f = fixture();
+    f.grant();
+    const clearRestoreMarker = vi.fn();
+    await expect(
+      applyRestoreGate(
+        f.db,
+        { clearRestoreMarker },
+        {
+          reapplyAfterRestore: async () => ({
+            resumed: 0,
+            completed: 0,
+            failed: [{ hash: 'fixture', error: 'failed' }],
+          }),
+        },
+      ),
+    ).rejects.toThrow('refusing to start');
+    expect(f.store.hasRecord()).toBe(true);
+    expect(clearRestoreMarker).not.toHaveBeenCalled();
+    f.db.exec(
+      "CREATE TRIGGER fixture_no_token_clear BEFORE DELETE ON twitch_tokens BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+    );
+    await expect(
+      applyRestoreGate(
+        f.db,
+        { clearRestoreMarker },
+        {
+          reapplyAfterRestore: async () => ({ resumed: 0, completed: 1, failed: [] }),
+        },
+      ),
+    ).rejects.toThrow('fixture');
+    expect(f.store.hasRecord()).toBe(true);
+    expect(clearRestoreMarker).not.toHaveBeenCalled();
   });
 });

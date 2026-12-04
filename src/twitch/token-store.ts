@@ -12,7 +12,7 @@ const tokenPairSchema = z.object({
   accessToken: z.string().min(1),
   refreshToken: z.string().min(1),
   expiresAt: z.number().int().positive(),
-  scopes: z.array(z.string()),
+  scopes: z.array(z.string()).length(0),
 });
 
 /** Validated token pair. Never pass this object to status or logging. */

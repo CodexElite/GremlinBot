@@ -42,9 +42,11 @@ function fixture() {
     }),
     subscribe: vi.fn<SimulatedEventSubProvider['subscribe']>().mockResolvedValue(undefined),
   };
-  const access = vi.fn<() => Promise<string | undefined>>().mockResolvedValue(token);
+  const access = vi
+    .fn<(reason: 'reconnect' | 'periodic', signal: AbortSignal) => Promise<string | undefined>>()
+    .mockResolvedValue(token);
   const permitted = vi.fn(() => true);
-  const reconcile = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  const reconcile = vi.fn<(signal: AbortSignal) => Promise<void>>().mockResolvedValue(undefined);
   const notification = vi.fn();
   const client = new EventSubClient({
     clock,
@@ -178,5 +180,106 @@ describe('simulated EventSub lifecycle', () => {
     f.clock.now.mockReturnValue(60_000);
     await f.client.poll();
     expect(f.provider.open).toHaveBeenCalledTimes(2);
+  });
+});
+
+function stalled<T>() {
+  let resolve!: (value: T) => void;
+  let record!: (signal: AbortSignal) => void;
+  const entered = new Promise<AbortSignal>((ready) => {
+    record = ready;
+  });
+  const unresolved = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return {
+    entered,
+    resolve,
+    work(signal: AbortSignal): Promise<T> {
+      record(signal);
+      return unresolved;
+    },
+  };
+}
+
+describe('QA-24-05 stalled transport operations', () => {
+  it('poll cancels a stalled pre-session access and ignores its late token', async () => {
+    const f = fixture();
+    const gate = stalled<string | undefined>();
+    f.access.mockImplementationOnce((_reason, signal) => gate.work(signal));
+    const initial = f.client.start();
+    const signal = await gate.entered;
+    f.clock.now.mockReturnValue(11_000);
+    await f.client.poll();
+    await initial;
+    expect(signal.aborted).toBe(true);
+    expect(f.client.state).toBe('backoff');
+    gate.resolve(token);
+    expect(f.provider.open).not.toHaveBeenCalled();
+  });
+
+  it('poll expires welcome while subscription is stalled and detached from the queue', async () => {
+    const f = fixture();
+    const gate = stalled<void>();
+    f.provider.subscribe.mockImplementationOnce((_request, signal) => gate.work(signal));
+    await f.client.start();
+    const welcoming = f.socket(1).handlers.message(welcome('old'));
+    const signal = await gate.entered;
+    f.clock.now.mockReturnValue(11_000);
+    await f.client.poll();
+    await welcoming;
+    expect(signal.aborted).toBe(true);
+    expect(f.socket(1).close).toHaveBeenCalledOnce();
+    expect(f.reconcile).not.toHaveBeenCalled();
+    gate.resolve(undefined);
+    expect(f.provider.subscribe).toHaveBeenCalledOnce();
+  });
+
+  it('stop returns during stalled reconciliation and late completion cannot publish or reconnect', async () => {
+    const f = fixture();
+    const gate = stalled<void>();
+    f.reconcile.mockImplementationOnce((signal) => gate.work(signal));
+    await f.client.start();
+    const welcoming = f.socket(1).handlers.message(welcome('old'));
+    const signal = await gate.entered;
+    const queued = f.socket(1).handlers.message(message('notification', 'late-fixture'));
+    await f.client.stop();
+    expect(signal.aborted).toBe(true);
+    expect(f.client.state).toBe('disconnected');
+    expect(f.socket(1).close).toHaveBeenCalledOnce();
+    gate.resolve(undefined);
+    await Promise.all([queued, welcoming, f.client.poll()]);
+    expect(f.notification).not.toHaveBeenCalled();
+    expect(f.provider.open).toHaveBeenCalledOnce();
+  });
+
+  it('does not open a socket for a start queued before stop and immediate restart', async () => {
+    const f = fixture();
+    const previous = f.client.start();
+    const stopping = f.client.stop();
+    await Promise.all([previous, stopping, f.client.start()]);
+    expect(f.provider.open).toHaveBeenCalledOnce();
+    expect(f.client.state).toBe('awaiting-welcome');
+  });
+
+  it('enforces an operation deadline without a queued or external poll', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = fixture();
+      const gate = stalled<void>();
+      f.reconcile.mockImplementationOnce((signal) => gate.work(signal));
+      await f.client.start();
+      const welcoming = f.socket(1).handlers.message(welcome('old'));
+      const signal = await gate.entered;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await welcoming;
+      expect(signal.aborted).toBe(true);
+      expect(f.client.state).toBe('backoff');
+      expect(f.socket(1).close).toHaveBeenCalledOnce();
+      gate.resolve(undefined);
+      expect(f.notification).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
