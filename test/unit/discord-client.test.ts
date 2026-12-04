@@ -358,3 +358,18 @@ it('reports ambiguous Twitch history without changing the Phase 1 ledger status'
   expect(status).toContain('Tombstone file: ok');
   expect(status).not.toContain('publishing refused');
 });
+
+it('surfaces announcement queue and reconciliation outcomes', () => {
+  const status = formatStatus({
+    ...STATUS,
+    announcementJobs: {
+      pending: 2,
+      dispatching: 1,
+      needsReview: 3,
+      dead: 1,
+      recovery: { delivered: 7, missing: 4, uncertain: 5 },
+    },
+  });
+  expect(status).toContain('Announcement jobs: 2 pending · 1 dispatching · 3 need review · 1 dead');
+  expect(status).toContain('Announcement recovery: 7 adopted · 4 confirmed missing · 5 uncertain');
+});

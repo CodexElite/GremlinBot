@@ -83,7 +83,9 @@ function describeResult(result: PurgeResult, kind: 'person' | 'guild'): string {
     lines.push(
       `Deletion did NOT complete (${result.error ?? 'unknown'}). Removed so far — ${formatCounts(result.counts)}. ` +
         `Still present — ${formatCounts(result.remaining)}. ` +
-        'Re-run the purge to resume it; nothing was reported as complete that was not.',
+        (result.error === 'announcement-outcome-unresolved'
+          ? 'Resolve the outstanding announcement outcome before requesting a fresh purge confirmation.'
+          : 'Re-run the purge to resume it; nothing was reported as complete that was not.'),
     );
   }
   lines.push(formatAgeOut(result.ageOut));
