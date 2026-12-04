@@ -29,6 +29,7 @@ export interface SimulatedEventSubProvider {
   subscribe(
     request: {
       type: SubscriptionType;
+      version: '1' | '2';
       sessionId: string;
       userToken: string;
       broadcasterId: string;
@@ -73,7 +74,7 @@ interface EventSubOptions {
   permitted(): boolean;
   /** Slice 2 supplies Helix reconciliation. No notification passes a failed barrier. */
   reconcile(signal: AbortSignal): Promise<void>;
-  notification(message: unknown): void;
+  notification(message: unknown, signal: AbortSignal): void | Promise<void>;
 }
 
 function reconnectEndpoint(value: string | null | undefined): string {
@@ -284,7 +285,9 @@ export class EventSubClient {
     if (type === 'session_keepalive' || type === 'notification' || type === 'session_reconnect') {
       session.deadline = now + session.keepaliveMs;
     }
-    if (type === 'notification') this.options.notification(raw);
+    if (type === 'notification') {
+      await this.wait(async (signal) => this.options.notification(raw, signal), session.deadline);
+    }
     if (
       type === 'session_reconnect' &&
       this.replacement === undefined &&
@@ -333,6 +336,7 @@ export class EventSubClient {
           this.options.provider.subscribe(
             {
               type,
+              version: type === 'channel.update' ? '2' : '1',
               sessionId,
               userToken,
               broadcasterId: this.options.broadcasterId,

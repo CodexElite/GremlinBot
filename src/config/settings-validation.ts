@@ -35,6 +35,7 @@ const BOOLEAN_KEYS: ReadonlySet<string> = new Set([
   'guild_purge_enabled',
   'dashboard_show_support_slot',
   'live_announce_enabled',
+  'late_announce_enabled',
   'recap_enabled',
 ]);
 

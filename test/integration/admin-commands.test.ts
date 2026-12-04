@@ -862,7 +862,8 @@ describe('admin commands — config view and privacy', () => {
       options: { subcommand: 'view' },
     });
     const content = expectEphemeral(reply);
-    expect(content).toMatch(/^Settings \(30\):\n/);
+    expect(content).toMatch(/^Settings \(31\):\n/);
+    expect(content).toContain('late_announce_enabled: (not set)');
     expect(content).toContain(`dashboard_channel_id: ${CHANNEL_ID}`);
     expect(content).toContain('timezone: (not set)');
     expect(content).toContain('branding_name: (not set)');

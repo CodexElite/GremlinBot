@@ -1,4 +1,10 @@
-import { ActionRowBuilder, ButtonBuilder, ContainerBuilder, TextDisplayBuilder } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ContainerBuilder,
+  escapeMarkdown,
+  TextDisplayBuilder,
+} from 'discord.js';
 import {
   DASHBOARD_ALLOWED_MENTIONS,
   DASHBOARD_MARKER,
@@ -42,6 +48,7 @@ export interface DashboardLiveState {
   title: string;
   category: string | null;
   startedAtUtcMs: number;
+  recovered?: boolean;
 }
 
 /**
@@ -548,12 +555,19 @@ export function buildDashboardPayload(input: DashboardRenderInput): BuiltDashboa
     input.live === null
       ? null
       : {
-          title: truncateText(input.live.title, MAX_LIVE_TITLE_LENGTH),
+          title: truncateText(
+            escapeMarkdown(normalizeLineText(input.live.title)),
+            MAX_LIVE_TITLE_LENGTH,
+          ),
           category:
             input.live.category === null
               ? null
-              : truncateText(input.live.category, MAX_LIVE_CATEGORY_LENGTH),
+              : truncateText(
+                  escapeMarkdown(normalizeLineText(input.live.category)),
+                  MAX_LIVE_CATEGORY_LENGTH,
+                ),
           startedAtUtcMs: input.live.startedAtUtcMs,
+          recovered: input.live.recovered === true,
         };
   // Optional links are lenient at render time (P1-R09): an invalid
   // stored URL drops its button and yields a diagnostic — it never
@@ -572,7 +586,7 @@ export function buildDashboardPayload(input: DashboardRenderInput): BuiltDashboa
     stable.push(weeklyFocus(focusText));
   }
   if (live !== null) {
-    stable.push(liveNowBlock(live.title, live.category, live.startedAtUtcMs));
+    stable.push(liveNowBlock(live.title, live.category, live.startedAtUtcMs, live.recovered));
   }
   stable.push(textDisplay(formatUpcomingWeek(input.instances, input.timezone, input.nowUtcMs)));
   if (input.showSupportSlot) stable.push(supportSlot());

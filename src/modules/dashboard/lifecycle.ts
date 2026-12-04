@@ -155,6 +155,8 @@ export interface DashboardLifecycleDeps {
   audit: AuditRepository;
   settings: SettingsService;
   schedule: DashboardScheduleRead;
+  /** Optional reconciled Twitch projection, read at dispatch like schedule state. */
+  live?: () => DashboardRenderInput['live'];
   gateway: DashboardGateway;
   lock: InstanceLock;
   clock: Clock;
@@ -367,8 +369,7 @@ export class DashboardLifecycle {
   }
 
   /** Assemble the render input from current DB state (Slice 2
-   * handoff): settings + schedule + injected clock. Live state is
-   * null in Phase 1; VOD URLs arrive with stream records in Phase 2. */
+   * handoff): settings, schedule, reconciled Twitch state, and clock. */
   private renderInput(now: number): DashboardRenderInput {
     const timezone = this.deps.schedule.getTimezone();
     const window = upcomingWindowUtcMs(timezone, now);
@@ -383,7 +384,7 @@ export class DashboardLifecycle {
       showSupportSlot: this.deps.settings.get('dashboard_show_support_slot') === 'true',
       twitchUrl: this.deps.settings.get('twitch_channel_url') ?? null,
       vodUrl: null,
-      live: null,
+      live: this.deps.live?.() ?? null,
     };
   }
 
