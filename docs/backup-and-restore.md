@@ -213,9 +213,11 @@ time:
    is a prediction; the check is that those exact files are really
    gone from the backup inventory. Until the bot exposes this as a
    command, list the backup directory and the database directory (including
-   hidden files). Check recorded `.deployment-snapshot-*` names in the latter;
-   these recovery files have no scheduled rotation. Confirm that none of the
-   recorded filenames remain; if a recorded file is still
+   hidden files). Check every `.deployment-snapshot-*` name in the latter, not only
+   filenames in the purge-time snapshot: an interrupted restore can leave
+   an unrecorded stage containing the same pre-purge data. These recovery
+   files have no scheduled rotation. Confirm that no staged or recorded file
+   remains; if one is still
    present past its age-out date, rotation has stalled — investigate
    before the next purge. If the inventory cannot be read at all, the
    expiry state is **unknown**, never verified: fix backup access

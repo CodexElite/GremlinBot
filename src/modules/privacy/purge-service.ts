@@ -308,15 +308,17 @@ export function verifyBackupExpiry(
   ) {
     return { state: 'unknown', remaining: [] };
   }
-  // An empty snapshot WAS recorded: no backups existed at purge
-  // time, so there is nothing that could contain the identifier —
-  // expiry is vacuously verified.
-  if (snapshot.length === 0) {
-    return { state: 'verified', remaining: [] };
-  }
   const inventory = purgeInventory(backupDir, dataDir);
   if (inventory.state === 'unknown') return { state: 'unknown', remaining: [] };
   const present = new Set(inventory.backups.map((backup) => backup.name));
+  const restoreFiles = inventory.backups
+    .map((backup) => backup.name)
+    .filter((name) => name.startsWith('.deployment-snapshot-'));
+  if (restoreFiles.length > 0) return { state: 'pending', remaining: restoreFiles };
+  // An empty snapshot WAS recorded: no backups existed at purge
+  // time, so there is nothing that could contain the identifier —
+  // expiry is vacuously verified when no staged restore copy remains.
+  if (snapshot.length === 0) return { state: 'verified', remaining: [] };
   const remaining = snapshot.filter((entry) => present.has(entry.name)).map((entry) => entry.name);
   return remaining.length === 0
     ? { state: 'verified', remaining: [] }
@@ -1022,15 +1024,18 @@ export class PurgeService {
     ageOut: AgeOutInfo,
     now: number,
   ): void {
-    const patch: Partial<TombstoneEntry> = {
+    const patch: Partial<Omit<TombstoneEntry, 'backupsAtPurge'>> & {
+      backupsAtPurge?: TombstoneEntry['backupsAtPurge'] | undefined;
+    } = {
       status: 'completed',
       completedAt: now,
       predictionAssured: ageOut.predictionAssured,
       counts: { ...counts },
       updatedAt: now,
-      ...(ageOut.inventory === 'unknown'
-        ? {}
-        : { backupsAtPurge: ageOut.snapshot.map((snapshot) => ({ ...snapshot })) }),
+      backupsAtPurge:
+        ageOut.inventory === 'unknown'
+          ? undefined
+          : ageOut.snapshot.map((snapshot) => ({ ...snapshot })),
     };
     if (ageOut.ageOutAt !== null) patch.ageOutAt = ageOut.ageOutAt;
     this.deps.tombstones.updateEntry(hash, patch);

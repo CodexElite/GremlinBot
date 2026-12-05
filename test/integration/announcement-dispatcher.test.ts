@@ -269,6 +269,7 @@ it('allows only the guild owner to perform read-only recheck under a standing re
     join(f.dir, RESTORE_MARKER_FILENAME),
     JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(base).toISOString() }),
   );
+  vi.spyOn(f.tombstones, 'hasKnownPublicationGate').mockReturnValue(true);
   f.db.prepare("UPDATE outbox_jobs SET state = 'needs_review', payload = ?").run(
     JSON.stringify({
       guildId: FIXTURES.guildId,
@@ -335,6 +336,30 @@ it('allows only the guild owner to perform read-only recheck under a standing re
   expect(f.gateway.send).not.toHaveBeenCalled();
 });
 
+it('refuses under-gate recheck when the publication block is not a known privacy gate', async () => {
+  const f = fixture();
+  writeFileSync(
+    join(f.dir, RESTORE_MARKER_FILENAME),
+    JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(base).toISOString() }),
+  );
+  vi.spyOn(f.tombstones, 'hasKnownPublicationGate').mockReturnValue(false);
+  await expect(
+    f.makeDispatcher().disposition(
+      {
+        userId: FIXTURES.ownerId,
+        guildOwnerId: FIXTURES.ownerId,
+        memberPresent: true,
+        roleIds: [],
+      },
+      f.id,
+      'recheck',
+      f.signal,
+    ),
+  ).rejects.toThrow('not authorized');
+  expect(f.gateway.history).not.toHaveBeenCalled();
+  expect(f.job()?.state).toBe('pending');
+});
+
 it('parks an incomplete under-gate history read in needs_review with a visible reason', async () => {
   const f = fixture();
   const streamId = (
@@ -346,6 +371,7 @@ it('parks an incomplete under-gate history read in needs_review with a visible r
     join(f.dir, RESTORE_MARKER_FILENAME),
     JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(base).toISOString() }),
   );
+  vi.spyOn(f.tombstones, 'hasKnownPublicationGate').mockReturnValue(true);
   f.db.prepare("UPDATE outbox_jobs SET state = 'needs_review', payload = ?").run(
     JSON.stringify({
       guildId: FIXTURES.guildId,

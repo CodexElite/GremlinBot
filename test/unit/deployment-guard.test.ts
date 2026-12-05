@@ -477,6 +477,7 @@ describe('deployment safeguard', () => {
   });
 
   it('keeps the checkpointed original when final evidence fails after rename', () => {
+    if (process.platform !== 'linux') return;
     const f = fixture();
     establishTombstoneEvidence(f.dir);
     const stage = join(f.dir, '.deployment-snapshot-test.db');

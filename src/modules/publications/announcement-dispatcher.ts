@@ -65,7 +65,10 @@ interface Options {
   db: Database.Database;
   clock: Clock;
   lock: Pick<InstanceLock, 'instanceId' | 'ownershipEpoch' | 'verifyOwnership' | 'markLost'>;
-  tombstones: Pick<TombstoneStore, 'canPublish' | 'privacyGeneration' | 'scrubProviderText'>;
+  tombstones: Pick<
+    TombstoneStore,
+    'canPublish' | 'hasKnownPublicationGate' | 'privacyGeneration' | 'scrubProviderText'
+  >;
   settings: SettingsService;
   audit: AuditRepository;
   /** The same serialized executor used by purge and the existing dashboard lifecycle. */
@@ -130,7 +133,11 @@ export class AnnouncementDispatcher {
     return this.options.runExclusive(async () => {
       const tier = resolveActorTier(actor, this.options.settings);
       const underGate = !this.options.tombstones.canPublish();
-      if (tier === 'member' || (underGate && (tier !== 'owner' || action !== 'recheck'))) {
+      const knownGate = this.options.tombstones.hasKnownPublicationGate();
+      if (
+        tier === 'member' ||
+        (underGate && (!knownGate || tier !== 'owner' || action !== 'recheck'))
+      ) {
         this.options.audit.record(
           { actorId: actor.userId, action: 'announcement.disposition.denied', detail: {} },
           this.options.clock.now(),
@@ -197,7 +204,7 @@ export class AnnouncementDispatcher {
     if (this.stopped || lock.ownershipEpoch !== fence.epoch || !lock.verifyOwnership()) this.lost();
     if (
       fence.signal.aborted ||
-      (!fence.readOnly && !tombstones.canPublish()) ||
+      (fence.readOnly ? !tombstones.hasKnownPublicationGate() : !tombstones.canPublish()) ||
       tombstones.privacyGeneration !== fence.privacy
     )
       throw new PublicationBlocked();

@@ -29,7 +29,7 @@ No postcondition authorizes `/announce` collection or provider activation. The o
 
 ### Authority
 
-A standing restore marker or unfinished tombstone gate requires explicit guild-owner authority for read-only reconciliation. A moderator may use ordinary Slice 3 recheck under an open publication gate, but may not initiate or complete an under-gate recovery read.
+A standing restore marker or unfinished tombstone gate requires explicit guild-owner authority for read-only reconciliation, and only when the persisted tombstone ledger and keys are readable and healthy. The guard revalidates that known gate around the history read; an unknown or corrupt privacy state permits no reconciliation. A moderator may use ordinary Slice 3 recheck under an open publication gate, but may not initiate or complete an under-gate recovery read.
 
 Authority is server-side and checked before validation. The audit record contains actor ID, stable command/action, UTC timestamp and outcome only; it must not contain manual text, credentials, channel content or provider response bodies. A failed or non-ephemeral acknowledgment causes no mutation and no external read.
 

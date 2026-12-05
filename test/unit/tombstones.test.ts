@@ -22,6 +22,7 @@ import {
   TombstoneKeyError,
   nodeTombstoneFs,
   TombstoneStore,
+  RESTORE_MARKER_FILENAME,
   TOMBSTONE_FILENAME,
   TOMBSTONE_SENTINEL_FILENAME,
   type TombstoneFs,
@@ -230,6 +231,31 @@ describe('tombstone store — file, gate, and verification (P1-12, P1-25, F-3)',
     store.clearRestoreMarker();
     expect(store.restoreMarkerPresent()).toBe(false);
     expect(store.canPublish()).toBe(true);
+  });
+
+  it('classifies only a readable, established restore or purge gate as known', () => {
+    if (process.platform !== 'linux') return;
+    const { store, dir } = makeTestTombstones();
+    const { hash, keyVersion } = store.computeHash('person', TARGET);
+    store.writeEntry({
+      hash,
+      kind: 'person',
+      keyVersion,
+      status: 'completed',
+      completedAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      steps: [],
+      counts: {},
+    });
+    writeFileSync(
+      join(dir, RESTORE_MARKER_FILENAME),
+      JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(0).toISOString() }),
+    );
+    expect(store.hasKnownPublicationGate()).toBe(true);
+
+    writeFileSync(store.filePath, '{corrupt');
+    expect(store.hasKnownPublicationGate()).toBe(false);
   });
 
   it('createTestDb is unaffected: the store lives beside the database, not in it', () => {
