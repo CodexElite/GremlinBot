@@ -580,6 +580,7 @@ it('delivers a manually queued announcement without activating configured ping r
   f.db.exec('DELETE FROM outbox_jobs; DELETE FROM publications');
   const owner = { id: FIXTURES.ownerId, tier: 'owner' };
   f.settings.set('announcements_channel_id', channel, owner);
+  f.settings.set('announcement_collection_enabled', 'true', owner);
   f.settings.set('mentions_enabled', 'true', owner);
   f.settings.set('mention_live_ping_role_id', FIXTURES.roleId, owner);
   f.settings.set('mention_allowlist_role_ids', JSON.stringify([FIXTURES.roleId]), owner);

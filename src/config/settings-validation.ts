@@ -33,6 +33,7 @@ const BOOLEAN_KEYS: ReadonlySet<string> = new Set([
   'twitch_credentials_managed',
   'instance_control_enabled',
   'guild_purge_enabled',
+  'announcement_collection_enabled',
   'dashboard_show_support_slot',
   'live_announce_enabled',
   'late_announce_enabled',

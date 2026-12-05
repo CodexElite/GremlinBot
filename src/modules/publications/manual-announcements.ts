@@ -17,7 +17,18 @@ interface Options {
   runExclusive<T>(work: () => Promise<T>): Promise<T>;
 }
 
-/** Reserve manual announcements in the same outbox as automatic announcements. */
+/**
+ * Reserve manual announcements in the same outbox as automatic announcements.
+ *
+ * Collection is gated on the owner-only `announcement_collection_enabled`
+ * setting, unset by default. Until live integration is authorized there is
+ * no consumer that delivers queued announcements, and retention only ages
+ * out delivered jobs — so accepting text before then would strand it in
+ * local storage with no delivery or automatic cleanup owner. The gate is
+ * checked inside the reservation transaction, after the replay check: a
+ * replay of an already-queued interaction still deduplicates, but no new
+ * text is collected while the gate is closed.
+ */
 export class ManualAnnouncements {
   constructor(private readonly options: Options) {}
 
@@ -52,6 +63,10 @@ export class ManualAnnouncements {
           undefined
         )
           return 'already-queued' as const;
+        if (settings.get('announcement_collection_enabled') !== 'true')
+          throw new ValidationError(
+            'Announcement collection is not enabled. Live integration must be authorized before announcements can be queued.',
+          );
         const channel = snowflake.safeParse(settings.get('announcements_channel_id'));
         if (!channel.success)
           throw new ValidationError('Configure the announcements channel first.');
