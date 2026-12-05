@@ -73,6 +73,7 @@ import {
 } from '../schedule/validation.js';
 import { actorFromInteraction, resolveActorTier, tierSatisfies } from './tiers.js';
 import { handleOwnerPurgeGuild, handleOwnerPurgeUser } from './purge-commands.js';
+import type { ManualAnnouncements } from '../publications/manual-announcements.js';
 import type { PurgeService } from '../privacy/purge-service.js';
 
 /** Everything a command handler needs; assembled once in `src/index.ts`. */
@@ -87,6 +88,7 @@ export interface AdminCommandContext {
   guildId: string;
   /** Deletion purges (Slice 5, P1-11): owner-only, via `/owner purge`. */
   purge: PurgeService;
+  announcements?: Pick<ManualAnnouncements, 'enqueue'>;
 }
 
 /** The actor shape the services enforce at runtime (P1-28). */
@@ -583,7 +585,8 @@ function requiredTierFor(interaction: ChatInputCommandInteraction): ActorTier {
  */
 function needsDefer(interaction: ChatInputCommandInteraction): boolean {
   try {
-    if (interaction.commandName === 'dashboard') return true;
+    if (interaction.commandName === 'dashboard' || interaction.commandName === 'announce')
+      return true;
     // `/owner purge` scans the database, writes a tombstone, and
     // serializes through the dispatcher executor (Slice 5) — well
     // beyond the 3 s acknowledgement window.
@@ -802,6 +805,16 @@ async function dispatchCommand(
         default:
           throw new ValidationError(`Unknown subcommand "${subcommand}".`);
       }
+    }
+    case 'announce': {
+      if (ctx.announcements === undefined)
+        throw new ValidationError('Announcement queueing is temporarily unavailable.');
+      const result = await ctx.announcements.enqueue(
+        actor,
+        interaction.id,
+        interaction.options.getString('message', true),
+      );
+      return result === 'queued' ? 'Announcement queued.' : 'Announcement already queued.';
     }
     case 'privacy':
       return handlePrivacy(ctx);

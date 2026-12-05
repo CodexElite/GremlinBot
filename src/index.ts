@@ -30,6 +30,7 @@ import { ConfirmationCodeStore } from './core/confirmation-codes.js';
 import { DashboardDispatcher } from './modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from './modules/dashboard/lifecycle.js';
 import { PurgeService } from './modules/privacy/purge-service.js';
+import { ManualAnnouncements } from './modules/publications/manual-announcements.js';
 import { pruneRetention } from './modules/privacy/retention.js';
 import { ScheduleService } from './modules/schedule/schedule-service.js';
 
@@ -357,6 +358,16 @@ async function main(): Promise<void> {
       clock: systemClock,
       guildId: env.DISCORD_GUILD_ID,
       purge: purgeService,
+      announcements: new ManualAnnouncements({
+        db,
+        settings: settingsService,
+        audit: auditRepository,
+        clock: systemClock,
+        tombstones: tombstoneStore,
+        guildId: env.DISCORD_GUILD_ID,
+        verifyOwnership: () => instanceLock?.verifyOwnership() === true,
+        runExclusive: dispatcher.runExclusive.bind(dispatcher),
+      }),
     };
     // Slice 5 (P1-25/P1-33): restore gate + interrupted-purge
     // resume. Runs after the locks are held and before login, so no
@@ -461,15 +472,16 @@ async function main(): Promise<void> {
     scheduler.register({
       name: 'retention-pruning',
       intervalMs: 24 * 60 * 60 * 1000,
-      run: () => {
-        pruneRetention({
-          db,
-          audit: auditRepository,
-          settings: settingsService,
-          logger,
-          clock: systemClock,
-        });
-      },
+      run: async () =>
+        dispatcher?.runExclusive(async () => {
+          pruneRetention({
+            db,
+            audit: auditRepository,
+            settings: settingsService,
+            logger,
+            clock: systemClock,
+          });
+        }),
     });
     scheduler.start();
     writeHealth();

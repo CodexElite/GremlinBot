@@ -1,3 +1,4 @@
+import { ManualAnnouncements } from '../../src/modules/publications/manual-announcements.js';
 import { LifecycleExecutor } from '../../src/modules/dashboard/executor.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { rmSync } from 'node:fs';
@@ -135,7 +136,7 @@ function fixture() {
     settings,
     id,
     inExecutor: () => held,
-    runPurge: (work: () => Promise<void>) => executor.run(work),
+    runPurge: <T>(work: () => Promise<T>) => executor.run(work),
   };
 }
 
@@ -571,5 +572,66 @@ it.each([false, true, undefined, 'false'] as const)(
     expect(f.job()?.state).toBe(sendStarted === false ? 'dead' : 'needs_review');
     expect(f.gateway.send).not.toHaveBeenCalled();
     expect(f.gateway.history).not.toHaveBeenCalled();
+  },
+);
+
+it('delivers a manually queued announcement without activating configured ping roles or mass mentions', async () => {
+  const f = fixture();
+  f.db.exec('DELETE FROM outbox_jobs; DELETE FROM publications');
+  const owner = { id: FIXTURES.ownerId, tier: 'owner' };
+  f.settings.set('announcements_channel_id', channel, owner);
+  f.settings.set('announcement_collection_enabled', 'true', owner);
+  f.settings.set('mentions_enabled', 'true', owner);
+  f.settings.set('mention_live_ping_role_id', FIXTURES.roleId, owner);
+  f.settings.set('mention_allowlist_role_ids', JSON.stringify([FIXTURES.roleId]), owner);
+  const service = new ManualAnnouncements({
+    db: f.db,
+    audit: new AuditRepository(f.db),
+    settings: f.settings,
+    tombstones: f.tombstones,
+    clock: { now: () => base },
+    guildId: FIXTURES.guildId,
+    verifyOwnership: () => f.lock.verifyOwnership(),
+    runExclusive: (work) => f.runPurge(work),
+  });
+  const id = '999999999999999998';
+  const expected = 'announce:manual:' + id;
+  await service.enqueue(
+    owner,
+    id,
+    ('Hello @everyone @here <@&' + FIXTURES.roleId + '>').padEnd(2000, 'x'),
+  );
+  f.gateway.send.mockImplementationOnce(async (_target, body) => {
+    expect(body.allowed_mentions).toEqual({ parse: [] });
+    expect(body.content).not.toMatch(/@(everyone|here)/i);
+    expect(body.content).toHaveLength(2000);
+    expect(body.embeds[0].footer.text).toBe(expected);
+    return { kind: 'accepted', message: msg(undefined, base, expected) };
+  });
+  await f.makeDispatcher().poll(f.signal);
+  expect(f.publication()).toMatchObject({ message_id: msg().id });
+});
+
+it.each([true, false])(
+  'pings only a selected role on the owner allowlist (allowed=%s)',
+  async (allows) => {
+    const f = fixture();
+    const owner = { id: FIXTURES.ownerId, tier: 'owner' };
+    f.settings.set('mentions_enabled', 'true', owner);
+    f.settings.set('mention_live_ping_role_id', FIXTURES.roleId, owner);
+    f.settings.set(
+      'mention_allowlist_role_ids',
+      JSON.stringify(allows ? [FIXTURES.roleId] : []),
+      owner,
+    );
+    f.gateway.send.mockImplementationOnce(async (_target, body) => {
+      expect(body.allowed_mentions).toEqual(
+        allows ? { parse: [], roles: [FIXTURES.roleId] } : { parse: [] },
+      );
+      expect(body.content).toBe(allows ? '<@&' + FIXTURES.roleId + '>' : undefined);
+      return { kind: 'accepted', message: msg() };
+    });
+    await f.makeDispatcher().poll(f.signal);
+    expect(f.job()?.state).toBe('delivered');
   },
 );

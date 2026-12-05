@@ -19,16 +19,17 @@ import {
 const reservation = z.object({
   guildId: snowflake,
   channelId: snowflake,
-  streamId: z.number().int().positive(),
+  streamId: z.number().int().positive().nullable(),
+  manualText: z.string().min(1).max(2000).optional(),
   marker: z.string().min(1).max(2048),
   recovered: z.boolean(),
   sendStarted: z.boolean().optional(),
 });
 const provenUnsent = z.object({ sendStarted: z.literal(false) });
 
-function readPayload(job: OutboxJobRow): unknown {
+function readJson(value: string | undefined): unknown {
   try {
-    return JSON.parse(job.payload) as unknown;
+    return value === undefined ? undefined : (JSON.parse(value) as unknown);
   } catch {
     return undefined;
   }
@@ -48,7 +49,8 @@ type SendResult =
 
 interface AnnouncementBody {
   embeds: [{ title: string; footer: { text: string } }];
-  allowed_mentions: { parse: [] };
+  content?: string;
+  allowed_mentions: { parse: []; roles?: string[] };
 }
 
 /** Dummy-only publication adapter. One send call makes at most one POST attempt. */
@@ -138,7 +140,7 @@ export class AnnouncementDispatcher {
         .get(jobId) as OutboxJobRow | undefined;
       if (job === undefined) return;
       const payload = this.parse(job);
-      const mayAbandon = provenUnsent.safeParse(readPayload(job)).success;
+      const mayAbandon = provenUnsent.safeParse(readJson(job.payload)).success;
       const result =
         action === 'recheck' && payload !== undefined
           ? await this.search(job, payload, fence)
@@ -188,9 +190,13 @@ export class AnnouncementDispatcher {
   }
 
   private parse(job: OutboxJobRow): Reservation | undefined {
-    const payload = reservation.safeParse(readPayload(job));
+    const payload = reservation.safeParse(readJson(job.payload));
     if (
       !payload.success ||
+      (payload.data.streamId === null
+        ? payload.data.manualText === undefined ||
+          !/^announce:manual:[0-9]{16,20}$/.test(payload.data.marker)
+        : payload.data.manualText !== undefined) ||
       payload.data.guildId !== this.options.guildId ||
       payload.data.marker !== job.idempotency_key ||
       this.options.tombstones.scrubProviderText(payload.data.marker) !== payload.data.marker
@@ -199,7 +205,7 @@ export class AnnouncementDispatcher {
     const row = this.options.db
       .prepare(
         `SELECT id FROM publications WHERE idempotency_key = ? AND type = 'announcement'
-         AND channel_id = ? AND stream_id = ? AND message_id IS NULL AND thread_id IS NULL AND published_at IS NULL`,
+         AND channel_id = ? AND stream_id IS ? AND message_id IS NULL AND thread_id IS NULL AND published_at IS NULL`,
       )
       .get(payload.data.marker, payload.data.channelId, payload.data.streamId);
     return row === undefined ? undefined : payload.data;
@@ -227,19 +233,7 @@ export class AnnouncementDispatcher {
     this.guard(fence);
     let result: SendResult;
     try {
-      result = await this.options.gateway.send(
-        payload.channelId,
-        {
-          embeds: [
-            {
-              title: payload.recovered ? 'Live now (recovered)' : 'Live now',
-              footer: { text: payload.marker },
-            },
-          ],
-          allowed_mentions: { parse: [] },
-        },
-        fence.signal,
-      );
+      result = await this.options.gateway.send(payload.channelId, this.body(payload), fence.signal);
     } catch {
       result = { kind: 'unknown' };
     }
@@ -266,6 +260,40 @@ export class AnnouncementDispatcher {
       }
     }
     await this.reconcile(sending, { ...payload, sendStarted: true }, fence);
+  }
+
+  private body(payload: Reservation): AnnouncementBody {
+    const { settings, tombstones } = this.options;
+    const footer = { text: payload.marker };
+    if (payload.manualText !== undefined) {
+      const content = tombstones
+        .scrubProviderText(payload.manualText)
+        .replace(/@(everyone|here)\b/gi, '＠$1');
+      return {
+        content,
+        embeds: [{ title: 'Announcement', footer }],
+        allowed_mentions: { parse: [] },
+      };
+    }
+    const body: AnnouncementBody = {
+      embeds: [{ title: payload.recovered ? 'Live now (recovered)' : 'Live now', footer }],
+      allowed_mentions: { parse: [] },
+    };
+    if (settings.get('mentions_enabled') !== 'true') return body;
+    const role = snowflake.safeParse(settings.get('mention_live_ping_role_id'));
+    const allowed = z
+      .array(snowflake)
+      .safeParse(readJson(settings.get('mention_allowlist_role_ids')));
+    if (
+      role.success &&
+      allowed.success &&
+      allowed.data.includes(role.data) &&
+      tombstones.scrubProviderText(role.data) === role.data
+    ) {
+      body.content = '<@&' + role.data + '>';
+      body.allowed_mentions.roles = [role.data];
+    }
+    return body;
   }
 
   private claim(job: OutboxJobRow, payload: Reservation, fence: Fence): OutboxJobRow {
@@ -449,7 +477,7 @@ export class AnnouncementDispatcher {
         'needs_review',
         JSON.stringify({
           ...payload,
-          ...(job.state === 'pending' || provenUnsent.safeParse(readPayload(job)).success
+          ...(job.state === 'pending' || provenUnsent.safeParse(readJson(job.payload)).success
             ? { sendStarted: false }
             : {}),
           parkedReason: reason,

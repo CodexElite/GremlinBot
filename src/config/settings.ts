@@ -120,6 +120,13 @@ export const SETTINGS_REGISTRY: readonly SettingDefinition[] = [
     sensitive: false,
   },
   {
+    key: 'announcement_collection_enabled',
+    policy: 'owner-only',
+    description:
+      'Allow /announce to collect and queue manual announcements (live-integration gate)',
+    sensitive: false,
+  },
+  {
     key: 'feature_flags',
     policy: 'owner-only',
     description: 'JSON feature flags (enabling a future module is an owner decision)',

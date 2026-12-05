@@ -1,3 +1,5 @@
+import { ManualAnnouncements } from '../../src/modules/publications/manual-announcements.js';
+import { NotAuthorizedError } from '../../src/core/errors.js';
 import type Database from 'better-sqlite3';
 import { MessageFlags } from 'discord.js';
 import { utimesSync, writeFileSync } from 'node:fs';
@@ -130,6 +132,16 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     clock: { now: () => NOW },
     guildId: GUILD_ID,
     purge,
+    announcements: new ManualAnnouncements({
+      db,
+      settings,
+      audit,
+      tombstones,
+      guildId: GUILD_ID,
+      clock: { now: () => NOW },
+      verifyOwnership: () => lock.verifyOwnership(),
+      runExclusive: (fn) => dispatcher.runExclusive(fn),
+    }),
   };
   return {
     db,
@@ -194,6 +206,7 @@ function fakeInteraction(opts: {
   };
   const interaction = {
     commandName: opts.commandName,
+    id: '999999999999999998',
     user: { id: opts.userId },
     guildId,
     guild: guildId !== null ? { id: guildId, ownerId: opts.guildOwnerId ?? null } : null,
@@ -862,7 +875,8 @@ describe('admin commands — config view and privacy', () => {
       options: { subcommand: 'view' },
     });
     const content = expectEphemeral(reply);
-    expect(content).toMatch(/^Settings \(31\):\n/);
+    expect(content).toMatch(/^Settings \(32\):\n/);
+    expect(content).toContain('announcement_collection_enabled: (not set)');
     expect(content).toContain('late_announce_enabled: (not set)');
     expect(content).toContain(`dashboard_channel_id: ${CHANNEL_ID}`);
     expect(content).toContain('timezone: (not set)');
@@ -1784,4 +1798,148 @@ describe('/owner purge — preview/confirm, tier, and guild gate (Slice 5, P1-11
       'Privacy statement: https://codexelite.github.io/gremlinbot-privacy/',
     );
   });
+});
+
+it.each(['owner', 'moderator'] as const)(
+  'queues one manual intent for an acknowledged %s replay',
+  async (tier) => {
+    const h = buildHarness();
+    h.settings.set('announcements_channel_id', CHANNEL_ID, h.owner);
+    h.settings.set('announcement_collection_enabled', 'true', h.owner);
+    const call = fakeInteraction({
+      ...OWNER_CALL,
+      commandName: 'announce',
+      ...(tier === 'moderator' ? { userId: FIXTURES.memberId, roleIds: [MOD_ROLE_ID] } : {}),
+      options: { strings: { message: 'fixture-only message' } },
+    });
+    await handleAdminCommand(call.interaction, h.ctx);
+    h.settings.set('announcements_channel_id', OTHER_CHANNEL_ID, h.owner);
+    await handleAdminCommand(call.interaction, h.ctx);
+    expect(call.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(call.editReply).toHaveBeenLastCalledWith({
+      content: 'Announcement already queued.',
+      allowedMentions: { parse: [] },
+    });
+    expect(
+      h.db.prepare("SELECT count(*) FROM outbox_jobs WHERE kind = 'announce'").pluck().get(),
+    ).toBe(1);
+    expect(h.db.prepare('SELECT channel_id, stream_id FROM publications').get()).toEqual({
+      channel_id: CHANNEL_ID,
+      stream_id: null,
+    });
+    expect(
+      JSON.stringify(
+        h.db
+          .prepare("SELECT detail FROM audit_log WHERE action = 'announcement.manual.queued'")
+          .all(),
+      ),
+    ).not.toContain('fixture-only message');
+  },
+);
+
+it.each(['member', 'foreign', 'failed acknowledgment'] as const)(
+  'creates no manual intent after %s',
+  async (scenario) => {
+    const h = buildHarness();
+    h.settings.set('announcements_channel_id', CHANNEL_ID, h.owner);
+    const call = fakeInteraction({
+      ...OWNER_CALL,
+      commandName: 'announce',
+      brokenOptions: scenario !== 'failed acknowledgment',
+      ...(scenario === 'member' ? { userId: FIXTURES.memberId } : {}),
+      ...(scenario === 'foreign' ? { guildId: OTHER_CHANNEL_ID } : {}),
+      options: { strings: { message: 'must never be persisted' } },
+    });
+    if (scenario === 'failed acknowledgment')
+      call.deferReply.mockRejectedValueOnce(new Error('fixture expired'));
+    await handleAdminCommand(call.interaction, h.ctx);
+    expect(
+      h.db.prepare("SELECT count(*) FROM outbox_jobs WHERE kind = 'announce'").pluck().get(),
+    ).toBe(0);
+    if (scenario !== 'failed acknowledgment') {
+      expect(call.deferReply).not.toHaveBeenCalled();
+      expect(call.reply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: 'You are not authorized to use this command.' }),
+      );
+    }
+  },
+);
+
+it('scrubs a person identifier from queued manual text using the existing purge', async () => {
+  const h = buildHarness();
+  h.settings.set('announcements_channel_id', CHANNEL_ID, h.owner);
+  h.settings.set('announcement_collection_enabled', 'true', h.owner);
+  const target = FIXTURES.memberId;
+  const call = fakeInteraction({
+    ...OWNER_CALL,
+    commandName: 'announce',
+    options: { strings: { message: 'Fixture note mentioning ' + target } },
+  });
+  await handleAdminCommand(call.interaction, h.ctx);
+  const preview = h.purge.previewPerson(target);
+  const result = await h.purge.executePerson(target, preview.confirmCode, h.owner.id);
+  expect(result.completed).toBe(true);
+  const job = h.db.prepare("SELECT state, payload FROM outbox_jobs WHERE kind = 'announce'").get();
+  expect(job).toMatchObject({ state: 'pending' });
+  expect(JSON.stringify(job)).not.toContain(target);
+});
+
+it.each(['unset', 'false'] as const)(
+  'collects no manual announcement while the collection gate is %s',
+  async (gate) => {
+    const h = buildHarness();
+    h.settings.set('announcements_channel_id', CHANNEL_ID, h.owner);
+    if (gate === 'false') h.settings.set('announcement_collection_enabled', 'false', h.owner);
+    const call = fakeInteraction({
+      ...OWNER_CALL,
+      commandName: 'announce',
+      options: { strings: { message: 'must not be collected before live integration' } },
+    });
+    await handleAdminCommand(call.interaction, h.ctx);
+    expect(call.editReply).toHaveBeenLastCalledWith({
+      content:
+        'Announcement collection is not enabled. Live integration must be authorized before announcements can be queued.',
+      allowedMentions: { parse: [] },
+    });
+    expect(
+      h.db.prepare("SELECT count(*) FROM outbox_jobs WHERE kind = 'announce'").pluck().get(),
+    ).toBe(0);
+    expect(h.db.prepare('SELECT count(*) FROM publications').pluck().get()).toBe(0);
+    expect(
+      h.db
+        .prepare("SELECT count(*) FROM audit_log WHERE action = 'announcement.manual.queued'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+  },
+);
+
+it('still deduplicates a replay after the collection gate closes', async () => {
+  const h = buildHarness();
+  h.settings.set('announcements_channel_id', CHANNEL_ID, h.owner);
+  h.settings.set('announcement_collection_enabled', 'true', h.owner);
+  const call = fakeInteraction({
+    ...OWNER_CALL,
+    commandName: 'announce',
+    options: { strings: { message: 'queued while collection was authorized' } },
+  });
+  await handleAdminCommand(call.interaction, h.ctx);
+  h.settings.set('announcement_collection_enabled', 'false', h.owner);
+  await handleAdminCommand(call.interaction, h.ctx);
+  expect(call.editReply).toHaveBeenLastCalledWith({
+    content: 'Announcement already queued.',
+    allowedMentions: { parse: [] },
+  });
+  expect(
+    h.db.prepare("SELECT count(*) FROM outbox_jobs WHERE kind = 'announce'").pluck().get(),
+  ).toBe(1);
+});
+
+it('does not let a moderator open the announcement collection gate', () => {
+  const h = buildHarness();
+  const moderator = { id: FIXTURES.memberId, tier: 'moderator' as const };
+  expect(() => h.settings.set('announcement_collection_enabled', 'true', moderator)).toThrow(
+    NotAuthorizedError,
+  );
+  expect(h.settings.get('announcement_collection_enabled')).toBeUndefined();
 });
