@@ -1,30 +1,72 @@
 # AGENTS.md — GremlinBot engineering standards
 
 This file binds every developer working in this repository,
-including the incoming Codex developer. It states the standards and
-constraints that survived Phase 0 and Phase 1 review. The Product
-Owner approves changes to the rules themselves; a single change
-does not get to relax them.
+human or agent. The Product Owner approves changes to the rules
+themselves; a single change does not get to relax them.
 
-## 1. The gate pattern
+## 1. Scope and proportionality
 
-- **Documentation/spec approved before code.** A slice starts
-  from an approved plan (or an approved amendment to it), not
-  from a conversation.
-- **Each slice is reported back and independently reviewed
-  before the next starts.** The reviewer (Rune) opens findings
-  as issues; findings are dispositioned in the slice record and
-  the Phase 1 report, like-for-like. A finding is never silently
-  dropped, and a slice is never marked accepted by its author.
-- **No Phase 2, production, or Raspberry Pi work without
-  explicit Product Owner authorization.** Anything Twitch-shaped
-  (EventSub, token lifecycle, Helix, announcements, recaps, the
-  general outbox dispatcher) is refused at the slice boundary
-  and recorded. Phase 2 development transitions to Codex
-  following formal Phase 1 acceptance — with its own explicit
-  authorization, which has not been granted yet.
+GremlinBot is developed for **personal use**, not public
+distribution. The objective is a functional, reliable Discord
+bot for the owner's guild, hosted on the owner's hardware.
 
-## 2. Documentation standard (permanent, from Issue #10)
+- Engineering requirements must be **proportionate to the
+  intended deployment**. Security, privacy, data integrity and
+  functional reliability remain important; large-scale public
+  distribution and enterprise production concerns do not drive
+  decisions.
+- **Avoid overengineering**, speculative hardening, speculative
+  edge cases and unnecessary architectural expansion. Prefer the
+  simplest design that satisfies the approved requirement.
+- **Public-release requirements stay deferred** until the
+  Product Owner explicitly authorizes them. That includes
+  Issue #16 (Terms of Service and Discord application
+  verification readiness).
+- **Existing approved safeguards must not be silently
+  weakened.** Proportionality governs new work; it is not a
+  licence to relax a safeguard already approved. Weakening one
+  requires explicit Product Owner authorization, recorded before
+  the change lands (§5).
+- Live deployment and activation require explicit Product Owner
+  authorization. Implementation being complete does not imply
+  permission to deploy, activate live integrations, or publish.
+
+## 2. Roles and workflow
+
+- **Product Owner** — final authority over scope, priorities,
+  merges and deployment. May implement small, localized
+  corrections directly following Rune's review.
+- **Rune** — architecture, project management, independent QA
+  and review triage.
+- **Development agents** (Strider, GitHub Copilot; Codex for
+  specialized assignments) — substantial implementation, new
+  functionality and corrections requiring meaningful regression
+  testing.
+- **CodeRabbit** — automated code review and vulnerability
+  identification, Chill profile.
+
+Working rules:
+
+- **Documentation/spec approved before code.** Substantial work
+  starts from an approved plan or assignment, not from a
+  conversation.
+- **Work is independently reviewed before it is accepted.**
+  A finding is never silently dropped, and work is never marked
+  accepted by its author.
+- **Distinguish merge blockers from nonblocking
+  improvements.** Not every review finding blocks a merge.
+  Blockers are defects that break approved behaviour, weaken a
+  safeguard, or fail the gates in §6. Everything else is
+  triaged by Rune: fix now, defer to the backlog, or decline
+  with a recorded reason.
+- **Avoid concurrent reviews and unnecessary review cycles.**
+  One review pass at a time; do not re-request review for
+  changes that do not affect the findings under review.
+- Stay within the authorized assignment. If a design conflict
+  or new authorization is required, stop and report rather than
+  expanding scope.
+
+## 3. Documentation standard (permanent, from Issue #10)
 
 Documentation must explain **why**, not just what, so a future
 developer understands the engineering reasoning. Update
@@ -33,7 +75,7 @@ Do not treat comment density as a quality metric. If a decision's
 reasoning is not written down, that is a documentation gap —
 record it rather than guessing.
 
-## 3. The frozen schema
+## 4. The frozen schema
 
 Migration 001 is exactly 13 tables (`docs/schema.md` is the
 authoritative source; migration 001 is generated from it and is
@@ -42,7 +84,7 @@ column goes through `docs/schema.md` plus a new numbered
 migration with reviewer notice (D-P1-06). No schema change without
 Product Owner approval.
 
-## 4. Security invariants — fail closed, always
+## 5. Security invariants — fail closed, always
 
 - **Unknown = blocking.** Missing/invalid settings, missing
   tombstone key, corrupt ledger, unfinished purge, standing
@@ -76,12 +118,12 @@ Product Owner approval.
   never a way back to publishing.
 - **Never weaken an approved privacy or security guarantee**
   without explicit Product Owner authorization, recorded as a
-  D-P1-xx decision **before** the change lands. If a fix would
+  decision **before** the change lands. If a fix would
   alter plan-approved behaviour — including replacing a
   regression test's expectation — stop and get the owner's
   decision first.
 
-## 5. Testing discipline
+## 6. Testing discipline
 
 - **Gates before any review submission:** `npm test`,
   `npx tsc --noEmit`, `npx eslint src test`,
@@ -112,16 +154,16 @@ Product Owner approval.
 - **Fake tokens in tests** are written as `'x'.repeat(59)`,
   never as a quoted token-looking literal.
 
-## 6. Workflow files are Product Owner-controlled
+## 7. Workflow files are Product Owner-controlled
 
 Do not modify `.github/workflows/*` without explicit Product
 Owner approval, and do not attempt to bypass that control. CI
 status is read from the Actions tab / commit page, never assumed
-from a local run. Strider's sandbox historically blocked `npm audit` (registry
-403). Codex must attempt the audit where available, report any actual
-restriction, and verify the CI audit gate.
+from a local run. Attempt `npm audit` where the environment
+allows it, report any actual restriction, and verify the CI
+audit gate.
 
-## 7. Deployment rules
+## 8. Deployment rules
 
 - **Docker Linux runtime only** for any acceptance or live run.
   The OS publisher lock and the backup/purge exclusion lock both
@@ -139,7 +181,7 @@ restriction, and verify the CI audit gate.
   expiry is verified against the recorded inventory, not
   assumed from a date.
 
-## 8. Honesty rules
+## 9. Honesty rules
 
 - **Do not mark a test passed unless it was actually run.**
   State plainly what could not be verified in the current environment
@@ -153,12 +195,12 @@ restriction, and verify the CI audit gate.
   record, say so plainly instead of inventing times, IDs,
   filenames, or readings.
 
-## 9. Recovery and release boundaries
+## 10. Recovery and release boundaries
 
 External live database snapshots must hold `backup-purge.lock` for the
 entire WAL-safe snapshot operation, or be taken with all writers stopped.
 Treat temporary snapshots and safety copies as sensitive data; remove them
 securely when no longer required, subject to the retention policy.
-Issue #16 (Terms of Service and Discord verification) is deferred.
-Formal acceptance and baseline tagging require explicit Product Owner
-approval after independent QA review. Phase 2 requires separate authorization.
+Formal acceptance and baseline tagging require independent QA
+review and explicit Product Owner approval. Live deployment and
+public release each require explicit Product Owner approval.
