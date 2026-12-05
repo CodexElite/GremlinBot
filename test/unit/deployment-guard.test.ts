@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,13 +11,19 @@ import {
   inspectSnapshot,
   quiesceDockerBot,
   readTargetImageCapability,
+  readTargetImageRuntime,
+  recoverVerifiedRestore,
   replaceDatabaseFromVerifiedSnapshot,
   DEPLOYMENT_PROTOCOL_CAPABILITY,
   verifyComposeBinding,
 } from '../../src/core/deployment-guard.js';
 import { FileLock } from '../../src/core/file-lock.js';
 import { BACKUP_PURGE_LOCK_FILENAME } from '../../src/core/file-lock.js';
-import { RESTORE_MARKER_FILENAME } from '../../src/core/tombstones.js';
+import {
+  RESTORE_MARKER_FILENAME,
+  TOMBSTONE_FILENAME,
+  TOMBSTONE_SENTINEL_FILENAME,
+} from '../../src/core/tombstones.js';
 import { testLogger } from '../helpers.js';
 
 const cleanups: Array<() => void> = [];
@@ -37,6 +43,29 @@ function fixture() {
 
 function checksum(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+function markSnapshotProtocol(path: string, version = DEPLOYMENT_PROTOCOL_CAPABILITY): void {
+  const db = new Database(path);
+  db.pragma(`user_version = ${version}`);
+  db.close();
+}
+
+function establishTombstoneEvidence(dir: string): void {
+  writeFileSync(join(dir, TOMBSTONE_FILENAME), JSON.stringify({ version: 1, entries: [] }));
+  writeFileSync(join(dir, TOMBSTONE_SENTINEL_FILENAME), 'established\n');
+}
+
+function snapshotFixture(dir: string, sourcePath: string): string {
+  const snapshot = join(dir, 'snapshot.db');
+  writeFileSync(snapshot, readFileSync(sourcePath));
+  markSnapshotProtocol(snapshot);
+  establishTombstoneEvidence(dir);
+  return snapshot;
+}
+
+function runtimeIdentity() {
+  return { runtimeUid: process.getuid?.() ?? 0, runtimeGid: process.getgid?.() ?? 0 };
 }
 
 describe('deployment safeguard', () => {
@@ -69,6 +98,23 @@ describe('deployment safeguard', () => {
   );
 
   it('exempts only linked dead reservations with proven non-delivery', () => {
+    const queued = fixture();
+    const queuedDb = openDatabase(queued.dbPath, testLogger);
+    queuedDb
+      .prepare(
+        "INSERT INTO outbox_jobs(idempotency_key, kind, payload, state, created_at, updated_at) VALUES ('queued-marker', 'announce', ?, 'pending', 1, 1)",
+      )
+      .run(JSON.stringify({ sendStarted: false }));
+    queuedDb
+      .prepare(
+        "INSERT INTO publications(type, channel_id, idempotency_key) VALUES ('announcement', '777777777777777777', 'queued-marker')",
+      )
+      .run();
+    queuedDb.close();
+    expect(
+      inspectDeploymentDatabase(queued.dbPath, queued.dir, DEPLOYMENT_PROTOCOL_CAPABILITY),
+    ).toMatchObject({ ok: true, unresolvedAnnouncements: 0 });
+
     const settled = fixture();
     const dead = openDatabase(settled.dbPath, testLogger);
     dead
@@ -140,6 +186,7 @@ describe('deployment safeguard', () => {
         DEPLOYMENT_PROTOCOL_CAPABILITY,
         '0'.repeat(64),
         join(f.dir, '.snapshot-check'),
+        f.dbPath,
       ).evidence,
     ).toMatchObject({ ok: false, reason: 'snapshot-checksum' });
     expect(
@@ -148,8 +195,9 @@ describe('deployment safeguard', () => {
         DEPLOYMENT_PROTOCOL_CAPABILITY - 1,
         checksum(f.dbPath),
         join(f.dir, '.snapshot-check'),
+        f.dbPath,
       ).evidence,
-    ).toMatchObject({ ok: false, reason: 'snapshot-capability' });
+    ).toMatchObject({ ok: false, reason: 'target-capability' });
   });
 
   it('blocks a snapshot that preserves unresolved announcement evidence', () => {
@@ -162,12 +210,52 @@ describe('deployment safeguard', () => {
       "INSERT INTO publications(type, channel_id, idempotency_key) VALUES ('announcement', '777777777777777777', 'snapshot-marker')",
     ).run();
     db.close();
+    markSnapshotProtocol(f.dbPath);
+    establishTombstoneEvidence(f.dir);
     expect(
-      inspectSnapshot(f.dbPath, DEPLOYMENT_PROTOCOL_CAPABILITY, checksum(f.dbPath), f.dir).evidence,
+      inspectSnapshot(f.dbPath, DEPLOYMENT_PROTOCOL_CAPABILITY, checksum(f.dbPath), f.dir, f.dbPath)
+        .evidence,
     ).toMatchObject({
       ok: false,
       reason: 'unresolved-announcement-evidence',
     });
+  });
+
+  it('requires snapshot protocol metadata and an established tombstone ledger', () => {
+    const f = fixture();
+    const snapshot = join(f.dir, 'snapshot.db');
+    writeFileSync(snapshot, readFileSync(f.dbPath));
+    establishTombstoneEvidence(f.dir);
+    expect(
+      inspectSnapshot(snapshot, DEPLOYMENT_PROTOCOL_CAPABILITY, checksum(snapshot), f.dir, f.dbPath)
+        .evidence.reason,
+    ).toBe('snapshot-capability');
+
+    markSnapshotProtocol(snapshot);
+    rmSync(join(f.dir, TOMBSTONE_FILENAME));
+    rmSync(join(f.dir, TOMBSTONE_SENTINEL_FILENAME));
+    expect(
+      inspectSnapshot(snapshot, DEPLOYMENT_PROTOCOL_CAPABILITY, checksum(snapshot), f.dir, f.dbPath)
+        .evidence.reason,
+    ).toBe('tombstone-evidence');
+  });
+
+  it('stages into a fresh exclusive file and preserves pre-existing files', () => {
+    const f = fixture();
+    const snapshot = snapshotFixture(f.dir, f.dbPath);
+    const legacy = join(f.dir, '.deployment-snapshot.db');
+    writeFileSync(legacy, 'pre-existing');
+    const result = inspectSnapshot(
+      snapshot,
+      DEPLOYMENT_PROTOCOL_CAPABILITY,
+      checksum(snapshot),
+      f.dir,
+      f.dbPath,
+    );
+    expect(result.evidence.ok).toBe(true);
+    expect(result.stagedSnapshotPath).not.toBe(snapshot);
+    expect(result.stagedSnapshotPath).not.toBe(f.dbPath);
+    expect(readFileSync(legacy, 'utf8')).toBe('pre-existing');
   });
 
   it('reads target capability from the actual image instead of an operator value', () => {
@@ -175,7 +263,10 @@ describe('deployment safeguard', () => {
     const run = vi
       .fn()
       .mockReturnValueOnce({ status: 0, stdout: imageId })
-      .mockReturnValueOnce({ status: 0, stdout: String(DEPLOYMENT_PROTOCOL_CAPABILITY) });
+      .mockReturnValueOnce({
+        status: 0,
+        stdout: JSON.stringify({ capability: DEPLOYMENT_PROTOCOL_CAPABILITY, uid: 100, gid: 101 }),
+      });
     expect(readTargetImageCapability('saber-lounge-bot:test', run)).toBe(
       DEPLOYMENT_PROTOCOL_CAPABILITY,
     );
@@ -191,6 +282,31 @@ describe('deployment safeguard', () => {
       'docker',
       expect.arrayContaining(['run', '--rm', '--network', 'none', '--read-only', imageId]),
     );
+    expect(
+      readTargetImageRuntime(
+        'saber-lounge-bot:test',
+        vi
+          .fn()
+          .mockReturnValueOnce({ status: 0, stdout: imageId })
+          .mockReturnValueOnce({
+            status: 0,
+            stdout: JSON.stringify({ capability: 3, uid: 100, gid: 101 }),
+          }),
+      ),
+    ).toEqual({ capability: 3, uid: 100, gid: 101 });
+    const userProbe = vi
+      .fn()
+      .mockReturnValueOnce({ status: 0, stdout: imageId })
+      .mockReturnValueOnce({
+        status: 0,
+        stdout: JSON.stringify({ capability: 3, uid: 100, gid: 101 }),
+      });
+    expect(readTargetImageRuntime('saber-lounge-bot:test', userProbe, '100:101')).toEqual({
+      capability: 3,
+      uid: 100,
+      gid: 101,
+    });
+    expect(userProbe.mock.calls[1]?.[1]).toContain('--user');
     const invalidProbe = vi
       .fn()
       .mockReturnValueOnce({ status: 0, stdout: imageId })
@@ -228,6 +344,7 @@ describe('deployment safeguard', () => {
     expect(verifyComposeBinding(options)).toEqual({
       ok: true,
       dataVolumeName: 'gremlinbot_bot-data',
+      runtimeUser: null,
     });
     expect(verifyComposeBinding({ ...options, image: 'unverified-image' })).toMatchObject({
       ok: false,
@@ -236,6 +353,30 @@ describe('deployment safeguard', () => {
     expect(verifyComposeBinding({ ...options, dataDir: join(f.dir, 'elsewhere') })).toMatchObject({
       ok: false,
       reason: 'compose-data-path-mismatch',
+    });
+    const fileOverlayRun = vi.fn((_command: string, args: readonly string[]) =>
+      args.includes('config')
+        ? {
+            status: 0,
+            stdout: JSON.stringify({
+              services: {
+                bot: {
+                  image: 'saber-lounge-bot:test',
+                  environment: { DATABASE_PATH: '/app/data/saber-lounge.db' },
+                  volumes: [
+                    { type: 'volume', source: 'bot-data', target: '/app/data' },
+                    { type: 'bind', source: '/tmp/db', target: '/app/data/saber-lounge.db' },
+                  ],
+                },
+              },
+              volumes: { 'bot-data': { name: 'gremlinbot_bot-data' } },
+            }),
+          }
+        : { status: 0, stdout: f.dir },
+    );
+    expect(verifyComposeBinding({ ...options, run: fileOverlayRun })).toMatchObject({
+      ok: false,
+      reason: 'compose-data-mount-mismatch',
     });
   });
 
@@ -289,16 +430,14 @@ describe('deployment safeguard', () => {
   it('holds the backup/purge lock across verified snapshot replacement', () => {
     if (process.platform !== 'linux') return;
     const f = fixture();
-    const snapshot = join(f.dir, 'snapshot.db');
-    const db = openDatabase(f.dbPath, testLogger);
-    db.close();
-    writeFileSync(snapshot, readFileSync(f.dbPath));
+    const snapshot = snapshotFixture(f.dir, f.dbPath);
     const expectedChecksum = checksum(snapshot);
     const staged = inspectSnapshot(
       snapshot,
       DEPLOYMENT_PROTOCOL_CAPABILITY,
       expectedChecksum,
       f.dir,
+      f.dbPath,
     );
     expect(staged.evidence.ok).toBe(true);
     expect(staged.stagedSnapshotPath).not.toBeNull();
@@ -312,12 +451,18 @@ describe('deployment safeguard', () => {
         dbPath: f.dbPath,
         dataDir: f.dir,
         restoredAt: Date.UTC(2026, 11, 4),
+        ...runtimeIdentity(),
       });
       expect(lock.isHeld).toBe(true);
       expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
       const restored = new Database(f.dbPath, { readonly: true, fileMustExist: true });
       expect(restored.pragma('integrity_check', { simple: true })).toBe('ok');
       restored.close();
+      const { runtimeUid, runtimeGid } = runtimeIdentity();
+      const fileStat = statSync(f.dbPath);
+      expect(fileStat.uid).toBe(runtimeUid);
+      expect(fileStat.gid).toBe(runtimeGid);
+      expect(fileStat.mode & 0o777).toBe(0o600);
     } finally {
       lock.release();
     }
@@ -326,14 +471,14 @@ describe('deployment safeguard', () => {
   it('keeps the restore marker and live sidecars when checkpointing is blocked', () => {
     if (process.platform !== 'linux') return;
     const f = fixture();
-    const snapshot = join(f.dir, 'snapshot.db');
-    writeFileSync(snapshot, readFileSync(f.dbPath));
+    const snapshot = snapshotFixture(f.dir, f.dbPath);
     const expectedChecksum = checksum(snapshot);
     const staged = inspectSnapshot(
       snapshot,
       DEPLOYMENT_PROTOCOL_CAPABILITY,
       expectedChecksum,
       f.dir,
+      f.dbPath,
     );
     expect(staged.evidence.ok).toBe(true);
 
@@ -355,6 +500,7 @@ describe('deployment safeguard', () => {
           dbPath: f.dbPath,
           dataDir: f.dir,
           restoredAt: Date.UTC(2026, 11, 4),
+          ...runtimeIdentity(),
         }),
       ).toThrow('live database checkpoint was not complete');
       expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
@@ -364,5 +510,56 @@ describe('deployment safeguard', () => {
       reader.exec('ROLLBACK');
       reader.close();
     }
+    expect(
+      recoverVerifiedRestore({
+        action: 'resume',
+        dbPath: f.dbPath,
+        dataDir: f.dir,
+        targetCapability: DEPLOYMENT_PROTOCOL_CAPABILITY,
+        ...runtimeIdentity(),
+      }),
+    ).toBe('installed');
+    expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
+  });
+
+  it('resumes or safely aborts a marked restore without clearing the marker', () => {
+    if (process.platform !== 'linux') return;
+    const f = fixture();
+    const snapshot = snapshotFixture(f.dir, f.dbPath);
+    const staged = inspectSnapshot(
+      snapshot,
+      DEPLOYMENT_PROTOCOL_CAPABILITY,
+      checksum(snapshot),
+      f.dir,
+      f.dbPath,
+    );
+    expect(staged.stagedSnapshotPath).not.toBeNull();
+    const originalChecksum = checksum(f.dbPath);
+    writeFileSync(
+      join(f.dir, RESTORE_MARKER_FILENAME),
+      JSON.stringify({
+        backup: snapshot,
+        restoredAt: new Date(0).toISOString(),
+        transaction: {
+          version: 1,
+          phase: 'ready',
+          snapshotChecksum: checksum(staged.stagedSnapshotPath!),
+          originalChecksum,
+          stagedSnapshot: staged.stagedSnapshotPath!.split(/[\\/]/).pop(),
+          protocol: DEPLOYMENT_PROTOCOL_CAPABILITY,
+        },
+      }),
+    );
+    expect(
+      recoverVerifiedRestore({
+        action: 'abort',
+        dbPath: f.dbPath,
+        dataDir: f.dir,
+        targetCapability: DEPLOYMENT_PROTOCOL_CAPABILITY,
+        ...runtimeIdentity(),
+      }),
+    ).toBe('aborted');
+    expect(checksum(f.dbPath)).toBe(originalChecksum);
+    expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
   });
 });

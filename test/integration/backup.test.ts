@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import {
   copyFileSync,
   existsSync,
@@ -28,6 +29,7 @@ import { formatStatus, type BotStatus } from '../../src/discord/client.js';
 import { holdLockFromChild, releaseLockChild, testLogger, waitUntilLockHeld } from '../helpers.js';
 import { BACKUP_PURGE_LOCK_FILENAME } from '../../src/core/file-lock.js';
 import { loadTombstoneKeys, TombstoneStore } from '../../src/core/tombstones.js';
+import { DEPLOYMENT_PROTOCOL_CAPABILITY } from '../../src/core/deployment-protocol.js';
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), 'gremlin-backup-test-'));
@@ -157,6 +159,11 @@ describe('backup run, integrity, rotation and preservation (P0-R21)', () => {
     const files = listBackupFiles(backupDir);
     expect(files).toHaveLength(1);
     const backupPath = join(backupDir, files[0] as string);
+    const protocolDb = new Database(backupPath, { readonly: true, fileMustExist: true });
+    expect(protocolDb.pragma('user_version', { simple: true })).toBe(
+      DEPLOYMENT_PROTOCOL_CAPABILITY,
+    );
+    protocolDb.close();
     const restored = openDatabase(backupPath, testLogger);
     expect(checkIntegrity(restored)).toBe(true);
     const rows = (restored.prepare('SELECT COUNT(*) AS n FROM settings').get() as { n: number }).n;

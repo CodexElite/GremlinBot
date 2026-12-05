@@ -4,8 +4,9 @@ import { platform } from 'node:os';
 import {
   inspectDeploymentDatabase,
   inspectSnapshot,
-  readTargetImageCapability,
+  readTargetImageRuntime,
   replaceDatabaseFromVerifiedSnapshot,
+  recoverVerifiedRestore,
   DEPLOYMENT_PROTOCOL_CAPABILITY,
   quiesceDockerBot,
   verifyComposeBinding,
@@ -27,12 +28,17 @@ const dataDir = arg('--data-dir');
 const snapshot = arg('--snapshot');
 const targetImage = arg('--target-image');
 const snapshotChecksum = arg('--snapshot-checksum');
+const resumeRestore = process.argv.includes('--resume-restore');
+const abortRestore = process.argv.includes('--abort-restore');
 const composeFile = arg('--compose-file') ?? '';
 const botService = arg('--bot-service') ?? 'bot';
 
 if (!database || !dataDir) fail('missing-required-options');
 if (!targetImage) fail('missing-target-image');
 if (resolve(dirname(database)) !== resolve(dataDir)) fail('database-data-directory-mismatch');
+if (resumeRestore && abortRestore) fail('conflicting-restore-recovery-actions');
+if ((resumeRestore || abortRestore) && snapshot !== undefined)
+  fail('restore-recovery-does-not-accept-snapshot');
 if (snapshot !== undefined && !existsSync(snapshot)) fail('database-missing');
 if (snapshot !== undefined && snapshotChecksum === undefined) fail('snapshot-evidence-missing');
 if (platform() !== 'linux') fail('linux-required');
@@ -44,9 +50,10 @@ const composeBinding = verifyComposeBinding({
   dataDir,
 });
 if (!composeBinding.ok) fail(composeBinding.reason);
-const targetCapability = readTargetImageCapability(targetImage);
-if (targetCapability === null || targetCapability < DEPLOYMENT_PROTOCOL_CAPABILITY)
+const targetRuntime = readTargetImageRuntime(targetImage, undefined, composeBinding.runtimeUser);
+if (targetRuntime === null || targetRuntime.capability < DEPLOYMENT_PROTOCOL_CAPABILITY)
   fail('target-capability');
+const targetCapability = targetRuntime.capability;
 
 const quiescence = quiesceDockerBot(
   composeFile,
@@ -64,12 +71,39 @@ let guardReason = 'ok';
 try {
   if (!lock.tryAcquire()) {
     guardReason = 'backup-purge-lock-held';
+  } else if (resumeRestore || abortRestore) {
+    try {
+      snapshotEvidence = undefined;
+      const state = recoverVerifiedRestore({
+        action: resumeRestore ? 'resume' : 'abort',
+        dbPath: database,
+        dataDir,
+        targetCapability,
+        runtimeUid: targetRuntime.uid,
+        runtimeGid: targetRuntime.gid,
+      });
+      liveEvidence = inspectDeploymentDatabase(database, dataDir, targetCapability, true);
+      if (!liveEvidence.ok) {
+        guardReason = liveEvidence.reason;
+      } else {
+        guardOk = true;
+        guardReason = state === 'aborted' ? 'restore-aborted' : 'ok';
+      }
+    } catch {
+      guardReason = 'restore-recovery-failed';
+    }
   } else {
     liveEvidence = inspectDeploymentDatabase(database, dataDir, targetCapability);
     if (!liveEvidence.ok) {
       guardReason = liveEvidence.reason;
     } else if (snapshot !== undefined) {
-      snapshotEvidence = inspectSnapshot(snapshot, targetCapability, snapshotChecksum!, dataDir);
+      snapshotEvidence = inspectSnapshot(
+        snapshot,
+        targetCapability,
+        snapshotChecksum!,
+        dataDir,
+        database,
+      );
       if (!snapshotEvidence.evidence.ok || snapshotEvidence.stagedSnapshotPath === null) {
         guardReason = snapshotEvidence.evidence.reason;
       } else {
@@ -80,6 +114,8 @@ try {
             dbPath: database,
             dataDir,
             restoredAt: Date.now(),
+            runtimeUid: targetRuntime.uid,
+            runtimeGid: targetRuntime.gid,
           });
           guardOk = true;
         } catch {
@@ -102,9 +138,10 @@ if (!guardOk) {
 process.stdout.write(
   JSON.stringify({
     ok: true,
-    reason: 'ok',
+    reason: guardReason,
     liveChecksum: liveEvidence?.checksum ?? null,
     snapshotChecksum: snapshotEvidence?.evidence.checksum ?? null,
+    restoreRecovery: guardReason === 'restore-aborted' ? 'aborted' : undefined,
     botRunning: false,
     botStartRequired: true,
   }) + '\n',

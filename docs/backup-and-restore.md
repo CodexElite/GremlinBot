@@ -99,7 +99,12 @@ node dist/scripts/deployment-guard.js \
 
 For a snapshot restore, provide the snapshot and its independently recorded
 SHA-256 checksum. The guard stages and rechecks the snapshot in the data
-volume before it can replace the live database:
+volume before it can replace the live database. The backup job records its
+evidence protocol in SQLite `PRAGMA user_version`; this metadata does not add
+or alter a schema table or migration. The guard requires the snapshot's own
+protocol marker to match the supported restore protocol because a checksum
+identifies bytes, not the meaning or compatibility of those bytes. Backups
+created before protocol marking are refused and must not be relabeled by hand.
 
 ```
 node dist/scripts/deployment-guard.js \
@@ -114,17 +119,41 @@ node dist/scripts/deployment-guard.js \
 
 The guard refuses live or snapshot databases with unresolved announcement
 evidence, an unfinished purge, a restore gate, unreadable tombstone evidence,
-failed integrity, schema incompatibility or snapshot checksum mismatch. For
-a restore, it durably writes `restore-pending.json` before checkpointing or
-replacing the live database. It checkpoints and syncs the live database
-before removing its WAL/SHM sidecars; any later failure leaves the restore
-marker in place. The bot clears the marker only after the existing tombstone
-replay succeeds. The guard never deletes this marker or volumes, and never
-restores an old snapshot as a way to erase obligations. This preflight does
-not prevent an operator from bypassing it with a separate Compose start
-command; deployment remains blocked unless the approved external procedure
-is followed. Releasing `backup-purge.lock` or stopping the container is not
-permission to start the bot blindly.
+failed integrity, schema incompatibility, absent established tombstone ledger,
+or snapshot checksum/protocol mismatch. Snapshot staging uses a fresh
+exclusive file in the live database directory, never overwrites an existing
+file, and verifies both the source and staged checksums. Before replacement,
+the guard durably writes `restore-pending.json` with the original and snapshot
+checksums and the staged filename. It checkpoints and syncs the live database
+before removing its WAL/SHM sidecars. If checkpointing or verification fails,
+the sidecars remain and the snapshot is not installed. The guard probes the
+target image's effective runtime UID/GID and applies that ownership plus
+owner-only read/write permission to the staged database before rename, so the
+renamed file remains writable by the Dockerfile's non-root `bot` user.
+
+The restore marker records whether the guard was checkpointing or ready to
+replace. If a run fails after marker creation, do not start the bot or remove
+the marker. Re-run the same bound, Linux-only guard with `--resume-restore`
+(without `--snapshot`): it verifies the recorded checksums and either resumes
+from the intact staged file or confirms that the verified snapshot is already
+installed. If the original database is still intact and the staged snapshot
+also verifies, the operator may explicitly choose `--abort-restore`; this
+does not delete or clear the marker. It authorizes the next bot start to use
+the existing restore gate, replay tombstones against the original database,
+and clear the marker only after successful replay. A checkpointing marker
+is first checkpointed and synced by the abort command, then accepted only if
+the recorded original checksum matches. If the current database matches
+neither recorded checksum, or the stage/marker is missing or unrecognized,
+recovery refuses; preserve all evidence and do not start the bot. Never edit
+or remove the marker by hand.
+
+The bot clears the marker only after the existing tombstone replay succeeds.
+The guard never deletes this marker or volumes, and never restores an old
+snapshot as a way to erase obligations. This preflight does not prevent an
+operator from bypassing it with a separate Compose start command; deployment
+remains blocked unless the approved external procedure is followed. Releasing
+`backup-purge.lock` or stopping the container is not permission to start the
+bot blindly.
 
 ## Restore procedure
 

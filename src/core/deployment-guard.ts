@@ -1,10 +1,12 @@
 import Database from 'better-sqlite3';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   fsyncSync,
   closeSync,
   openSync,
+  chmodSync,
+  chownSync,
   copyFileSync,
   mkdirSync,
   readFileSync,
@@ -12,13 +14,18 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, posix, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { checkIntegrity } from '../db/connection.js';
-import { tombstoneLedgerState, RESTORE_MARKER_FILENAME } from './tombstones.js';
+import {
+  tombstoneLedgerState,
+  RESTORE_MARKER_FILENAME,
+  TOMBSTONE_FILENAME,
+  TOMBSTONE_SENTINEL_FILENAME,
+} from './tombstones.js';
+import { DEPLOYMENT_PROTOCOL_CAPABILITY } from './deployment-protocol.js';
 
-/** Minimum target-binary protocol required to understand unsettled announcement evidence. */
-export const DEPLOYMENT_PROTOCOL_CAPABILITY = 3;
+export { DEPLOYMENT_PROTOCOL_CAPABILITY } from './deployment-protocol.js';
 
 export interface CommandResult {
   status: number | null;
@@ -27,7 +34,7 @@ export interface CommandResult {
 }
 
 export type ComposeBindingResult =
-  | { ok: true; dataVolumeName: string }
+  | { ok: true; dataVolumeName: string; runtimeUser: string | null }
   | { ok: false; reason: string };
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -71,10 +78,20 @@ export function verifyComposeBinding(options: {
   if (service === undefined || service['image'] !== options.image)
     return { ok: false, reason: 'compose-service-image-mismatch' };
   const environment = record(service['environment']);
+  const runtimeUser = service['user'];
+  if (runtimeUser !== undefined && (typeof runtimeUser !== 'string' || runtimeUser.length === 0))
+    return { ok: false, reason: 'compose-runtime-user-invalid' };
   const containerDatabase = environment?.['DATABASE_PATH'];
   if (typeof containerDatabase !== 'string' || !posix.isAbsolute(containerDatabase))
     return { ok: false, reason: 'compose-database-path-unavailable' };
   const mounts = Array.isArray(service['volumes']) ? service['volumes'] : [];
+  if (
+    mounts.some((value) => {
+      const mount = record(value);
+      return mount?.['target'] === containerDatabase;
+    })
+  )
+    return { ok: false, reason: 'compose-data-mount-mismatch' };
   const databaseMounts = mounts
     .map(record)
     .filter(
@@ -114,7 +131,11 @@ export function verifyComposeBinding(options: {
     resolve(options.database) !== resolve(hostMount, posix.basename(containerDatabase))
   )
     return { ok: false, reason: 'compose-data-path-mismatch' };
-  return { ok: true, dataVolumeName: volumeName };
+  return {
+    ok: true,
+    dataVolumeName: volumeName,
+    runtimeUser: typeof runtimeUser === 'string' ? runtimeUser : null,
+  };
 }
 
 /** Stops the configured service and refuses to proceed while any container uses its data volume. */
@@ -163,28 +184,59 @@ export function readTargetImageCapability(
   run: (command: string, args: readonly string[]) => CommandResult = (command, args) =>
     spawnSync(command, args as string[], { encoding: 'utf8' }),
 ): number | null {
+  return readTargetImageRuntime(image, run)?.capability ?? null;
+}
+
+export interface TargetImageRuntime {
+  capability: number;
+  uid: number;
+  gid: number;
+}
+
+/** Reads the capability and effective runtime identity from the target image itself. */
+export function readTargetImageRuntime(
+  image: string,
+  run: (command: string, args: readonly string[]) => CommandResult = (command, args) =>
+    spawnSync(command, args as string[], { encoding: 'utf8' }),
+  runtimeUser?: string | null,
+): TargetImageRuntime | null {
   const inspected = run('docker', ['image', 'inspect', '--format', '{{.Id}}', image]);
   if (inspected.error !== undefined || inspected.status !== 0) return null;
   const imageId = String(inspected.stdout ?? '').trim();
   if (!/^sha256:[a-f0-9]{64}$/.test(imageId)) return null;
-  const result = run('docker', [
-    'run',
-    '--rm',
-    '--network',
-    'none',
-    '--read-only',
-    '--entrypoint',
-    'node',
+  const probeArgs = ['run', '--rm', '--network', 'none', '--read-only', '--entrypoint', 'node'];
+  if (runtimeUser !== undefined && runtimeUser !== null) probeArgs.push('--user', runtimeUser);
+  probeArgs.push(
     imageId,
     '--input-type=module',
     '-e',
-    "import('./dist/core/deployment-guard.js').then(({ DEPLOYMENT_PROTOCOL_CAPABILITY }) => process.stdout.write(String(DEPLOYMENT_PROTOCOL_CAPABILITY)))",
-  ]);
+    "import('./dist/core/deployment-protocol.js').then(({ DEPLOYMENT_PROTOCOL_CAPABILITY }) => process.stdout.write(JSON.stringify({ capability: DEPLOYMENT_PROTOCOL_CAPABILITY, uid: process.getuid(), gid: process.getgid() })))",
+  );
+  const result = run('docker', probeArgs);
   if (result.error !== undefined || result.status !== 0) return null;
-  const value = String(result.stdout ?? '').trim();
-  if (!/^[0-9]+$/.test(value)) return null;
-  const capability = Number(value);
-  return Number.isSafeInteger(capability) ? capability : null;
+  try {
+    const value: unknown = JSON.parse(String(result.stdout ?? '').trim());
+    const parsed = record(value);
+    if (
+      parsed === undefined ||
+      typeof parsed['capability'] !== 'number' ||
+      typeof parsed['uid'] !== 'number' ||
+      typeof parsed['gid'] !== 'number' ||
+      !Number.isSafeInteger(parsed['capability']) ||
+      !Number.isSafeInteger(parsed['uid']) ||
+      !Number.isSafeInteger(parsed['gid']) ||
+      parsed['uid'] < 0 ||
+      parsed['gid'] < 0
+    )
+      return null;
+    return {
+      capability: parsed['capability'],
+      uid: parsed['uid'],
+      gid: parsed['gid'],
+    };
+  } catch {
+    return null;
+  }
 }
 
 export type DeploymentGuardReason =
@@ -219,12 +271,214 @@ export interface SnapshotInspection {
   stagedSnapshotPath: string | null;
 }
 
+interface RestoreTransaction {
+  backup: string;
+  restoredAt: string;
+  transaction: {
+    version: 1;
+    phase: 'checkpointing' | 'ready';
+    snapshotChecksum: string;
+    originalChecksum: string | null;
+    stagedSnapshot: string;
+    protocol: number;
+  };
+}
+
 function sha256(path: string): string | null {
   try {
     return createHash('sha256').update(readFileSync(path)).digest('hex');
   } catch {
     return null;
   }
+}
+
+function syncDirectory(path: string): void {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readRestoreTransaction(dataDir: string): RestoreTransaction | null {
+  try {
+    const parsed: unknown = JSON.parse(
+      readFileSync(join(dataDir, RESTORE_MARKER_FILENAME), 'utf8'),
+    );
+    const root = record(parsed);
+    const raw = record(root?.['transaction']);
+    const stage = raw?.['stagedSnapshot'];
+    const snapshotChecksum = raw?.['snapshotChecksum'];
+    const originalChecksum = raw?.['originalChecksum'];
+    if (
+      typeof root?.['backup'] !== 'string' ||
+      typeof root['restoredAt'] !== 'string' ||
+      raw?.['version'] !== 1 ||
+      (raw['phase'] !== 'checkpointing' && raw['phase'] !== 'ready') ||
+      typeof snapshotChecksum !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(snapshotChecksum) ||
+      (originalChecksum !== null &&
+        (typeof originalChecksum !== 'string' || !/^[a-f0-9]{64}$/.test(originalChecksum))) ||
+      typeof stage !== 'string' ||
+      basename(stage) !== stage ||
+      !stage.startsWith('.deployment-snapshot-') ||
+      !stage.endsWith('.db') ||
+      raw['protocol'] !== DEPLOYMENT_PROTOCOL_CAPABILITY ||
+      (raw['phase'] === 'checkpointing' && originalChecksum !== null) ||
+      (raw['phase'] === 'ready' && typeof originalChecksum !== 'string')
+    )
+      return null;
+    return {
+      backup: root['backup'],
+      restoredAt: root['restoredAt'],
+      transaction: {
+        version: 1,
+        phase: raw['phase'],
+        snapshotChecksum,
+        originalChecksum,
+        stagedSnapshot: stage,
+        protocol: DEPLOYMENT_PROTOCOL_CAPABILITY,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeRestoreTransaction(
+  dataDir: string,
+  marker: RestoreTransaction,
+  initial: boolean,
+): void {
+  const markerPath = join(dataDir, RESTORE_MARKER_FILENAME);
+  if (initial) {
+    const fd = openSync(markerPath, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(marker));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    syncDirectory(dataDir);
+    return;
+  }
+
+  const tempPath = join(dataDir, `.restore-pending-${randomUUID()}.tmp`);
+  let created = false;
+  try {
+    const fd = openSync(tempPath, 'wx', 0o600);
+    created = true;
+    try {
+      writeFileSync(fd, JSON.stringify(marker));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tempPath, markerPath);
+    created = false;
+    syncDirectory(dataDir);
+  } finally {
+    if (created) rmSync(tempPath, { force: true });
+  }
+}
+
+function requireTombstoneLedger(dataDir: string): void {
+  if (
+    !existsSync(join(dataDir, TOMBSTONE_FILENAME)) ||
+    !existsSync(join(dataDir, TOMBSTONE_SENTINEL_FILENAME)) ||
+    tombstoneLedgerState(dataDir) !== 'none'
+  )
+    throw new Error('restore requires readable established tombstone evidence');
+}
+
+function checkpointAndSync(dbPath: string, dbDir: string): string {
+  const liveDb = new Database(dbPath, { fileMustExist: true });
+  let checkpoint: Array<{ busy: number }> | undefined;
+  try {
+    checkpoint = liveDb.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>;
+  } finally {
+    liveDb.close();
+  }
+  if (checkpoint?.[0]?.busy !== 0) throw new Error('live database checkpoint was not complete');
+  const checkpointedDb = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    if (!checkIntegrity(checkpointedDb))
+      throw new Error('live database failed integrity_check after checkpoint');
+  } finally {
+    checkpointedDb.close();
+  }
+  const liveFd = openSync(dbPath, 'r');
+  try {
+    fsyncSync(liveFd);
+  } finally {
+    closeSync(liveFd);
+  }
+  syncDirectory(dbDir);
+  const checksum = sha256(dbPath);
+  if (checksum === null) throw new Error('live database checksum unavailable after checkpoint');
+  return checksum;
+}
+
+function verifySnapshotProtocol(snapshotPath: string): boolean {
+  const db = new Database(snapshotPath, { readonly: true, fileMustExist: true });
+  try {
+    return (
+      checkIntegrity(db) &&
+      (db.pragma('user_version', { simple: true }) as number) === DEPLOYMENT_PROTOCOL_CAPABILITY
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function prepareSnapshotOwnership(path: string, uid: number, gid: number): void {
+  chownSync(path, uid, gid);
+  chmodSync(path, 0o600);
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function installStagedSnapshot(options: {
+  snapshotPath: string;
+  expectedChecksum: string;
+  dbPath: string;
+  dataDir: string;
+  runtimeUid: number;
+  runtimeGid: number;
+}): void {
+  const dbDir = dirname(options.dbPath);
+  if (
+    resolve(options.snapshotPath) === resolve(options.dbPath) ||
+    resolve(dirname(options.snapshotPath)) !== resolve(dbDir) ||
+    sha256(options.snapshotPath)?.toLowerCase() !== options.expectedChecksum.toLowerCase() ||
+    !verifySnapshotProtocol(options.snapshotPath)
+  )
+    throw new Error('staged snapshot changed or is incompatible');
+
+  prepareSnapshotOwnership(options.snapshotPath, options.runtimeUid, options.runtimeGid);
+  rmSync(options.dbPath + '-wal', { force: true });
+  rmSync(options.dbPath + '-shm', { force: true });
+  syncDirectory(dbDir);
+  renameSync(options.snapshotPath, options.dbPath);
+  syncDirectory(dbDir);
+
+  const restoredChecksum = sha256(options.dbPath);
+  const restoredEvidence = inspectDeploymentDatabase(
+    options.dbPath,
+    options.dataDir,
+    DEPLOYMENT_PROTOCOL_CAPABILITY,
+    true,
+  );
+  if (
+    restoredChecksum?.toLowerCase() !== options.expectedChecksum.toLowerCase() ||
+    !restoredEvidence.ok
+  )
+    throw new Error('restored live database failed final verification');
 }
 
 function requiredTables(db: Database.Database): boolean {
@@ -240,6 +494,7 @@ export function inspectDeploymentDatabase(
   dbPath: string,
   dataDir: string,
   targetCapability: number,
+  allowRestoreMarker = false,
 ): DatabaseEvidence {
   const checksum = sha256(dbPath);
   if (!existsSync(dbPath) || checksum === null)
@@ -275,14 +530,18 @@ export function inspectDeploymentDatabase(
     const ledger = tombstoneLedgerState(dataDir);
     if (ledger === 'unknown')
       return { ok: false, reason: 'tombstone-evidence', checksum, unresolvedAnnouncements: 0 };
-    if (ledger === 'unfinished' || existsSync(join(dataDir, RESTORE_MARKER_FILENAME)))
+    if (
+      ledger === 'unfinished' ||
+      (!allowRestoreMarker && existsSync(join(dataDir, RESTORE_MARKER_FILENAME)))
+    )
       return { ok: false, reason: 'restore-gate', checksum, unresolvedAnnouncements: 0 };
 
     const unsettledJobs = db
       .prepare(
         `SELECT count(*) AS count FROM outbox_jobs
          WHERE kind = 'announce' AND (
-           state IN ('pending', 'dispatching', 'needs_review') OR
+           state IN ('dispatching', 'needs_review') OR
+           (state = 'pending' AND json_extract(payload, '$.sendStarted') IS NOT 0) OR
            (state = 'dead' AND json_extract(payload, '$.sendStarted') IS NOT 0)
          )`,
       )
@@ -294,7 +553,7 @@ export function inspectDeploymentDatabase(
            AND NOT EXISTS (
              SELECT 1 FROM outbox_jobs j
              WHERE j.idempotency_key = publications.idempotency_key
-               AND j.kind = 'announce' AND j.state = 'dead'
+               AND j.kind = 'announce' AND j.state IN ('pending', 'dead')
                AND json_extract(j.payload, '$.sendStarted') = 0
                AND publications.message_id IS NULL AND publications.published_at IS NULL
            )`,
@@ -319,38 +578,77 @@ export function inspectDeploymentDatabase(
 /** Copies a snapshot to the live data volume and validates that staged copy before restore. */
 export function inspectSnapshot(
   snapshotPath: string,
-  snapshotCapability: number,
+  targetCapability: number,
   expectedChecksum: string,
   tempDir: string,
+  databasePath: string,
 ): SnapshotInspection {
   const blocked = (reason: DeploymentGuardReason, checksum: string | null = null) => ({
     evidence: { ok: false, reason, checksum, unresolvedAnnouncements: 0 },
     stagedSnapshotPath: null,
   });
-  if (snapshotCapability < DEPLOYMENT_PROTOCOL_CAPABILITY) return blocked('snapshot-capability');
+  if (targetCapability < DEPLOYMENT_PROTOCOL_CAPABILITY) return blocked('target-capability');
   const sourceChecksum = sha256(snapshotPath);
   if (sourceChecksum === null) return blocked('database-missing');
   if (sourceChecksum.toLowerCase() !== expectedChecksum.toLowerCase())
     return blocked('snapshot-checksum', sourceChecksum);
-
-  const stagedSnapshotPath = join(tempDir, '.deployment-snapshot.db');
+  const source = resolve(snapshotPath);
+  const database = resolve(databasePath);
+  let stagedSnapshotPath: string | null = null;
+  let stagedCreated = false;
   try {
     mkdirSync(tempDir, { recursive: true, mode: 0o700 });
-    rmSync(stagedSnapshotPath, { force: true });
+    stagedSnapshotPath = join(tempDir, `.deployment-snapshot-${randomUUID()}.db`);
+    if (resolve(stagedSnapshotPath) === source || resolve(stagedSnapshotPath) === database)
+      return blocked('snapshot-staging-failed');
+    const fd = openSync(stagedSnapshotPath, 'wx', 0o600);
+    stagedCreated = true;
+    closeSync(fd);
     copyFileSync(snapshotPath, stagedSnapshotPath);
     const checksum = sha256(stagedSnapshotPath);
     if (checksum === null || checksum.toLowerCase() !== expectedChecksum.toLowerCase()) {
       rmSync(stagedSnapshotPath, { force: true });
+      stagedCreated = false;
       return blocked('snapshot-checksum', checksum);
     }
-    const evidence = inspectDeploymentDatabase(stagedSnapshotPath, tempDir, snapshotCapability);
+    const snapshotDb = new Database(stagedSnapshotPath, { readonly: true, fileMustExist: true });
+    let snapshotProtocol: number;
+    try {
+      snapshotProtocol = snapshotDb.pragma('user_version', { simple: true }) as number;
+    } finally {
+      snapshotDb.close();
+    }
+    if (snapshotProtocol !== DEPLOYMENT_PROTOCOL_CAPABILITY) {
+      rmSync(stagedSnapshotPath, { force: true });
+      stagedCreated = false;
+      return blocked('snapshot-capability', checksum);
+    }
+    if (process.platform === 'linux') {
+      const stagedFd = openSync(stagedSnapshotPath, 'r');
+      try {
+        fsyncSync(stagedFd);
+      } finally {
+        closeSync(stagedFd);
+      }
+      syncDirectory(tempDir);
+    }
+    if (
+      !existsSync(join(tempDir, TOMBSTONE_FILENAME)) ||
+      !existsSync(join(tempDir, TOMBSTONE_SENTINEL_FILENAME))
+    ) {
+      rmSync(stagedSnapshotPath, { force: true });
+      stagedCreated = false;
+      return blocked('tombstone-evidence', checksum);
+    }
+    const evidence = inspectDeploymentDatabase(stagedSnapshotPath, tempDir, targetCapability);
     if (!evidence.ok) {
       rmSync(stagedSnapshotPath, { force: true });
+      stagedCreated = false;
       return { evidence, stagedSnapshotPath: null };
     }
     return { evidence: { ...evidence, checksum }, stagedSnapshotPath };
   } catch {
-    rmSync(stagedSnapshotPath, { force: true });
+    if (stagedCreated && stagedSnapshotPath !== null) rmSync(stagedSnapshotPath, { force: true });
     return blocked('snapshot-staging-failed');
   }
 }
@@ -365,15 +663,19 @@ export function replaceDatabaseFromVerifiedSnapshot(options: {
   dbPath: string;
   dataDir: string;
   restoredAt: number;
+  runtimeUid: number;
+  runtimeGid: number;
 }): void {
   const dbDir = dirname(options.dbPath);
   if (
     resolve(dbDir) !== resolve(options.dataDir) ||
-    resolve(dirname(options.snapshotPath)) !== resolve(dbDir)
+    resolve(dirname(options.snapshotPath)) !== resolve(dbDir) ||
+    resolve(options.snapshotPath) === resolve(options.dbPath)
   )
     throw new Error('restore paths must share the verified data directory');
   if (existsSync(join(options.dataDir, RESTORE_MARKER_FILENAME)))
     throw new Error('restore marker already exists');
+  requireTombstoneLedger(options.dataDir);
   const stagedChecksum = sha256(options.snapshotPath);
   if (
     stagedChecksum === null ||
@@ -381,73 +683,129 @@ export function replaceDatabaseFromVerifiedSnapshot(options: {
   )
     throw new Error('staged snapshot checksum changed');
 
-  const tempDb = new Database(options.snapshotPath, { readonly: true, fileMustExist: true });
-  try {
-    if (!checkIntegrity(tempDb)) throw new Error('restored snapshot failed integrity_check');
-  } finally {
-    tempDb.close();
-  }
-  const stagedFd = openSync(options.snapshotPath, 'r');
-  fsyncSync(stagedFd);
-  closeSync(stagedFd);
-  const stagedDirFd = openSync(dbDir, 'r');
-  fsyncSync(stagedDirFd);
-  closeSync(stagedDirFd);
-
-  const marker = join(options.dataDir, RESTORE_MARKER_FILENAME);
-  writeFileSync(
-    marker,
-    JSON.stringify({
-      backup: options.snapshotPath,
-      restoredAt: new Date(options.restoredAt).toISOString(),
-    }),
-    { flag: 'wx', mode: 0o600 },
+  if (!verifySnapshotProtocol(options.snapshotPath))
+    throw new Error('restored snapshot protocol classification is missing or incompatible');
+  const transaction: RestoreTransaction = {
+    backup: options.snapshotPath,
+    restoredAt: new Date(options.restoredAt).toISOString(),
+    transaction: {
+      version: 1,
+      phase: 'checkpointing',
+      snapshotChecksum: options.expectedChecksum.toLowerCase(),
+      originalChecksum: null,
+      stagedSnapshot: basename(options.snapshotPath),
+      protocol: DEPLOYMENT_PROTOCOL_CAPABILITY,
+    },
+  };
+  writeRestoreTransaction(options.dataDir, transaction, true);
+  const originalChecksum = checkpointAndSync(options.dbPath, dbDir);
+  transaction.transaction.phase = 'ready';
+  transaction.transaction.originalChecksum = originalChecksum;
+  writeRestoreTransaction(options.dataDir, transaction, false);
+  const liveEvidence = inspectDeploymentDatabase(
+    options.dbPath,
+    options.dataDir,
+    DEPLOYMENT_PROTOCOL_CAPABILITY,
+    true,
   );
-  const markerFd = openSync(marker, 'r');
-  fsyncSync(markerFd);
-  closeSync(markerFd);
-  const dataDirFd = openSync(options.dataDir, 'r');
-  fsyncSync(dataDirFd);
-  closeSync(dataDirFd);
+  if (!liveEvidence.ok) throw new Error('live database changed or became incompatible');
+  installStagedSnapshot({
+    snapshotPath: options.snapshotPath,
+    expectedChecksum: options.expectedChecksum,
+    dbPath: options.dbPath,
+    dataDir: options.dataDir,
+    runtimeUid: options.runtimeUid,
+    runtimeGid: options.runtimeGid,
+  });
+}
 
-  const liveDb = new Database(options.dbPath, { fileMustExist: true });
-  let checkpoint: Array<{ busy: number }> | undefined;
-  try {
-    checkpoint = liveDb.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>;
-  } finally {
-    liveDb.close();
+/** Reconciles an interrupted guard-owned restore without clearing its privacy marker. */
+export function recoverVerifiedRestore(options: {
+  action: 'resume' | 'abort';
+  dbPath: string;
+  dataDir: string;
+  targetCapability: number;
+  runtimeUid: number;
+  runtimeGid: number;
+}): 'installed' | 'aborted' {
+  requireTombstoneLedger(options.dataDir);
+  if (options.targetCapability < DEPLOYMENT_PROTOCOL_CAPABILITY)
+    throw new Error('target image does not support the restore protocol');
+  const marker = readRestoreTransaction(options.dataDir);
+  if (marker === null) throw new Error('restore marker is not a guard-owned transaction');
+  const stagePath = join(options.dataDir, marker.transaction.stagedSnapshot);
+
+  if (marker.transaction.phase === 'checkpointing') {
+    if (
+      sha256(stagePath)?.toLowerCase() !== marker.transaction.snapshotChecksum ||
+      !verifySnapshotProtocol(stagePath)
+    )
+      throw new Error('staged snapshot is missing or incompatible');
+    const liveBeforeCheckpoint = inspectDeploymentDatabase(
+      options.dbPath,
+      options.dataDir,
+      options.targetCapability,
+      true,
+    );
+    if (!liveBeforeCheckpoint.ok) throw new Error('live database is not safe to resume');
+    marker.transaction.originalChecksum = checkpointAndSync(
+      options.dbPath,
+      dirname(options.dbPath),
+    );
+    marker.transaction.phase = 'ready';
+    writeRestoreTransaction(options.dataDir, marker, false);
   }
-  if (checkpoint?.[0]?.busy !== 0) throw new Error('live database checkpoint was not complete');
-  const checkpointedDb = new Database(options.dbPath, { readonly: true, fileMustExist: true });
-  try {
-    if (!checkIntegrity(checkpointedDb))
-      throw new Error('live database failed integrity_check after checkpoint');
-  } finally {
-    checkpointedDb.close();
+
+  const liveChecksum = sha256(options.dbPath)?.toLowerCase();
+  if (liveChecksum === marker.transaction.snapshotChecksum) {
+    const installed = inspectDeploymentDatabase(
+      options.dbPath,
+      options.dataDir,
+      options.targetCapability,
+      true,
+    );
+    if (!installed.ok || !verifySnapshotProtocol(options.dbPath))
+      throw new Error('installed snapshot failed restore verification');
+    if (options.action === 'abort')
+      throw new Error('snapshot is already installed; abort is unsafe');
+    return 'installed';
   }
-  const liveFd = openSync(options.dbPath, 'r');
-  fsyncSync(liveFd);
-  closeSync(liveFd);
-  const dbDirFd = openSync(dbDir, 'r');
-  fsyncSync(dbDirFd);
-  closeSync(dbDirFd);
 
-  rmSync(options.dbPath + '-wal', { force: true });
-  rmSync(options.dbPath + '-shm', { force: true });
-  const sidecarDirFd = openSync(dbDir, 'r');
-  fsyncSync(sidecarDirFd);
-  closeSync(sidecarDirFd);
-
-  renameSync(options.snapshotPath, options.dbPath);
-  const renamedDbDirFd = openSync(dbDir === '.' ? process.cwd() : dbDir, 'r');
-  fsyncSync(renamedDbDirFd);
-  closeSync(renamedDbDirFd);
-
-  const restoredDb = new Database(options.dbPath, { readonly: true, fileMustExist: true });
-  try {
-    if (!checkIntegrity(restoredDb))
-      throw new Error('restored live database failed integrity_check');
-  } finally {
-    restoredDb.close();
+  if (liveChecksum !== marker.transaction.originalChecksum)
+    throw new Error('restore state is ambiguous; preserve the marker and all database evidence');
+  if (
+    sha256(stagePath)?.toLowerCase() !== marker.transaction.snapshotChecksum ||
+    !verifySnapshotProtocol(stagePath)
+  )
+    throw new Error('staged snapshot is missing or incompatible');
+  const stagedEvidence = inspectDeploymentDatabase(
+    stagePath,
+    options.dataDir,
+    options.targetCapability,
+    true,
+  );
+  if (!stagedEvidence.ok) throw new Error('staged snapshot is not safe to install');
+  if (options.action === 'abort') {
+    const original = inspectDeploymentDatabase(
+      options.dbPath,
+      options.dataDir,
+      options.targetCapability,
+      true,
+    );
+    if (!original.ok) throw new Error('original database is not safe to resume after abort');
+    return 'aborted';
   }
+
+  const checkpointedChecksum = checkpointAndSync(options.dbPath, dirname(options.dbPath));
+  if (checkpointedChecksum !== marker.transaction.originalChecksum)
+    throw new Error('live database changed during restore recovery');
+  installStagedSnapshot({
+    snapshotPath: stagePath,
+    expectedChecksum: marker.transaction.snapshotChecksum,
+    dbPath: options.dbPath,
+    dataDir: options.dataDir,
+    runtimeUid: options.runtimeUid,
+    runtimeGid: options.runtimeGid,
+  });
+  return 'installed';
 }
