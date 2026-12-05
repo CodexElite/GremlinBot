@@ -210,7 +210,11 @@ Before implementation or live integration, the owner and Rune must verify:
 - private-guild test access and independent live evidence,
 - and all existing backup/restore, purge and rollback runbook checks.
 
-This design has no runtime implementation. The following owner decisions remain open:
+The safeguards implemented for Issue #35 are limited to fail-closed deployment
+preflight, owner-only read-only reconciliation under the hard gate, and
+sanitization of definitively failed manual announcements. They do not enable
+live provider integration or replace the separately approved operator
+procedure. The following owner decisions remain open:
 
 1. owner-only versus broader moderator authority for under-gate recovery,
 2. 30-day versus another approved disposition window for definitively failed manual text,

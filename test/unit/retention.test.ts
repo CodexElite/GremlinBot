@@ -183,6 +183,7 @@ it('scrubs old definitively failed manual text after 30 days but retains termina
   const h = buildHarness();
   const old = NOW - 30 * DAY - 1;
   const edge = NOW - 30 * DAY;
+  const uncertain = 'announce:manual:100000000000000003';
   const addJob = h.db.prepare(
     "INSERT INTO outbox_jobs(idempotency_key, kind, payload, state, created_at, updated_at) VALUES (?, 'announce', ?, 'dead', ?, ?)",
   );
@@ -216,6 +217,20 @@ it('scrubs old definitively failed manual text after 30 days but retains termina
     edge,
     edge,
   );
+  addJob.run(
+    uncertain,
+    JSON.stringify({
+      guildId: FIXTURES.guildId,
+      channelId: FIXTURES.channelId,
+      streamId: null,
+      marker: uncertain,
+      recovered: false,
+      manualText: 'retain text when send outcome is uncertain',
+      sendStarted: true,
+    }),
+    old,
+    old,
+  );
 
   const report = pruneRetention({ ...h, logger: testLogger, clock: { now: () => NOW } });
 
@@ -236,4 +251,10 @@ it('scrubs old definitively failed manual text after 30 days but retains termina
         .payload,
     ),
   ).toHaveProperty('manualText', 'keep at edge');
+  expect(
+    JSON.parse(
+      h.db.prepare('SELECT payload FROM outbox_jobs WHERE idempotency_key = ?').get(uncertain)
+        .payload,
+    ),
+  ).toHaveProperty('manualText', 'retain text when send outcome is uncertain');
 });

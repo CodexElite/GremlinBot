@@ -156,6 +156,7 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
       if (
         typeof payload['manualText'] !== 'string' ||
         typeof payload['marker'] !== 'string' ||
+        payload['sendStarted'] !== false ||
         !/^announce:manual:[0-9]{16,20}$/.test(payload['marker'])
       )
         continue;

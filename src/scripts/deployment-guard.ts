@@ -1,15 +1,16 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { platform } from 'node:os';
 import {
   inspectDeploymentDatabase,
   inspectSnapshot,
+  readTargetImageCapability,
   replaceDatabaseFromVerifiedSnapshot,
   DEPLOYMENT_PROTOCOL_CAPABILITY,
   quiesceDockerBot,
+  verifyComposeBinding,
 } from '../core/deployment-guard.js';
 import { BACKUP_PURGE_LOCK_FILENAME, FileLock } from '../core/file-lock.js';
-import { getLogger } from '../core/logger.js';
 
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -24,25 +25,35 @@ function fail(reason: string): never {
 const database = arg('--database');
 const dataDir = arg('--data-dir');
 const snapshot = arg('--snapshot');
-const targetText = arg('--target-capability');
-const snapshotText = arg('--snapshot-capability');
+const targetImage = arg('--target-image');
 const snapshotChecksum = arg('--snapshot-checksum');
 const composeFile = arg('--compose-file') ?? '';
 const botService = arg('--bot-service') ?? 'bot';
 
 if (!database || !dataDir) fail('missing-required-options');
-if (targetText === undefined) fail('missing-target-capability');
-const targetCapability = Number(targetText);
-if (!Number.isSafeInteger(targetCapability) || targetCapability < DEPLOYMENT_PROTOCOL_CAPABILITY)
-  fail('target-capability');
+if (!targetImage) fail('missing-target-image');
+if (resolve(dirname(database)) !== resolve(dataDir)) fail('database-data-directory-mismatch');
 if (snapshot !== undefined && !existsSync(snapshot)) fail('database-missing');
-if (snapshot !== undefined && (snapshotText === undefined || snapshotChecksum === undefined))
-  fail('snapshot-evidence-missing');
-if (snapshot !== undefined && !Number.isSafeInteger(Number(snapshotText)))
-  fail('snapshot-capability');
+if (snapshot !== undefined && snapshotChecksum === undefined) fail('snapshot-evidence-missing');
 if (platform() !== 'linux') fail('linux-required');
+const composeBinding = verifyComposeBinding({
+  composeFile,
+  service: botService,
+  image: targetImage,
+  database,
+  dataDir,
+});
+if (!composeBinding.ok) fail(composeBinding.reason);
+const targetCapability = readTargetImageCapability(targetImage);
+if (targetCapability === null || targetCapability < DEPLOYMENT_PROTOCOL_CAPABILITY)
+  fail('target-capability');
 
-const quiescence = quiesceDockerBot(composeFile, botService);
+const quiescence = quiesceDockerBot(
+  composeFile,
+  botService,
+  undefined,
+  composeBinding.dataVolumeName,
+);
 if (!quiescence.ok) fail(quiescence.reason);
 
 const lock = new FileLock(join(dataDir, BACKUP_PURGE_LOCK_FILENAME));
@@ -58,23 +69,22 @@ try {
     if (!liveEvidence.ok) {
       guardReason = liveEvidence.reason;
     } else if (snapshot !== undefined) {
-      snapshotEvidence = inspectSnapshot(
-        snapshot,
-        Number(snapshotText),
-        snapshotChecksum!,
-        join(dataDir, '.deployment-snapshot-check'),
-      );
-      if (!snapshotEvidence.ok) {
-        guardReason = snapshotEvidence.reason;
+      snapshotEvidence = inspectSnapshot(snapshot, targetCapability, snapshotChecksum!, dataDir);
+      if (!snapshotEvidence.evidence.ok || snapshotEvidence.stagedSnapshotPath === null) {
+        guardReason = snapshotEvidence.evidence.reason;
       } else {
-        replaceDatabaseFromVerifiedSnapshot({
-          snapshotPath: snapshot,
-          dbPath: database,
-          dataDir,
-          restoredAt: Date.now(),
-          logger: getLogger(),
-        });
-        guardOk = true;
+        try {
+          replaceDatabaseFromVerifiedSnapshot({
+            snapshotPath: snapshotEvidence.stagedSnapshotPath,
+            expectedChecksum: snapshotChecksum!,
+            dbPath: database,
+            dataDir,
+            restoredAt: Date.now(),
+          });
+          guardOk = true;
+        } catch {
+          guardReason = 'restore-failed';
+        }
       }
     } else {
       guardOk = true;
@@ -94,7 +104,7 @@ process.stdout.write(
     ok: true,
     reason: 'ok',
     liveChecksum: liveEvidence?.checksum ?? null,
-    snapshotChecksum: snapshotEvidence?.checksum ?? null,
+    snapshotChecksum: snapshotEvidence?.evidence.checksum ?? null,
     botRunning: false,
     botStartRequired: true,
   }) + '\n',

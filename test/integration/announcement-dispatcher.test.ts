@@ -16,6 +16,7 @@ import {
 import { searchAnnouncement } from '../../src/modules/publications/announcement-history.js';
 import { createTestDb, FIXTURES, makeTestTombstones, testLogger } from '../helpers.js';
 import { RESTORE_MARKER_FILENAME } from '../../src/core/tombstones.js';
+import { resolveActorTier } from '../../src/modules/admin/tiers.js';
 
 const base = Date.UTC(2026, 11, 4);
 const channel = FIXTURES.channelId;
@@ -285,9 +286,40 @@ it('allows only the guild owner to perform read-only recheck under a standing re
     memberPresent: true,
     roleIds: ['888888888888888888'],
   };
+  f.settings.set('moderator_role_id', '888888888888888888', {
+    id: FIXTURES.ownerId,
+    tier: 'owner',
+  });
+  expect(resolveActorTier(moderator, f.settings)).toBe('moderator');
+  expect(
+    resolveActorTier(
+      {
+        userId: FIXTURES.ownerId,
+        guildOwnerId: FIXTURES.ownerId,
+        memberPresent: true,
+        roleIds: [],
+      },
+      f.settings,
+    ),
+  ).toBe('owner');
   await expect(
     f.makeDispatcher().disposition(moderator, f.id, 'recheck', f.signal),
   ).rejects.toThrow('not authorized');
+  await expect(
+    f.makeDispatcher().disposition(
+      {
+        userId: FIXTURES.ownerId,
+        guildOwnerId: FIXTURES.ownerId,
+        memberPresent: true,
+        roleIds: [],
+      },
+      f.id,
+      'abandon',
+      f.signal,
+    ),
+  ).rejects.toThrow('not authorized');
+  expect(f.gateway.history).not.toHaveBeenCalled();
+  expect(f.job()?.state).toBe('needs_review');
   await f.makeDispatcher().disposition(
     {
       userId: FIXTURES.ownerId,

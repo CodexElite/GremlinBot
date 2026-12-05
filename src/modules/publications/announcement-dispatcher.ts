@@ -130,7 +130,7 @@ export class AnnouncementDispatcher {
     return this.options.runExclusive(async () => {
       const tier = resolveActorTier(actor, this.options.settings);
       const underGate = !this.options.tombstones.canPublish();
-      if (tier === 'member' || (underGate && tier !== 'owner')) {
+      if (tier === 'member' || (underGate && (tier !== 'owner' || action !== 'recheck'))) {
         this.options.audit.record(
           { actorId: actor.userId, action: 'announcement.disposition.denied', detail: {} },
           this.options.clock.now(),

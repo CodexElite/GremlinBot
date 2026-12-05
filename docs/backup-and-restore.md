@@ -65,73 +65,77 @@ recovery plan (Spec §10).
 
 Do not replace the bot image or restore a snapshot until the external
 deployment guard has passed on Linux. The guard quiesces the bot first,
-verifies that no bot container remains running, holds
+verifies that no running container still mounts the bot data volume, holds
 `backup-purge.lock`, scans live and snapshot evidence, verifies integrity
-and protocol compatibility, and returns no live PostgreSQL/API/Docker
-provider call. It intentionally does not start the bot after the guard
+and reads protocol compatibility from the actual target image's compiled
+guard binary. The guard intentionally does not start the bot after it
 completes; the operator performs the separately approved next start.
+Run it from the repository root on the Docker host. The database and data
+directory arguments must resolve to the host mountpoint for the Compose
+`bot-data` volume, not the container-only `/app/data` path:
 
-Use the built image's package script on a Linux host:
+```sh
+data_dir="$(docker volume inspect --format '{{ .Mountpoint }}' gremlinbot_bot-data)"
+database="$data_dir/saber-lounge.db"
+backup_dir="$(docker volume inspect --format '{{ .Mountpoint }}' gremlinbot_bot-backups)"
+```
+
+Build the operator guard from the reviewed checkout with `npm run build`
+before running it. It verifies that the named service, configured target
+image, database path and data-volume mount agree; it also runs the capability
+probe inside the target image without network access.
+
+For a deployment without a restore, pass the exact target image planned for
+the update:
 
 ```
 node dist/scripts/deployment-guard.js \
-  --database /app/data/saber-lounge.db \
-  --data-dir /app/data \
-  --target-capability 3
+  --compose-file docker-compose.yml \
+  --bot-service bot \
+  --database "$database" \
+  --data-dir "$data_dir" \
+  --target-image saber-lounge-bot:phase0
 ```
 
-For a snapshot restore, provide the snapshot and independently recorded
-checksum/capability evidence:
+For a snapshot restore, provide the snapshot and its independently recorded
+SHA-256 checksum. The guard stages and rechecks the snapshot in the data
+volume before it can replace the live database:
 
 ```
 node dist/scripts/deployment-guard.js \
-  --database /app/data/saber-lounge.db \
-  --data-dir /app/data \
-  --snapshot /backups/saber-lounge-approved.db \
-  --snapshot-checksum <64-character-SHA-256> \
-  --snapshot-capability 3 \
-  --target-capability 3
+  --compose-file docker-compose.yml \
+  --bot-service bot \
+  --database "$database" \
+  --data-dir "$data_dir" \
+  --target-image saber-lounge-bot:phase0 \
+  --snapshot "$backup_dir/saber-lounge-approved.db" \
+  --snapshot-checksum <64-character-SHA-256>
 ```
 
 The guard refuses live or snapshot databases with unresolved announcement
 evidence, an unfinished purge, a restore gate, unreadable tombstone evidence,
-failed integrity, schema incompatibility or snapshot checksum mismatch. A
-restored snapshot creates `restore-pending.json`; the bot clears it only
-after the existing tombstone replay succeeds. The guard never deletes this
-marker or volumes, and never restores an old snapshot as a way to erase
-obligations. Releasing `backup-purge.lock` or stopping the container is not
-permission to start the bot blindly; an operator retry starts the complete
-quiescence-and-guard procedure again.
+failed integrity, schema incompatibility or snapshot checksum mismatch. For
+a restore, it durably writes `restore-pending.json` before checkpointing or
+replacing the live database. It checkpoints and syncs the live database
+before removing its WAL/SHM sidecars; any later failure leaves the restore
+marker in place. The bot clears the marker only after the existing tombstone
+replay succeeds. The guard never deletes this marker or volumes, and never
+restores an old snapshot as a way to erase obligations. This preflight does
+not prevent an operator from bypassing it with a separate Compose start
+command; deployment remains blocked unless the approved external procedure
+is followed. Releasing `backup-purge.lock` or stopping the container is not
+permission to start the bot blindly.
 
 ## Restore procedure
 
-1. Stop the bot container (`docker compose stop bot`).
-2. Copy the chosen backup file into the data volume as
-   `saber-lounge.db`, replacing the live file. Remove any stale
-   `saber-lounge.db-wal` / `-shm` files beside it — the backup is a
-   self-contained file and must not be mixed with an old WAL.
-3. Run `PRAGMA integrity_check` on the restored file (e.g. open it
-   with the backup script's verification or `sqlite3`); do not start
-   the bot against a file that fails it.
-4. **Privacy (R2-006) — the restore gate (Slice 5, P1-25).** A restore
-   can silently bring back an identifier that was deleted after the
-   backup was taken. Before starting the bot, create the marker file
-   `restore-pending.json` in the data volume (beside the database),
-   e.g. `{"backup": "<filename>", "restoredAt": "<ISO timestamp>"}`.
-   On startup the bot sees the marker, re-applies every deletion
-   tombstone to the restored database (re-purging any identifier that
-   came back), and clears the marker ONLY when re-application
-   succeeds. While the marker stands, publishing is refused and
-   `/status` reports `RESTORE PENDING`. If re-application fails, the
-   bot refuses to start — read the fatal log line, fix the cause
-   (usually the tombstone key — see below), and start again. **Never
-   delete the marker by hand to make the bot start**: that is the
-   gate, and removing it lets publishing resume over unrestored data.
-   The marker is created by the operator and cleared by the bot; the
-   bot never creates it itself, because a restore is a manual deploy
-   procedure, not something the bot can detect.
-5. Start the bot (`docker compose up -d`) and verify with `/status`
-   (healthy, lock owned) and a dashboard render.
+Use the Linux deployment guard above for snapshot replacement; do not copy
+a database over the live file manually or remove its WAL/SHM files by hand.
+The guard durably creates `restore-pending.json` before replacement so a
+crash at any later point keeps publication blocked. After the guard succeeds,
+the next approved bot start re-applies tombstones and clears the marker only
+after successful replay. **Never delete the marker by hand to make the bot
+start**: it is the gate that prevents publishing over data that may need
+privacy re-application.
 
 Restore drills are scheduled, not aspirational (Spec §9): a restore
 test runs in CI against a fixture backup on every release — in this
