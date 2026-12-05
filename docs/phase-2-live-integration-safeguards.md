@@ -1,6 +1,6 @@
 # Phase 2 live-integration safeguards design
 
-Status: proposed design for [Issue #33](https://github.com/CodexElite/GremlinBot/issues/33). Not approved for implementation, activation or live use. This document does not authorize live Discord or Twitch integration, does not claim Phase 2 acceptance, and does not change the frozen schema or implementation.
+Status: approved architecture for [Issue #33](https://github.com/CodexElite/GremlinBot/issues/33), implemented under [Issue #35](https://github.com/CodexElite/GremlinBot/issues/35) for Rune/Product Owner review. This document does not authorize live Discord or Twitch integration or claim Phase 2 acceptance. It does not change the frozen schema or activate live collection.
 
 The design extends the accepted fenced-dispatch and privacy model in the [Slice 3 record](phase-2-slice-3.md) and the [Slice 4 record](phase-2-slice-4.md). It preserves P2-D06's five-attempt retry policy, the existing epoch and publication lock, and the fail-closed tombstone/restore behavior.
 

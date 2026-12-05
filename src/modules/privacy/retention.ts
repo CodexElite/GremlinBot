@@ -31,6 +31,7 @@ export const MAX_AUDIT_RETENTION_DAYS = 365;
 export const PROCESSED_EVENTS_RETENTION_DAYS = 30;
 export const STREAM_RETENTION_MONTHS = 12;
 export const DELIVERY_RETENTION_DAYS = 90;
+export const FAILED_MANUAL_RETENTION_DAYS = 30;
 
 /** What one pruning run removed, per table, plus the audit window it used. */
 export interface RetentionReport {
@@ -39,6 +40,7 @@ export interface RetentionReport {
   streamsPruned: number;
   deliveredJobsPruned: number;
   publicationsPruned: number;
+  failedManualJobsScrubbed: number;
   auditRetentionDays: number;
   auditRetentionInvalid: boolean;
 }
@@ -114,6 +116,7 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
     )
     .run(streamCutoff).changes;
   const cutoff = now - DELIVERY_RETENTION_DAYS * dayMs;
+  const failedManualCutoff = now - FAILED_MANUAL_RETENTION_DAYS * dayMs;
   const { deliveredJobsPruned, publicationsPruned } = deps.db.transaction(() => {
     const deliveredJobsPruned = deps.db
       .prepare(
@@ -134,8 +137,49 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
       .run(cutoff).changes;
     return { deliveredJobsPruned, publicationsPruned };
   })();
+  const failedManualJobsScrubbed = deps.db.transaction(() => {
+    const rows = deps.db
+      .prepare(
+        `SELECT id, payload FROM outbox_jobs
+         WHERE kind = 'announce' AND state = 'dead' AND updated_at < ?`,
+      )
+      .all(failedManualCutoff) as Array<{ id: number; payload: string }>;
+    let scrubbed = 0;
+    const update = deps.db.prepare('UPDATE outbox_jobs SET payload = ? WHERE id = ?');
+    for (const row of rows) {
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(row.payload) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (
+        typeof payload['manualText'] !== 'string' ||
+        typeof payload['marker'] !== 'string' ||
+        !/^announce:manual:[0-9]{16,20}$/.test(payload['marker'])
+      )
+        continue;
+      const terminal = {
+        guildId: payload['guildId'],
+        channelId: payload['channelId'],
+        streamId: null,
+        marker: payload['marker'],
+        recovered: false,
+        sendStarted: false,
+        terminalDisposition: 'definitively-failed',
+      };
+      const result = update.run(JSON.stringify(terminal), row.id);
+      scrubbed += result.changes;
+    }
+    return scrubbed;
+  })();
   if (
-    auditPruned + processedEventsPruned + streamsPruned + deliveredJobsPruned + publicationsPruned >
+    auditPruned +
+      processedEventsPruned +
+      streamsPruned +
+      deliveredJobsPruned +
+      publicationsPruned +
+      failedManualJobsScrubbed >
     0
   ) {
     deps.logger.info(
@@ -145,6 +189,7 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
         streamsPruned,
         deliveredJobsPruned,
         publicationsPruned,
+        failedManualJobsScrubbed,
         auditRetentionDays: days,
       },
       'retention pruning removed expired rows',
@@ -156,6 +201,7 @@ export function pruneRetention(deps: RetentionDeps): RetentionReport {
     streamsPruned,
     deliveredJobsPruned,
     publicationsPruned,
+    failedManualJobsScrubbed,
     auditRetentionDays: days,
     auditRetentionInvalid: invalid,
   };

@@ -61,6 +61,48 @@ The same check applies after any image rebuild. Backups are copied off
 the VPS host — a backup that lives only beside the database is not a
 recovery plan (Spec §10).
 
+## Deployment and snapshot guard (Issue #35 design implementation)
+
+Do not replace the bot image or restore a snapshot until the external
+deployment guard has passed on Linux. The guard quiesces the bot first,
+verifies that no bot container remains running, holds
+`backup-purge.lock`, scans live and snapshot evidence, verifies integrity
+and protocol compatibility, and returns no live PostgreSQL/API/Docker
+provider call. It intentionally does not start the bot after the guard
+completes; the operator performs the separately approved next start.
+
+Use the built image's package script on a Linux host:
+
+```
+node dist/scripts/deployment-guard.js \
+  --database /app/data/saber-lounge.db \
+  --data-dir /app/data \
+  --target-capability 3
+```
+
+For a snapshot restore, provide the snapshot and independently recorded
+checksum/capability evidence:
+
+```
+node dist/scripts/deployment-guard.js \
+  --database /app/data/saber-lounge.db \
+  --data-dir /app/data \
+  --snapshot /backups/saber-lounge-approved.db \
+  --snapshot-checksum <64-character-SHA-256> \
+  --snapshot-capability 3 \
+  --target-capability 3
+```
+
+The guard refuses live or snapshot databases with unresolved announcement
+evidence, an unfinished purge, a restore gate, unreadable tombstone evidence,
+failed integrity, schema incompatibility or snapshot checksum mismatch. A
+restored snapshot creates `restore-pending.json`; the bot clears it only
+after the existing tombstone replay succeeds. The guard never deletes this
+marker or volumes, and never restores an old snapshot as a way to erase
+obligations. Releasing `backup-purge.lock` or stopping the container is not
+permission to start the bot blindly; an operator retry starts the complete
+quiescence-and-guard procedure again.
+
 ## Restore procedure
 
 1. Stop the bot container (`docker compose stop bot`).
