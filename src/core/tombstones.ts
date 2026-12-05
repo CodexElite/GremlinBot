@@ -920,7 +920,7 @@ export class TombstoneStore {
     const next = [...this.entriesCache, { ...entry }];
     this.evidenceGeneration += 1;
     this.save(next);
-    this.entriesCache = next;
+    this.entriesCache = JSON.parse(JSON.stringify(next)) as TombstoneEntry[];
     this.fileState = 'ok';
     this.ledgerEstablished = true;
   }
@@ -966,7 +966,7 @@ export class TombstoneStore {
     ];
     this.evidenceGeneration += 1;
     this.save(next);
-    this.entriesCache = next;
+    this.entriesCache = JSON.parse(JSON.stringify(next)) as TombstoneEntry[];
     this.fileState = 'ok';
   }
 
