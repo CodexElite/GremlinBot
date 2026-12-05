@@ -201,5 +201,6 @@ External live database snapshots must hold `backup-purge.lock` for the
 entire WAL-safe snapshot operation, or be taken with all writers stopped.
 Treat temporary snapshots and safety copies as sensitive data; remove them
 securely when no longer required, subject to the retention policy.
-Formal acceptance, baseline tagging, live deployment and public
-release each require explicit Product Owner approval.
+Formal acceptance and baseline tagging require independent QA
+review and explicit Product Owner approval. Live deployment and
+public release each require explicit Product Owner approval.
