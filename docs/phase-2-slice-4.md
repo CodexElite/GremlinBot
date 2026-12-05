@@ -18,6 +18,8 @@ Baseline `a4fc18221b51da30087bea7d8e28fea716c5e567` and [Issue #29](https://gith
 
 ### Product Owner decisions before live integration
 
+The [live-integration safeguards design](phase-2-live-integration-safeguards.md) proposes the read-only recovery, external rollback guard and terminal manual-announcement disposition. It is a design-only document, not implementation or authorization.
+
 The [Slice 3 privacy dispositions](phase-2-slice-3.md#follow-up-privacy-dispositions) still apply. An unsettled send can prevent startup when an interrupted purge or restore marker blocks ordinary recheck. Keep the gate closed. A proposed recovery design would use a separately authorized read-only history adapter under the existing ownership and purge exclusion rules, retain evidence until one exact outcome is established, and refuse publication during the procedure. Rune and the Product Owner need to approve the permitted external reads, operator authority and verifiable outcomes before that path is implemented or used.
 
 An older binary can erase an unsettled send's claim and publication reservation. Do not run it against a database with that obligation or substitute an old database snapshot to erase it. Before live activation, approve and exercise an external deployment/rollback check that proves all affected sends are settled and stops incompatible versions. No local downgrade mechanism in this candidate can constrain a binary that predates the protocol.
