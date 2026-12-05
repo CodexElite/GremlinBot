@@ -71,7 +71,7 @@ The external read may return exactly one of:
 - `absent`: authoritative page completion proves no exact match,
 - `unknown`: unreadable, ambiguous or incomplete evidence.
 
-`found` commits only adoption of the existing publication IDs and a delivered state under the current epoch. It never posts. `absent` may be used to recheck or schedule a safe retry only when the reservation proves `sendStarted: false`; otherwise the evidence stays unresolved. `unknown` leaves the claim and unresolved evidence unchanged.
+`found` commits only adoption of the existing publication IDs and a delivered state under the current epoch. It never posts. `absent` may be used to recheck or schedule a safe retry only when the reservation proves `sendStarted: false`; otherwise the evidence stays unresolved. `unknown` parks the job in `needs_review` under the current epoch, records the reason, and counts it in `/status`. The durable claim and unresolved evidence remain retained.
 
 For a later `recheck` after an `absent` result, P2-D06 and the existing attempt/deadline state remain authoritative. The under-gate tool must not bypass them or issue an automatic POST. Existing publication dispatch may resume only after all privacy and restore gates are cleared.
 
@@ -89,7 +89,9 @@ The deployment gate is a host/operator procedure, not a source of authority insi
 
 The guard is evaluated before `docker compose down`, before starting a replacement image, and before copying or restoring a snapshot into the live data volume.
 
-It shall hold the existing `backup-purge.lock` with Linux `flock` while it reads the live database or snapshot. It shall use `docker compose stop bot` or the documented stop procedure before replacing the live database. It shall never delete volumes, delete `restore-pending.json`, or restore an old snapshot to erase obligations.
+The preferred restore sequence is to quiesce the bot first: stop and verify all bot containers/processes stopped, wait for the shared publication/exclusion work to drain, and then acquire the existing `backup-purge.lock` with Linux `flock`. The lock remains held continuously through the authoritative scan, snapshot classification, database replacement, restore-marker handling, integrity verification and final restore verification. It is released only after the restore is complete and no bot process can start. The stopped state prevents an announcement from entering or changing the live database between the scan and replacement.
+
+The equivalent lock-through-procedure is permitted only as a secondary design, but the bot must still be quiesced before the authoritative database scan. Holding the lock alone is not sufficient because an existing bot process may dispatch before the stop completes. It shall never delete volumes, delete `restore-pending.json`, or restore an old snapshot to erase obligations.
 
 ### Compatibility check
 
@@ -117,6 +119,8 @@ For snapshots, the guard must verify the snapshot before restore and classify th
 
 Any unknown, timeout, unreadable lock, unreadable database, version mismatch, snapshot mismatch or unresolved obligation produces a blocked outcome and must run no update or restore. The preflight emits only safe status codes and counts, never provider tokens or manual text. The operator retains the target image and database, and `/status` or the runbook reports the block.
 
+If quiescence cannot be verified, the scan and restore do not proceed. If any scan/restore failure occurs while the lock is held, the lock remains held only until the external procedure can demonstrate a safe stopped state and preserve the database/obligation evidence; the bot is not started and the lock is not released as permission to retry blindly. A completed block or verification failure requires an explicit operator retry of the full procedure.
+
 If an old binary is already running, it must be stopped and no purge/replay or snapshot rollback may be attempted. If the guard itself is unavailable, deployment and restore are refused externally; it must not fall back to the application as the sole check.
 
 ### Proposed operational prerequisite
@@ -124,6 +128,9 @@ If an old binary is already running, it must be stopped and no purge/replay or s
 The Product Owner and Rune must approve and test an external script/runbook that:
 
 - runs on Linux with `flock`,
+- quiesces and verifies stopped bot containers/processes before the authoritative scan,
+- holds `backup-purge.lock` continuously through scan, database/snapshot replacement, restore verification and restore-marker setup,
+- starts the bot only after exclusive restore protection is released and the next approved bot start is explicitly permitted,
 - checks one compatible target image and one integrity-verified snapshot,
 - preserves all live volumes,
 - returns machine-readable pass/block codes,
@@ -158,6 +165,7 @@ Tests use simulated adapters and invented IDs/titles. No Discord or Twitch netwo
 - Owner-only under-gate recheck succeeds with audited owner authorization; member and moderator initiation fails closed.
 - A failed or missing acknowledgment performs no read and no mutation.
 - Exact unique marker/adoption succeeds with a complete Discord-shaped history response and never calls the send adapter.
+- An incomplete or ambiguous history read parks the job in `needs_review`, records the recovery reason, and exposes the unresolved count in `/status`; the claim and evidence remain retained.
 - Duplicate exact matches, wrong author/channel, out-of-range timestamps, malformed snowflakes and unreadable metadata park `needs_review`.
 - Ten-page authoritative completion and duplicate/repeated-cursor cases are distinguished from incomplete page ten and provider/API/rate-limit uncertainty.
 - Under-gate found/absent/unknown outcomes preserve or adopt evidence only in the defined states.
@@ -168,6 +176,10 @@ Tests use simulated adapters and invented IDs/titles. No Discord or Twitch netwo
 ### Deployment and rollback
 
 - Compatible image plus an intact settled database passes.
+- The bot is stopped and verified stopped before the authoritative live-database scan; an unverified stop blocks the guard.
+- A stop or container-drain failure that occurs after a scan cannot be followed by database replacement.
+- `backup-purge.lock` remains held across scan, database/snapshot replacement and final restore verification; an early lock release blocks the procedure and permits no restore or bot start.
+- A restore that loses the lock or loses container/process quiescence state fails closed and is retried only through the complete stopped-state procedure.
 - Pre-Slice 3/incompatible image with no evidence is blocked if protocol capability is unavailable.
 - Incompatible image is blocked in the presence of pending, dispatching, needs-review or unresolved reservations.
 - Unreadable lock, unreadable database, integrity failure, unknown snapshot schema and missing restore evidence block deployment.
