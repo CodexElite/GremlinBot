@@ -1,6 +1,6 @@
 # Phase 2 live-integration safeguards design
 
-Status: proposed design for [Issue #33](https://github.com/CodexElite/GremlinBot/issues/33). Not approved for implementation, activation or live use. This document does not authorize live Discord or Twitch integration, does not claim Phase 2 acceptance, and does not change the frozen schema or implementation.
+Status: approved architecture for [Issue #33](https://github.com/CodexElite/GremlinBot/issues/33), implemented under [Issue #35](https://github.com/CodexElite/GremlinBot/issues/35) for Rune/Product Owner review. This document does not authorize live Discord or Twitch integration or claim Phase 2 acceptance. It does not change the frozen schema or activate live collection.
 
 The design extends the accepted fenced-dispatch and privacy model in the [Slice 3 record](phase-2-slice-3.md) and the [Slice 4 record](phase-2-slice-4.md). It preserves P2-D06's five-attempt retry policy, the existing epoch and publication lock, and the fail-closed tombstone/restore behavior.
 
@@ -29,7 +29,7 @@ No postcondition authorizes `/announce` collection or provider activation. The o
 
 ### Authority
 
-A standing restore marker or unfinished tombstone gate requires explicit guild-owner authority for read-only reconciliation. A moderator may use ordinary Slice 3 recheck under an open publication gate, but may not initiate or complete an under-gate recovery read.
+A standing restore marker or unfinished tombstone gate requires explicit guild-owner authority for read-only reconciliation, and only when the persisted tombstone ledger and keys are readable and healthy. The guard revalidates that known gate around the history read; an unknown or corrupt privacy state permits no reconciliation. A moderator may use ordinary Slice 3 recheck under an open publication gate, but may not initiate or complete an under-gate recovery read.
 
 Authority is server-side and checked before validation. The audit record contains actor ID, stable command/action, UTC timestamp and outcome only; it must not contain manual text, credentials, channel content or provider response bodies. A failed or non-ephemeral acknowledgment causes no mutation and no external read.
 
@@ -210,7 +210,11 @@ Before implementation or live integration, the owner and Rune must verify:
 - private-guild test access and independent live evidence,
 - and all existing backup/restore, purge and rollback runbook checks.
 
-This design has no runtime implementation. The following owner decisions remain open:
+The safeguards implemented for Issue #35 are limited to fail-closed deployment
+preflight, owner-only read-only reconciliation under the hard gate, and
+sanitization of definitively failed manual announcements. They do not enable
+live provider integration or replace the separately approved operator
+procedure. The following owner decisions remain open:
 
 1. owner-only versus broader moderator authority for under-gate recovery,
 2. 30-day versus another approved disposition window for definitively failed manual text,

@@ -87,6 +87,7 @@ describe('pruneRetention', () => {
       streamsPruned: 1,
       deliveredJobsPruned: 0,
       publicationsPruned: 0,
+      failedManualJobsScrubbed: 0,
       auditRetentionDays: 90,
       auditRetentionInvalid: false,
     });
@@ -176,4 +177,84 @@ it('expires delivered jobs and publications strictly after 90 days and preserves
   expect(h.db.prepare('SELECT idempotency_key FROM outbox_jobs ORDER BY id').pluck().all()).toEqual(
     ['edge', 'unsettled'],
   );
+});
+
+it('scrubs old definitively failed manual text after 30 days but retains terminal state', () => {
+  const h = buildHarness();
+  const old = NOW - 30 * DAY - 1;
+  const edge = NOW - 30 * DAY;
+  const uncertain = 'announce:manual:100000000000000003';
+  const addJob = h.db.prepare(
+    "INSERT INTO outbox_jobs(idempotency_key, kind, payload, state, created_at, updated_at) VALUES (?, 'announce', ?, 'dead', ?, ?)",
+  );
+  const oldMarker = 'announce:manual:100000000000000001';
+  const edgeMarker = 'announce:manual:100000000000000002';
+  addJob.run(
+    oldMarker,
+    JSON.stringify({
+      guildId: FIXTURES.guildId,
+      channelId: FIXTURES.channelId,
+      streamId: null,
+      marker: oldMarker,
+      recovered: false,
+      manualText: 'old secret-looking manual text',
+      sendStarted: false,
+    }),
+    old,
+    old,
+  );
+  addJob.run(
+    edgeMarker,
+    JSON.stringify({
+      guildId: FIXTURES.guildId,
+      channelId: FIXTURES.channelId,
+      streamId: null,
+      marker: edgeMarker,
+      recovered: false,
+      manualText: 'keep at edge',
+      sendStarted: false,
+    }),
+    edge,
+    edge,
+  );
+  addJob.run(
+    uncertain,
+    JSON.stringify({
+      guildId: FIXTURES.guildId,
+      channelId: FIXTURES.channelId,
+      streamId: null,
+      marker: uncertain,
+      recovered: false,
+      manualText: 'retain text when send outcome is uncertain',
+      sendStarted: true,
+    }),
+    old,
+    old,
+  );
+
+  const report = pruneRetention({ ...h, logger: testLogger, clock: { now: () => NOW } });
+
+  expect(report.failedManualJobsScrubbed).toBe(1);
+  const oldPayload = JSON.parse(
+    h.db.prepare('SELECT payload FROM outbox_jobs WHERE idempotency_key = ?').get(oldMarker)
+      .payload,
+  );
+  expect(oldPayload).toMatchObject({
+    marker: oldMarker,
+    sendStarted: false,
+    terminalDisposition: 'definitively-failed',
+  });
+  expect(oldPayload).not.toHaveProperty('manualText');
+  expect(
+    JSON.parse(
+      h.db.prepare('SELECT payload FROM outbox_jobs WHERE idempotency_key = ?').get(edgeMarker)
+        .payload,
+    ),
+  ).toHaveProperty('manualText', 'keep at edge');
+  expect(
+    JSON.parse(
+      h.db.prepare('SELECT payload FROM outbox_jobs WHERE idempotency_key = ?').get(uncertain)
+        .payload,
+    ),
+  ).toHaveProperty('manualText', 'retain text when send outcome is uncertain');
 });

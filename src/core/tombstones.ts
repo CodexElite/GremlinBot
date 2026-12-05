@@ -715,6 +715,32 @@ export class TombstoneStore {
     return !this.entriesCache.some((entry) => entry.status !== 'completed');
   }
 
+  /** True only when a readable ledger proves a standing restore or purge gate. */
+  hasKnownPublicationGate(): boolean {
+    if (
+      this.degraded ||
+      this.keyState() !== 'ok' ||
+      this.fileState === 'corrupt' ||
+      !this.ledgerEstablished
+    )
+      return false;
+    const disk = this.readFile();
+    if (
+      disk.state !== 'ok' ||
+      !disk.established ||
+      !this.fs.existsSync(this.sentinelPath) ||
+      stableStringify(disk.entries) !== stableStringify(this.entriesCache)
+    )
+      return false;
+    const marker = this.readRestoreMarker();
+    const knownRestore =
+      this.restoreMarkerPresent() &&
+      marker !== null &&
+      typeof marker['backup'] === 'string' &&
+      typeof marker['restoredAt'] === 'string';
+    return knownRestore || this.entriesCache.some((entry) => entry.status !== 'completed');
+  }
+
   /** Compute the tombstone hash for an identifier under the current
    * key. Throws `TombstoneKeyError` when no usable current key is
    * configured — the purge command fails closed, never with a hash
@@ -894,7 +920,7 @@ export class TombstoneStore {
     const next = [...this.entriesCache, { ...entry }];
     this.evidenceGeneration += 1;
     this.save(next);
-    this.entriesCache = next;
+    this.entriesCache = JSON.parse(JSON.stringify(next)) as TombstoneEntry[];
     this.fileState = 'ok';
     this.ledgerEstablished = true;
   }
@@ -906,7 +932,12 @@ export class TombstoneStore {
    * is corrupt; the cache mutates only after the disk write +
    * readback succeed.
    */
-  updateEntry(hash: string, patch: Partial<TombstoneEntry>): void {
+  updateEntry(
+    hash: string,
+    patch: Partial<Omit<TombstoneEntry, 'backupsAtPurge'>> & {
+      backupsAtPurge?: TombstoneEntry['backupsAtPurge'] | undefined;
+    },
+  ): void {
     this.assertWritable();
     const index = this.entriesCache.findIndex((entry) => entry.hash === hash);
     if (index === -1) {
@@ -914,13 +945,17 @@ export class TombstoneStore {
     }
     const existing = this.entriesCache[index];
     if (existing === undefined) throw new ConfigError('No tombstone entry with this hash exists.');
+    const hasBackupPatch = Object.prototype.hasOwnProperty.call(patch, 'backupsAtPurge');
+    const { backupsAtPurge, ...entryPatch } = patch;
     const updated: TombstoneEntry = {
       ...existing,
-      ...patch,
+      ...entryPatch,
+      ...(hasBackupPatch && backupsAtPurge !== undefined ? { backupsAtPurge } : {}),
       steps: patch.steps !== undefined ? [...existing.steps, ...patch.steps] : existing.steps,
       counts: { ...existing.counts, ...(patch.counts ?? {}) },
       updatedAt: patch.updatedAt ?? Date.now(),
     };
+    if (hasBackupPatch && backupsAtPurge === undefined) delete updated.backupsAtPurge;
     if (validateTombstoneEntry(updated) === null) {
       throw new ConfigError('Refusing to write a malformed tombstone entry.');
     }
@@ -931,7 +966,7 @@ export class TombstoneStore {
     ];
     this.evidenceGeneration += 1;
     this.save(next);
-    this.entriesCache = next;
+    this.entriesCache = JSON.parse(JSON.stringify(next)) as TombstoneEntry[];
     this.fileState = 'ok';
   }
 

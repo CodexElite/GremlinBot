@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ANONYMIZED_ACTOR } from '../../core/constants.js';
 import type { Clock } from '../../core/clock.js';
@@ -191,6 +192,26 @@ export interface AgeOutInfo {
   snapshot: BackupSnapshotEntry[];
 }
 
+// Restore stages and checkpointed originals share the purge lock, but live
+// beside the database and are not rotated by the nightly backup job.
+function purgeInventory(backupDir: string, dataDir?: string) {
+  const inventory = listBackups(backupDir);
+  if (inventory.state === 'unknown' || dataDir === undefined) return inventory;
+  try {
+    for (const name of readdirSync(dataDir)) {
+      if (
+        name.startsWith('.deployment-snapshot-') &&
+        (name.endsWith('.db') || name.endsWith('.db.original'))
+      )
+        inventory.backups.push({ name, mtime: statSync(join(dataDir, name)).mtimeMs });
+    }
+    inventory.backups.sort((a, b) => b.mtime - a.mtime);
+    return inventory;
+  } catch {
+    return { state: 'unknown' as const, backups: [] };
+  }
+}
+
 /**
  * Age-out PREDICTION from the backup files on disk: the newest backup
  * that could contain the identifier ages out `AGE_OUT_DAYS` after it
@@ -213,9 +234,9 @@ export interface AgeOutInfo {
 export function computeAgeOut(
   backupDir: string,
   now: number,
-  opts: { statusDir?: string } = {},
+  opts: { statusDir?: string; dataDir?: string } = {},
 ): AgeOutInfo {
-  const inventory = listBackups(backupDir);
+  const inventory = purgeInventory(backupDir, opts.dataDir);
   if (inventory.state === 'unknown') {
     return {
       ageOutAt: null,
@@ -247,14 +268,15 @@ export function computeAgeOut(
       snapshot: [],
     };
   }
+  const restoreFiles = inventory.backups.some((b) => b.name.startsWith('.deployment-snapshot-'));
   const fresh = now - newest.mtime <= BACKUP_STALL_MS;
   let jobHealthy = true;
   if (opts.statusDir !== undefined) {
     jobHealthy = readBackupJobHealth(opts.statusDir, now).healthy;
   }
   return {
-    ageOutAt: newest.mtime + AGE_OUT_DAYS * 24 * 60 * 60 * 1000,
-    predictionAssured: fresh && jobHealthy,
+    ageOutAt: restoreFiles ? null : newest.mtime + AGE_OUT_DAYS * 24 * 60 * 60 * 1000,
+    predictionAssured: !restoreFiles && fresh && jobHealthy,
     newestBackupAt: newest.mtime,
     backupCount: inventory.backups.length,
     inventory: 'ok',
@@ -275,21 +297,28 @@ export function computeAgeOut(
 export function verifyBackupExpiry(
   snapshot: BackupSnapshotEntry[] | undefined,
   backupDir: string,
+  dataDir?: string,
 ): { state: 'verified' | 'pending' | 'unknown'; remaining: string[] } {
   // No snapshot recorded at all (a pre-R23 entry): unknown — an
   // absence of evidence is not evidence of expiry.
-  if (snapshot === undefined) {
+  if (
+    snapshot === undefined ||
+    (dataDir === undefined &&
+      snapshot.some((entry) => entry.name.startsWith('.deployment-snapshot-')))
+  ) {
     return { state: 'unknown', remaining: [] };
   }
-  // An empty snapshot WAS recorded: no backups existed at purge
-  // time, so there is nothing that could contain the identifier —
-  // expiry is vacuously verified.
-  if (snapshot.length === 0) {
-    return { state: 'verified', remaining: [] };
-  }
-  const inventory = listBackups(backupDir);
+  const inventory = purgeInventory(backupDir, dataDir);
   if (inventory.state === 'unknown') return { state: 'unknown', remaining: [] };
   const present = new Set(inventory.backups.map((backup) => backup.name));
+  const restoreFiles = inventory.backups
+    .map((backup) => backup.name)
+    .filter((name) => name.startsWith('.deployment-snapshot-'));
+  if (restoreFiles.length > 0) return { state: 'pending', remaining: restoreFiles };
+  // An empty snapshot WAS recorded: no backups existed at purge
+  // time, so there is nothing that could contain the identifier —
+  // expiry is vacuously verified when no staged restore copy remains.
+  if (snapshot.length === 0) return { state: 'verified', remaining: [] };
   const remaining = snapshot.filter((entry) => present.has(entry.name)).map((entry) => entry.name);
   return remaining.length === 0
     ? { state: 'verified', remaining: [] }
@@ -466,6 +495,7 @@ export class PurgeService {
 
   private ageOutNow(now: number): AgeOutInfo {
     return computeAgeOut(this.deps.backupDir, now, {
+      dataDir: this.deps.tombstones.dir,
       ...(this.deps.backupStatusDir === undefined ? {} : { statusDir: this.deps.backupStatusDir }),
     });
   }
@@ -994,13 +1024,18 @@ export class PurgeService {
     ageOut: AgeOutInfo,
     now: number,
   ): void {
-    const patch: Partial<TombstoneEntry> = {
+    const patch: Partial<Omit<TombstoneEntry, 'backupsAtPurge'>> & {
+      backupsAtPurge?: TombstoneEntry['backupsAtPurge'] | undefined;
+    } = {
       status: 'completed',
       completedAt: now,
       predictionAssured: ageOut.predictionAssured,
       counts: { ...counts },
       updatedAt: now,
-      backupsAtPurge: ageOut.snapshot.map((snapshot) => ({ ...snapshot })),
+      backupsAtPurge:
+        ageOut.inventory === 'unknown'
+          ? undefined
+          : ageOut.snapshot.map((snapshot) => ({ ...snapshot })),
     };
     if (ageOut.ageOutAt !== null) patch.ageOutAt = ageOut.ageOutAt;
     this.deps.tombstones.updateEntry(hash, patch);
@@ -1656,6 +1691,6 @@ export class PurgeService {
   } {
     const entry = this.deps.tombstones.getEntry(hash);
     if (entry === undefined) return { state: 'unknown', remaining: [] };
-    return verifyBackupExpiry(entry.backupsAtPurge, this.deps.backupDir);
+    return verifyBackupExpiry(entry.backupsAtPurge, this.deps.backupDir, this.deps.tombstones.dir);
   }
 }

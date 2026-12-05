@@ -48,6 +48,7 @@ function buildPurgeHarness(
   opts: {
     guildPurgeEnabled?: boolean;
     runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
+    backupDir?: (dataDir: string) => string;
   } = {},
 ) {
   const db = createTestDb();
@@ -70,7 +71,7 @@ function buildPurgeHarness(
     codes: new ConfirmationCodeStore({ dir }),
     logger: testLogger,
     clock: { now: () => NOW },
-    backupDir: dir,
+    backupDir: opts.backupDir?.(dir) ?? dir,
     guildId: GUILD_ID,
     runExclusive: opts.runExclusive ?? ((fn) => fn()),
     isGuildPurgeEnabled: () => settings.get('guild_purge_enabled') === 'true',
@@ -934,6 +935,56 @@ describe('backup expiration (P1-R23, D-P1-53)', () => {
       state: 'unknown',
       remaining: [],
     });
+  });
+
+  it('tracks retained restore files separately from rotating backups', () => {
+    const { dir } = makeTestTombstones();
+    const backupDir = join(dir, 'backups');
+    const stage = '.deployment-snapshot-test.db';
+    writeFileSync(join(dir, stage), 'staged');
+    writeFileSync(join(dir, stage + '.original'), 'checkpointed');
+    const result = computeAgeOut(backupDir, NOW, { dataDir: dir });
+    expect(result.backupCount).toBe(2);
+    expect(verifyBackupExpiry(result.snapshot, backupDir).state).toBe('unknown');
+    expect(result.ageOutAt).toBeNull();
+    rmSync(join(dir, stage));
+    expect(verifyBackupExpiry(result.snapshot, backupDir, dir)).toEqual({
+      state: 'pending',
+      remaining: [stage + '.original'],
+    });
+    rmSync(join(dir, stage + '.original'));
+    expect(verifyBackupExpiry(result.snapshot, backupDir, dir).state).toBe('verified');
+
+    const emptySnapshot = computeAgeOut(backupDir, NOW, { dataDir: dir });
+    expect(emptySnapshot.snapshot).toEqual([]);
+    const interruptedStage = '.deployment-snapshot-interrupted.db';
+    writeFileSync(join(dir, interruptedStage), 'staged before restore marker');
+    expect(verifyBackupExpiry(emptySnapshot.snapshot, backupDir, dir)).toEqual({
+      state: 'pending',
+      remaining: [interruptedStage],
+    });
+  });
+
+  it('clears an older backup snapshot when reopened completion inventory is unknown', async () => {
+    let backupDir = '';
+    const h = buildPurgeHarness({
+      backupDir: (dataDir) => {
+        backupDir = join(dataDir, 'backups-not-a-directory');
+        return backupDir;
+      },
+    });
+    seedPersonData(h);
+    const preview = h.purge.previewPerson(TARGET);
+    const first = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(first.completed).toBe(true);
+    expect(h.tombstones.getEntry(preview.hash)?.backupsAtPurge).toEqual([]);
+
+    writeFileSync(backupDir, 'not a directory');
+    seedPersonData(h);
+    const reapplied = await h.purge.reapplyAfterRestore();
+    expect(reapplied.failed).toEqual([]);
+    expect(h.tombstones.getEntry(preview.hash)?.backupsAtPurge).toBeUndefined();
+    expect(h.purge.checkBackupExpiry(preview.hash).state).toBe('unknown');
   });
 
   it('records the pre-purge backup snapshot on the entry and checks it', async () => {

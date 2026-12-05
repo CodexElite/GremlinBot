@@ -41,6 +41,8 @@ function formatAgeOut(ageOut: AgeOutInfo): string {
     );
   }
   if (ageOut.ageOutAt === null) {
+    if (ageOut.backupCount > 0)
+      return 'Restore files still exist in the data directory. Their expiry date is unknown; verify removal after recovery.';
     return 'No local backups exist, so there is nothing local to age out.';
   }
   const date = new Date(ageOut.ageOutAt).toISOString().slice(0, 10);

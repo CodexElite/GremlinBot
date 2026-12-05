@@ -1,7 +1,8 @@
 import { ManualAnnouncements } from '../../src/modules/publications/manual-announcements.js';
 import { LifecycleExecutor } from '../../src/modules/dashboard/executor.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { rmSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { LockLostError } from '../../src/core/errors.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { SettingsService } from '../../src/config/settings-service.js';
@@ -14,6 +15,8 @@ import {
 } from '../../src/modules/publications/index.js';
 import { searchAnnouncement } from '../../src/modules/publications/announcement-history.js';
 import { createTestDb, FIXTURES, makeTestTombstones, testLogger } from '../helpers.js';
+import { RESTORE_MARKER_FILENAME } from '../../src/core/tombstones.js';
+import { resolveActorTier } from '../../src/modules/admin/tiers.js';
 
 const base = Date.UTC(2026, 11, 4);
 const channel = FIXTURES.channelId;
@@ -253,6 +256,147 @@ it('adopts acceptance after a completion fault without a second send', async () 
   await recovered.poll(f.signal);
   expect(f.job()).toMatchObject({ state: 'delivered', attempts: 1 });
   expect(f.gateway.send).toHaveBeenCalledOnce();
+});
+
+it('allows only the guild owner to perform read-only recheck under a standing restore gate', async () => {
+  const f = fixture();
+  const streamId = (
+    f.db.prepare('SELECT stream_id FROM publications WHERE idempotency_key = ?').get(marker) as {
+      stream_id: number;
+    }
+  ).stream_id;
+  writeFileSync(
+    join(f.dir, RESTORE_MARKER_FILENAME),
+    JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(base).toISOString() }),
+  );
+  vi.spyOn(f.tombstones, 'hasKnownPublicationGate').mockReturnValue(true);
+  f.db.prepare("UPDATE outbox_jobs SET state = 'needs_review', payload = ?").run(
+    JSON.stringify({
+      guildId: FIXTURES.guildId,
+      channelId: channel,
+      streamId,
+      marker,
+      recovered: false,
+      sendStarted: false,
+    }),
+  );
+  f.gateway.history.mockResolvedValueOnce({ messages: [msg()], exhausted: true });
+  const moderator = {
+    userId: FIXTURES.memberId,
+    guildOwnerId: FIXTURES.ownerId,
+    memberPresent: true,
+    roleIds: ['888888888888888888'],
+  };
+  f.settings.set('moderator_role_id', '888888888888888888', {
+    id: FIXTURES.ownerId,
+    tier: 'owner',
+  });
+  expect(resolveActorTier(moderator, f.settings)).toBe('moderator');
+  expect(
+    resolveActorTier(
+      {
+        userId: FIXTURES.ownerId,
+        guildOwnerId: FIXTURES.ownerId,
+        memberPresent: true,
+        roleIds: [],
+      },
+      f.settings,
+    ),
+  ).toBe('owner');
+  await expect(
+    f.makeDispatcher().disposition(moderator, f.id, 'recheck', f.signal),
+  ).rejects.toThrow('not authorized');
+  await expect(
+    f.makeDispatcher().disposition(
+      {
+        userId: FIXTURES.ownerId,
+        guildOwnerId: FIXTURES.ownerId,
+        memberPresent: true,
+        roleIds: [],
+      },
+      f.id,
+      'abandon',
+      f.signal,
+    ),
+  ).rejects.toThrow('not authorized');
+  expect(f.gateway.history).not.toHaveBeenCalled();
+  expect(f.job()?.state).toBe('needs_review');
+  await f.makeDispatcher().disposition(
+    {
+      userId: FIXTURES.ownerId,
+      guildOwnerId: FIXTURES.ownerId,
+      memberPresent: true,
+      roleIds: [],
+    },
+    f.id,
+    'recheck',
+    f.signal,
+  );
+  expect(f.job()?.state).toBe('delivered');
+  expect(f.gateway.send).not.toHaveBeenCalled();
+});
+
+it('refuses under-gate recheck when the publication block is not a known privacy gate', async () => {
+  const f = fixture();
+  writeFileSync(
+    join(f.dir, RESTORE_MARKER_FILENAME),
+    JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(base).toISOString() }),
+  );
+  vi.spyOn(f.tombstones, 'hasKnownPublicationGate').mockReturnValue(false);
+  await expect(
+    f.makeDispatcher().disposition(
+      {
+        userId: FIXTURES.ownerId,
+        guildOwnerId: FIXTURES.ownerId,
+        memberPresent: true,
+        roleIds: [],
+      },
+      f.id,
+      'recheck',
+      f.signal,
+    ),
+  ).rejects.toThrow('not authorized');
+  expect(f.gateway.history).not.toHaveBeenCalled();
+  expect(f.job()?.state).toBe('pending');
+});
+
+it('parks an incomplete under-gate history read in needs_review with a visible reason', async () => {
+  const f = fixture();
+  const streamId = (
+    f.db.prepare('SELECT stream_id FROM publications WHERE idempotency_key = ?').get(marker) as {
+      stream_id: number;
+    }
+  ).stream_id;
+  writeFileSync(
+    join(f.dir, RESTORE_MARKER_FILENAME),
+    JSON.stringify({ backup: 'fixture.db', restoredAt: new Date(base).toISOString() }),
+  );
+  vi.spyOn(f.tombstones, 'hasKnownPublicationGate').mockReturnValue(true);
+  f.db.prepare("UPDATE outbox_jobs SET state = 'needs_review', payload = ?").run(
+    JSON.stringify({
+      guildId: FIXTURES.guildId,
+      channelId: channel,
+      streamId,
+      marker,
+      recovered: false,
+      sendStarted: true,
+    }),
+  );
+  f.gateway.history.mockResolvedValueOnce({ messages: [], exhausted: false });
+  await f.makeDispatcher().disposition(
+    {
+      userId: FIXTURES.ownerId,
+      guildOwnerId: FIXTURES.ownerId,
+      memberPresent: true,
+      roleIds: [],
+    },
+    f.id,
+    'recheck',
+    f.signal,
+  );
+  expect(f.job()?.state).toBe('needs_review');
+  expect(JSON.parse(f.job()!.payload)).toMatchObject({ parkedReason: 'empty-incomplete-page' });
+  expect(f.gateway.send).not.toHaveBeenCalled();
 });
 
 it('parks until explicit disposition when an ambiguous fifth attempt may still arrive', async () => {

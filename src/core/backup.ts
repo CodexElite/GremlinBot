@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +15,7 @@ import { backupDatabaseSync, checkIntegrity, openDatabase } from '../db/connecti
 import type { Logger } from './logger.js';
 import { BACKUP_PURGE_LOCK_FILENAME, FileLock } from './file-lock.js';
 import { tombstoneLedgerState } from './tombstones.js';
+import { DEPLOYMENT_PROTOCOL_CAPABILITY } from './deployment-protocol.js';
 
 /**
  * Nightly WAL-safe backup (Spec §10, T1; Addendum R2 §A8, R2-008.3).
@@ -586,10 +587,13 @@ export function runBackup(
       staging = join(backupDir, `saber-lounge-${stamp}.db.tmp`);
       const finalPath = join(backupDir, `saber-lounge-${stamp}.db`);
       backupDatabaseSync(db, staging);
-      const staged = openDatabase(staging, logger);
+      const staged = new Database(staging, { fileMustExist: true });
       let intact: boolean;
       try {
-        intact = verify(staged);
+        staged.pragma(`user_version = ${DEPLOYMENT_PROTOCOL_CAPABILITY}`);
+        intact =
+          (staged.pragma('user_version', { simple: true }) as number) ===
+            DEPLOYMENT_PROTOCOL_CAPABILITY && verify(staged);
       } finally {
         staged.close();
       }

@@ -65,7 +65,10 @@ interface Options {
   db: Database.Database;
   clock: Clock;
   lock: Pick<InstanceLock, 'instanceId' | 'ownershipEpoch' | 'verifyOwnership' | 'markLost'>;
-  tombstones: Pick<TombstoneStore, 'canPublish' | 'privacyGeneration' | 'scrubProviderText'>;
+  tombstones: Pick<
+    TombstoneStore,
+    'canPublish' | 'hasKnownPublicationGate' | 'privacyGeneration' | 'scrubProviderText'
+  >;
   settings: SettingsService;
   audit: AuditRepository;
   /** The same serialized executor used by purge and the existing dashboard lifecycle. */
@@ -79,6 +82,7 @@ interface Fence {
   epoch: number;
   privacy: number;
   signal: AbortSignal;
+  readOnly?: boolean;
 }
 
 class PublicationBlocked extends Error {}
@@ -116,7 +120,10 @@ export class AnnouncementDispatcher {
     });
   }
 
-  /** An explicit, audited moderator or owner can abandon or recheck a parked job. */
+  /**
+   * An explicit audited disposition can abandon or recheck a parked job.
+   * Under restore/purge gates, only the guild owner may use read-only recheck.
+   */
   disposition(
     actor: InteractionActor,
     jobId: number,
@@ -125,14 +132,19 @@ export class AnnouncementDispatcher {
   ): Promise<void> {
     return this.options.runExclusive(async () => {
       const tier = resolveActorTier(actor, this.options.settings);
-      if (tier === 'member') {
+      const underGate = !this.options.tombstones.canPublish();
+      const knownGate = this.options.tombstones.hasKnownPublicationGate();
+      if (
+        tier === 'member' ||
+        (underGate && (!knownGate || tier !== 'owner' || action !== 'recheck'))
+      ) {
         this.options.audit.record(
           { actorId: actor.userId, action: 'announcement.disposition.denied', detail: {} },
           this.options.clock.now(),
         );
         throw new NotAuthorizedError();
       }
-      const fence = this.openFence(signal);
+      const fence = underGate ? this.openReadFence(signal) : this.openFence(signal);
       const job = this.options.db
         .prepare(
           "SELECT * FROM outbox_jobs WHERE id = ? AND kind = 'announce' AND state = 'needs_review'",
@@ -158,7 +170,7 @@ export class AnnouncementDispatcher {
         else if (result?.kind === 'absent' && payload?.sendStarted === false) {
           this.retry(job, fence);
           this.audit(job.id, 'system', 'announcement.reconciliation', 'confirmed-missing');
-        }
+        } else if (result?.kind === 'uncertain') this.park(job, fence, result.reason);
       })();
     });
   }
@@ -172,12 +184,27 @@ export class AnnouncementDispatcher {
     return fence;
   }
 
+  private openReadFence(signal: AbortSignal): Fence {
+    const { lock, tombstones } = this.options;
+    const epoch = lock.ownershipEpoch;
+    if (this.stopped || epoch === undefined || !lock.verifyOwnership()) this.lost();
+    const fence = {
+      owner: lock.instanceId,
+      epoch,
+      privacy: tombstones.privacyGeneration,
+      signal,
+      readOnly: true,
+    };
+    this.guard(fence);
+    return fence;
+  }
+
   private guard(fence: Fence): void {
     const { lock, tombstones } = this.options;
     if (this.stopped || lock.ownershipEpoch !== fence.epoch || !lock.verifyOwnership()) this.lost();
     if (
       fence.signal.aborted ||
-      !tombstones.canPublish() ||
+      (fence.readOnly ? !tombstones.hasKnownPublicationGate() : !tombstones.canPublish()) ||
       tombstones.privacyGeneration !== fence.privacy
     )
       throw new PublicationBlocked();
@@ -199,7 +226,8 @@ export class AnnouncementDispatcher {
         : payload.data.manualText !== undefined) ||
       payload.data.guildId !== this.options.guildId ||
       payload.data.marker !== job.idempotency_key ||
-      this.options.tombstones.scrubProviderText(payload.data.marker) !== payload.data.marker
+      (this.options.tombstones.canPublish() &&
+        this.options.tombstones.scrubProviderText(payload.data.marker) !== payload.data.marker)
     )
       return undefined;
     const row = this.options.db

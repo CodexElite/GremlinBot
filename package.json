@@ -33,6 +33,7 @@
     "healthcheck": "node dist/scripts/healthcheck.js",
     "licenses": "npm run licenses:report",
     "licenses:report": "npx license-checker --summary --out docs/licences.md",
+    "guard:deployment": "node dist/scripts/deployment-guard.js",
     "lint": "eslint src test",
     "start": "node dist/index.js",
     "test": "vitest run",
