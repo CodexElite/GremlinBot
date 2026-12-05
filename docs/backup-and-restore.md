@@ -123,10 +123,17 @@ failed integrity, schema incompatibility, absent established tombstone ledger,
 or snapshot checksum/protocol mismatch. Snapshot staging uses a fresh
 exclusive file in the live database directory, never overwrites an existing
 file, and verifies both the source and staged checksums. Before replacement,
-the guard durably writes `restore-pending.json` with the original and snapshot
-checksums and the staged filename. It checkpoints and syncs the live database
-before removing its WAL/SHM sidecars. If checkpointing or verification fails,
-the sidecars remain and the snapshot is not installed. The guard probes the
+the guard publishes a fully synced checkpointing marker without replacing an
+existing marker. After checkpointing and syncing the live database it records
+the original checksum in the ready marker. Until the installation rename, the
+live path still names the original database (checkpointing may change its
+bytes). The guard durably links the checkpointed original beside the stage
+as `<staged filename>.original` before removing the live WAL/SHM sidecars.
+Final verification can fail **after** the rename: the live path then names
+the snapshot, the old sidecars have been removed, and the original is retained.
+Keep the marker and recovery files and follow the recovery procedure below
+before starting the bot. The original link is removed after successful final
+verification. The guard probes the
 target image's effective runtime UID/GID and applies that ownership plus
 owner-only read/write permission to the staged database before rename, so the
 renamed file remains writable by the Dockerfile's non-root `bot` user.
@@ -137,8 +144,11 @@ the marker. Re-run the same bound, Linux-only guard with `--resume-restore`
 (without `--snapshot`): it verifies the recorded checksums and either resumes
 from the intact staged file or confirms that the verified snapshot is already
 installed. If the original database is still intact and the staged snapshot
-also verifies, the operator may explicitly choose `--abort-restore`; this
-does not delete or clear the marker. It authorizes the next bot start to use
+also verifies (even when the two checksums are identical), the operator may
+choose `--abort-restore`. Abort keeps the stage available for resume and
+leaves the marker in place. Person and guild purges inventory stages and
+retained originals as sensitive backups; expiry cannot be verified while a
+recorded copy remains. A successful abort authorizes the next bot start to use
 the existing restore gate, replay tombstones against the original database,
 and clear the marker only after successful replay. A checkpointing marker
 is first checkpointed and synced by the abort command, then accepted only if
@@ -202,8 +212,10 @@ time:
    backups existed at purge time (`backupsAtPurge`). A date passing
    is a prediction; the check is that those exact files are really
    gone from the backup inventory. Until the bot exposes this as a
-   command, verify by listing the backup directory and confirming
-   none of the recorded filenames remain; if a recorded file is still
+   command, list the backup directory and the database directory (including
+   hidden files). Check recorded `.deployment-snapshot-*` names in the latter;
+   these recovery files have no scheduled rotation. Confirm that none of the
+   recorded filenames remain; if a recorded file is still
    present past its age-out date, rotation has stalled — investigate
    before the next purge. If the inventory cannot be read at all, the
    expiry state is **unknown**, never verified: fix backup access

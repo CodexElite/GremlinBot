@@ -7,6 +7,7 @@ import {
   readTargetImageRuntime,
   replaceDatabaseFromVerifiedSnapshot,
   recoverVerifiedRestore,
+  RestoreRecoveryError,
   DEPLOYMENT_PROTOCOL_CAPABILITY,
   quiesceDockerBot,
   verifyComposeBinding,
@@ -89,8 +90,9 @@ try {
         guardOk = true;
         guardReason = state === 'aborted' ? 'restore-aborted' : 'ok';
       }
-    } catch {
-      guardReason = 'restore-recovery-failed';
+    } catch (error) {
+      guardReason =
+        error instanceof RestoreRecoveryError ? error.reason : 'restore-recovery-failed';
     }
   } else {
     liveEvidence = inspectDeploymentDatabase(database, dataDir, targetCapability);

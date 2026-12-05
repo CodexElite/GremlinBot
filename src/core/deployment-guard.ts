@@ -8,6 +8,8 @@ import {
   chmodSync,
   chownSync,
   copyFileSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -280,6 +282,7 @@ interface RestoreTransaction {
     snapshotChecksum: string;
     originalChecksum: string | null;
     stagedSnapshot: string;
+    stagedInode?: string;
     protocol: number;
   };
 }
@@ -309,6 +312,7 @@ function readRestoreTransaction(dataDir: string): RestoreTransaction | null {
     const root = record(parsed);
     const raw = record(root?.['transaction']);
     const stage = raw?.['stagedSnapshot'];
+    const stagedInode = raw?.['stagedInode'];
     const snapshotChecksum = raw?.['snapshotChecksum'];
     const originalChecksum = raw?.['originalChecksum'];
     if (
@@ -320,6 +324,8 @@ function readRestoreTransaction(dataDir: string): RestoreTransaction | null {
       !/^[a-f0-9]{64}$/.test(snapshotChecksum) ||
       (originalChecksum !== null &&
         (typeof originalChecksum !== 'string' || !/^[a-f0-9]{64}$/.test(originalChecksum))) ||
+      (stagedInode !== undefined &&
+        (typeof stagedInode !== 'string' || !/^\d+$/.test(stagedInode))) ||
       typeof stage !== 'string' ||
       basename(stage) !== stage ||
       !stage.startsWith('.deployment-snapshot-') ||
@@ -338,6 +344,7 @@ function readRestoreTransaction(dataDir: string): RestoreTransaction | null {
         snapshotChecksum,
         originalChecksum,
         stagedSnapshot: stage,
+        ...(stagedInode === undefined ? {} : { stagedInode }),
         protocol: DEPLOYMENT_PROTOCOL_CAPABILITY,
       },
     };
@@ -352,18 +359,6 @@ function writeRestoreTransaction(
   initial: boolean,
 ): void {
   const markerPath = join(dataDir, RESTORE_MARKER_FILENAME);
-  if (initial) {
-    const fd = openSync(markerPath, 'wx', 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify(marker));
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    syncDirectory(dataDir);
-    return;
-  }
-
   const tempPath = join(dataDir, `.restore-pending-${randomUUID()}.tmp`);
   let created = false;
   try {
@@ -375,7 +370,10 @@ function writeRestoreTransaction(
     } finally {
       closeSync(fd);
     }
-    renameSync(tempPath, markerPath);
+    if (initial) {
+      linkSync(tempPath, markerPath);
+      rmSync(tempPath);
+    } else renameSync(tempPath, markerPath);
     created = false;
     syncDirectory(dataDir);
   } finally {
@@ -392,6 +390,16 @@ function requireTombstoneLedger(dataDir: string): void {
     throw new Error('restore requires readable established tombstone evidence');
 }
 
+/** Stable CLI classifications; unexpected filesystem and SQLite details remain private. */
+export class RestoreRecoveryError extends Error {
+  constructor(
+    readonly reason: 'restore-marker-invalid' | 'restore-checkpoint-busy',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 function checkpointAndSync(dbPath: string, dbDir: string): string {
   const liveDb = new Database(dbPath, { fileMustExist: true });
   let checkpoint: Array<{ busy: number }> | undefined;
@@ -400,6 +408,11 @@ function checkpointAndSync(dbPath: string, dbDir: string): string {
   } finally {
     liveDb.close();
   }
+  if (checkpoint?.[0]?.busy === 1)
+    throw new RestoreRecoveryError(
+      'restore-checkpoint-busy',
+      'live database checkpoint was not complete',
+    );
   if (checkpoint?.[0]?.busy !== 0) throw new Error('live database checkpoint was not complete');
   const checkpointedDb = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
@@ -461,6 +474,16 @@ function installStagedSnapshot(options: {
     throw new Error('staged snapshot changed or is incompatible');
 
   prepareSnapshotOwnership(options.snapshotPath, options.runtimeUid, options.runtimeGid);
+  // An fsynced hard link keeps the checkpointed inode recoverable through rename.
+  const originalPath = options.snapshotPath + '.original';
+  const retained = lstatSync(originalPath, { throwIfNoEntry: false });
+  if (retained === undefined) linkSync(options.dbPath, originalPath);
+  else {
+    const live = lstatSync(options.dbPath);
+    if (!retained.isFile() || retained.dev !== live.dev || retained.ino !== live.ino)
+      throw new Error('retained original does not match live database');
+  }
+  syncDirectory(dbDir);
   rmSync(options.dbPath + '-wal', { force: true });
   rmSync(options.dbPath + '-shm', { force: true });
   syncDirectory(dbDir);
@@ -479,6 +502,8 @@ function installStagedSnapshot(options: {
     !restoredEvidence.ok
   )
     throw new Error('restored live database failed final verification');
+  rmSync(originalPath);
+  syncDirectory(dbDir);
 }
 
 function requiredTables(db: Database.Database): boolean {
@@ -685,6 +710,8 @@ export function replaceDatabaseFromVerifiedSnapshot(options: {
 
   if (!verifySnapshotProtocol(options.snapshotPath))
     throw new Error('restored snapshot protocol classification is missing or incompatible');
+  if (lstatSync(options.snapshotPath + '.original', { throwIfNoEntry: false }) !== undefined)
+    throw new Error('restore retention path is occupied');
   const transaction: RestoreTransaction = {
     backup: options.snapshotPath,
     restoredAt: new Date(options.restoredAt).toISOString(),
@@ -694,6 +721,7 @@ export function replaceDatabaseFromVerifiedSnapshot(options: {
       snapshotChecksum: options.expectedChecksum.toLowerCase(),
       originalChecksum: null,
       stagedSnapshot: basename(options.snapshotPath),
+      stagedInode: lstatSync(options.snapshotPath, { bigint: true }).ino.toString(),
       protocol: DEPLOYMENT_PROTOCOL_CAPABILITY,
     },
   };
@@ -732,8 +760,19 @@ export function recoverVerifiedRestore(options: {
   if (options.targetCapability < DEPLOYMENT_PROTOCOL_CAPABILITY)
     throw new Error('target image does not support the restore protocol');
   const marker = readRestoreTransaction(options.dataDir);
-  if (marker === null) throw new Error('restore marker is not a guard-owned transaction');
+  if (marker === null)
+    throw new RestoreRecoveryError(
+      'restore-marker-invalid',
+      'restore marker is not a guard-owned transaction',
+    );
   const stagePath = join(options.dataDir, marker.transaction.stagedSnapshot);
+
+  const originalPath = stagePath + '.original';
+  if (
+    resolve(dirname(options.dbPath)) !== resolve(options.dataDir) ||
+    [stagePath, originalPath].some((path) => resolve(path) === resolve(options.dbPath))
+  )
+    throw new RestoreRecoveryError('restore-marker-invalid', 'invalid transaction paths');
 
   if (marker.transaction.phase === 'checkpointing') {
     if (
@@ -757,7 +796,15 @@ export function recoverVerifiedRestore(options: {
   }
 
   const liveChecksum = sha256(options.dbPath)?.toLowerCase();
-  if (liveChecksum === marker.transaction.snapshotChecksum) {
+  const stage = lstatSync(stagePath, { bigint: true, throwIfNoEntry: false });
+  if (marker.transaction.stagedInode !== undefined) {
+    // rename preserves the stage inode. A missing stage alone cannot prove
+    // installation when the original happened to have identical bytes.
+    const candidate = stage ?? lstatSync(options.dbPath, { bigint: true });
+    if (!candidate.isFile() || candidate.ino.toString() !== marker.transaction.stagedInode)
+      throw new Error('restore stage identity changed');
+  }
+  if (liveChecksum === marker.transaction.snapshotChecksum && stage === undefined) {
     const installed = inspectDeploymentDatabase(
       options.dbPath,
       options.dataDir,
@@ -768,6 +815,16 @@ export function recoverVerifiedRestore(options: {
       throw new Error('installed snapshot failed restore verification');
     if (options.action === 'abort')
       throw new Error('snapshot is already installed; abort is unsafe');
+    syncDirectory(dirname(options.dbPath));
+    if (
+      marker.transaction.stagedInode !== undefined &&
+      lstatSync(originalPath, { throwIfNoEntry: false })
+    ) {
+      if (sha256(originalPath) !== marker.transaction.originalChecksum)
+        throw new Error('retained original checksum changed');
+      rmSync(originalPath);
+      syncDirectory(dirname(options.dbPath));
+    }
     return 'installed';
   }
 
@@ -799,6 +856,12 @@ export function recoverVerifiedRestore(options: {
   const checkpointedChecksum = checkpointAndSync(options.dbPath, dirname(options.dbPath));
   if (checkpointedChecksum !== marker.transaction.originalChecksum)
     throw new Error('live database changed during restore recovery');
+  if (marker.transaction.stagedInode === undefined) {
+    if (lstatSync(originalPath, { throwIfNoEntry: false }) !== undefined)
+      throw new Error('restore retention path is occupied');
+    marker.transaction.stagedInode = lstatSync(stagePath, { bigint: true }).ino.toString();
+    writeRestoreTransaction(options.dataDir, marker, false);
+  }
   installStagedSnapshot({
     snapshotPath: stagePath,
     expectedChecksum: marker.transaction.snapshotChecksum,

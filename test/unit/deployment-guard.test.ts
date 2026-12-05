@@ -1,6 +1,14 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -468,6 +476,28 @@ describe('deployment safeguard', () => {
     }
   });
 
+  it('keeps the checkpointed original when final evidence fails after rename', () => {
+    const f = fixture();
+    establishTombstoneEvidence(f.dir);
+    const stage = join(f.dir, '.deployment-snapshot-test.db');
+    markSnapshotProtocol(stage); // Valid SQLite protocol, but missing required tables.
+    const original = checksum(f.dbPath);
+    const snapshot = checksum(stage);
+    expect(() =>
+      replaceDatabaseFromVerifiedSnapshot({
+        snapshotPath: stage,
+        expectedChecksum: snapshot,
+        dbPath: f.dbPath,
+        dataDir: f.dir,
+        restoredAt: 0,
+        ...runtimeIdentity(),
+      }),
+    ).toThrow('failed final verification');
+    expect(checksum(f.dbPath)).toBe(snapshot);
+    expect(checksum(stage + '.original')).toBe(original);
+    expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
+  });
+
   it('keeps the restore marker and live sidecars when checkpointing is blocked', () => {
     if (process.platform !== 'linux') return;
     const f = fixture();
@@ -502,7 +532,7 @@ describe('deployment safeguard', () => {
           restoredAt: Date.UTC(2026, 11, 4),
           ...runtimeIdentity(),
         }),
-      ).toThrow('live database checkpoint was not complete');
+      ).toThrow(expect.objectContaining({ reason: 'restore-checkpoint-busy' }));
       expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
       expect(existsSync(f.dbPath + '-wal')).toBe(true);
       expect(existsSync(f.dbPath + '-shm')).toBe(true);
@@ -534,6 +564,8 @@ describe('deployment safeguard', () => {
       f.dbPath,
     );
     expect(staged.stagedSnapshotPath).not.toBeNull();
+    // The two files can have identical bytes before the installation rename.
+    writeFileSync(f.dbPath, readFileSync(snapshot));
     const originalChecksum = checksum(f.dbPath);
     writeFileSync(
       join(f.dir, RESTORE_MARKER_FILENAME),
@@ -545,6 +577,7 @@ describe('deployment safeguard', () => {
           phase: 'ready',
           snapshotChecksum: checksum(staged.stagedSnapshotPath!),
           originalChecksum,
+          stagedInode: statSync(staged.stagedSnapshotPath!, { bigint: true }).ino.toString(),
           stagedSnapshot: staged.stagedSnapshotPath!.split(/[\\/]/).pop(),
           protocol: DEPLOYMENT_PROTOCOL_CAPABILITY,
         },
@@ -561,5 +594,24 @@ describe('deployment safeguard', () => {
     ).toBe('aborted');
     expect(checksum(f.dbPath)).toBe(originalChecksum);
     expect(existsSync(join(f.dir, RESTORE_MARKER_FILENAME))).toBe(true);
+    const options = {
+      dbPath: f.dbPath,
+      dataDir: f.dir,
+      targetCapability: DEPLOYMENT_PROTOCOL_CAPABILITY,
+      ...runtimeIdentity(),
+    };
+    renameSync(staged.stagedSnapshotPath!, staged.stagedSnapshotPath! + '.moved');
+    expect(() => recoverVerifiedRestore({ ...options, action: 'resume' })).toThrow(
+      'stage identity changed',
+    );
+    renameSync(staged.stagedSnapshotPath! + '.moved', staged.stagedSnapshotPath!);
+    expect(existsSync(staged.stagedSnapshotPath!)).toBe(true);
+    expect(recoverVerifiedRestore({ ...options, action: 'resume' })).toBe('installed');
+    expect(existsSync(staged.stagedSnapshotPath!)).toBe(false);
+    expect(existsSync(staged.stagedSnapshotPath! + '.original')).toBe(false);
+    expect(recoverVerifiedRestore({ ...options, action: 'resume' })).toBe('installed');
+    expect(() => recoverVerifiedRestore({ ...options, action: 'abort' })).toThrow(
+      'already installed',
+    );
   });
 });

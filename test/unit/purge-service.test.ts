@@ -936,6 +936,25 @@ describe('backup expiration (P1-R23, D-P1-53)', () => {
     });
   });
 
+  it('tracks retained restore files separately from rotating backups', () => {
+    const { dir } = makeTestTombstones();
+    const backupDir = join(dir, 'backups');
+    const stage = '.deployment-snapshot-test.db';
+    writeFileSync(join(dir, stage), 'staged');
+    writeFileSync(join(dir, stage + '.original'), 'checkpointed');
+    const result = computeAgeOut(backupDir, NOW, { dataDir: dir });
+    expect(result.backupCount).toBe(2);
+    expect(verifyBackupExpiry(result.snapshot, backupDir).state).toBe('unknown');
+    expect(result.ageOutAt).toBeNull();
+    rmSync(join(dir, stage));
+    expect(verifyBackupExpiry(result.snapshot, backupDir, dir)).toEqual({
+      state: 'pending',
+      remaining: [stage + '.original'],
+    });
+    rmSync(join(dir, stage + '.original'));
+    expect(verifyBackupExpiry(result.snapshot, backupDir, dir).state).toBe('verified');
+  });
+
   it('records the pre-purge backup snapshot on the entry and checks it', async () => {
     const h = buildPurgeHarness();
     seedPersonData(h);
