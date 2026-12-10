@@ -19,6 +19,7 @@ interface SessionOptions extends StateOptions {
   access(
     reason: 'periodic' | 'reconnect' | 'unauthorized',
     signal: AbortSignal,
+    rejectedToken?: string,
   ): Promise<string | undefined>;
 }
 
@@ -33,7 +34,8 @@ export function createStreamSession(options: SessionOptions) {
     options.helixProvider,
     (signal) => access('periodic', signal),
     historyPermitted,
-    (signal) => access('unauthorized', signal),
+    (signal, rejectedToken) => access('unauthorized', signal, rejectedToken),
+    clock,
   );
   const state = new TwitchStreamState({
     ...options,

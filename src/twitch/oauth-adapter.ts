@@ -36,7 +36,9 @@ const tokenWireSchema = z.object({
 const validateWireSchema = z.object({
   client_id: z.string().min(1).max(128),
   user_id: z.string().min(1).max(128),
-  scopes: z.array(z.string().max(128)).max(64).optional(),
+  // Explicit evidence required: a missing scopes field is not
+  // proof of an empty scope set and must fail closed.
+  scopes: z.array(z.string().max(128)).max(64),
 });
 
 interface OAuthAdapterOptions {
@@ -145,7 +147,7 @@ export class TwitchOAuthAdapter implements OAuthProvider {
     return {
       clientId: parsed.data.client_id,
       broadcasterId: parsed.data.user_id,
-      scopes: parsed.data.scopes ?? [],
+      scopes: parsed.data.scopes,
     };
   }
 

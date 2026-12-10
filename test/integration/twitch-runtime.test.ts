@@ -415,6 +415,12 @@ describe('Twitch-shaped OAuth adapter', () => {
         jsonResponse(401, { status: 401, message: 'invalid access token' }),
       ).validate('a'.repeat(59), signal),
     ).resolves.toBeNull();
+    // Missing scopes is not evidence of an empty scope set.
+    await expect(
+      adapter(async () =>
+        jsonResponse(200, { client_id: clientId, user_id: broadcasterId, expires_in: 10 }),
+      ).validate('a'.repeat(59), signal),
+    ).rejects.toThrow();
   });
 });
 
@@ -475,6 +481,8 @@ describe('EventSub adapter boundaries', () => {
     });
     socket.emit('not json');
     socket.emit('x'.repeat(70_000));
+    // 40k two-byte characters: under the cap in characters, over in bytes.
+    socket.emit(JSON.stringify({ pad: 'é'.repeat(40_000) }));
     socket.emit('[1,2,3]');
     socket.emit(welcome('session-1'));
     await vi.waitFor(() => expect(received).toHaveLength(1));
@@ -510,7 +518,7 @@ describe('owner setup CLI boundary', () => {
       clock: f.clock,
       guardDir: f.dir,
       exclusionHeld: () => false,
-      blocked: () => false,
+      privacyHealthy: () => true,
       present: () => undefined,
     });
     expect(result.ok).toBe(false);
@@ -538,7 +546,7 @@ describe('owner setup CLI boundary', () => {
       clock: f.clock,
       guardDir: f.dir,
       exclusionHeld: () => true,
-      blocked: () => false,
+      privacyHealthy: () => true,
       present: () => undefined,
       provider,
     });
@@ -553,7 +561,7 @@ describe('owner setup CLI boundary', () => {
       clock: f.clock,
       guardDir: f.dir,
       exclusionHeld: () => true,
-      blocked: () => false,
+      privacyHealthy: () => true,
       present: () => undefined,
       provider,
     });
@@ -585,12 +593,89 @@ describe('owner setup CLI boundary', () => {
       clock: f.clock,
       guardDir: f.dir,
       exclusionHeld: () => true,
-      blocked: () => false,
+      privacyHealthy: () => true,
       present: () => undefined,
       provider,
     };
     await expect(runTwitchSetup('revoke', base)).resolves.toMatchObject({ ok: true });
     // Initial mode refuses over an existing blocked grant record.
     await expect(runTwitchSetup('authorize', base)).rejects.toThrow();
+  });
+
+  it('authorize/recover require privacy health; local revocation is not obstructed', async () => {
+    const f = fixture();
+    const { guard, store } = f.grant();
+    const provider = {
+      exchange: vi.fn(async () => {
+        throw new Error('must not exchange while privacy health fails');
+      }),
+      validate: vi.fn(async () => null),
+      refresh: vi.fn(async () => {
+        throw new Error('unexpected');
+      }),
+      revoke: vi.fn(async () => true),
+      subscriptionsCleared: vi.fn(async () => true),
+    };
+    const base = {
+      env: envWith({}),
+      db: f.db,
+      clock: f.clock,
+      guardDir: f.dir,
+      exclusionHeld: () => true,
+      privacyHealthy: () => false,
+      present: () => undefined,
+      provider,
+    };
+    await expect(runTwitchSetup('authorize', base)).resolves.toMatchObject({ ok: false });
+    await expect(runTwitchSetup('recover', base)).resolves.toMatchObject({ ok: false });
+    expect(provider.exchange).not.toHaveBeenCalled();
+    expect(guard.inspect().state).toBe('active');
+    // Revocation still proceeds and deletes the local pair.
+    await expect(runTwitchSetup('revoke', base)).resolves.toMatchObject({ ok: true });
+    expect(provider.revoke).toHaveBeenCalledOnce();
+    expect(guard.inspect().state).toBe('blocked');
+    expect(store.hasRecord()).toBe(false);
+  });
+});
+
+describe('Helix rate-limit handling', () => {
+  it('retains the reset horizon and suppresses reads until it passes', async () => {
+    const { TwitchHelixAdapter } = await import('../../src/twitch/helix-adapter.js');
+    const { HelixClient, HelixRateLimitedError } = await import('../../src/twitch/helix.js');
+    let now = epoch;
+    const clock = { now: () => now };
+    let calls = 0;
+    const adapter = new TwitchHelixAdapter({
+      clientId,
+      clock,
+      transport: async () => {
+        calls += 1;
+        return calls === 1
+          ? jsonResponse(
+              429,
+              { error: 'Too Many Requests' },
+              { 'ratelimit-reset': String(epoch / 1000 + 120) },
+            )
+          : jsonResponse(200, { data: [] });
+      },
+    });
+    const helix = new HelixClient(
+      broadcasterId,
+      adapter,
+      async () => 'a'.repeat(59),
+      () => true,
+      undefined,
+      clock,
+    );
+    const signal = new AbortController().signal;
+    await expect(helix.getStreams(signal)).rejects.toBeInstanceOf(HelixRateLimitedError);
+    // Per-tick retries before reset never reach the provider.
+    await expect(helix.getStreams(signal)).rejects.toMatchObject({
+      retryAt: epoch + 120_000,
+    });
+    expect(calls).toBe(1);
+    now = epoch + 120_001;
+    await expect(helix.getStreams(signal)).resolves.toBeNull();
+    expect(calls).toBe(2);
   });
 });

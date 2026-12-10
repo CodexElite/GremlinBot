@@ -1,4 +1,10 @@
-import { HelixUnauthorizedError, type HelixProvider } from './helix.js';
+import type { Clock } from '../core/clock.js';
+import {
+  HelixRateLimitedError,
+  HelixUnauthorizedError,
+  MAX_HELIX_RATE_LIMIT_MS,
+  type HelixProvider,
+} from './helix.js';
 import { fetchTransport, parseJsonBody, type HttpTransport } from './http-transport.js';
 
 /**
@@ -14,6 +20,7 @@ const VIDEOS_URL = 'https://api.twitch.tv/helix/videos';
 
 interface HelixAdapterOptions {
   clientId: string;
+  clock: Clock;
   transport?: HttpTransport;
 }
 
@@ -34,6 +41,18 @@ export class TwitchHelixAdapter implements HelixProvider {
       signal,
     });
     if (response.status === 401) throw new HelixUnauthorizedError();
+    if (response.status === 429) {
+      // Ratelimit-Reset is epoch seconds. Missing/past values get a
+      // conservative one-minute horizon; far-future values are capped
+      // so a broken header cannot suppress reads indefinitely.
+      const now = this.options.clock.now();
+      const reset = Number(response.header('ratelimit-reset'));
+      const retryAt =
+        Number.isFinite(reset) && reset * 1000 > now
+          ? Math.min(reset * 1000, now + MAX_HELIX_RATE_LIMIT_MS)
+          : now + 60_000;
+      throw new HelixRateLimitedError(retryAt);
+    }
     if (response.status !== 200) throw new Error('Helix request failed');
     return parseJsonBody(response.text);
   }

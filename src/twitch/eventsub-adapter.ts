@@ -60,7 +60,7 @@ export class TwitchEventSubAdapter implements EventSubProvider {
     };
     socket.addEventListener('message', (event) => {
       if (closed || typeof event.data !== 'string') return;
-      if (event.data.length > MAX_FRAME_BYTES) return;
+      if (Buffer.byteLength(event.data, 'utf8') > MAX_FRAME_BYTES) return;
       let parsed: unknown;
       try {
         parsed = JSON.parse(event.data) as unknown;

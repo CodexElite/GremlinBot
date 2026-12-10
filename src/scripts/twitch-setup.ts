@@ -73,7 +73,7 @@ async function main(): Promise<void> {
           clock: systemClock,
           guardDir: backupStatusDir(env.DATABASE_PATH),
           exclusionHeld: () => restoreLock.isHeld,
-          blocked: () => tombstones.restoreMarkerPresent(),
+          privacyHealthy: () => tombstones.canPublish(),
           present: (url) => {
             process.stdout.write(
               `Open this URL in your browser to authorize Twitch access:\n${url}\n`,

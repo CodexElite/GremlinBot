@@ -1,5 +1,17 @@
 import { z } from 'zod';
+import type { Clock } from '../core/clock.js';
 import { runTwitchOperation } from './operation.js';
+
+/** Bounded rate-limit horizon: never trust a reset further than this. */
+export const MAX_HELIX_RATE_LIMIT_MS = 15 * 60_000;
+
+/** Provider rate limit with a bounded retry horizon (epoch ms). */
+export class HelixRateLimitedError extends Error {
+  constructor(readonly retryAt: number) {
+    super('Helix rate-limited');
+    this.name = 'HelixRateLimitedError';
+  }
+}
 
 export class HelixUnauthorizedError extends Error {
   constructor() {
@@ -64,9 +76,19 @@ export class HelixClient {
     private readonly provider: HelixProvider,
     private readonly access: (signal: AbortSignal) => Promise<string | undefined>,
     private readonly permitted: () => boolean,
-    private readonly refreshAccess?: (signal: AbortSignal) => Promise<string | undefined>,
+    private readonly refreshAccess?: (
+      signal: AbortSignal,
+      rejectedToken: string,
+    ) => Promise<string | undefined>,
+    private readonly clock?: Clock,
   ) {}
+
+  private rateLimitedUntil = 0;
   private read(kind: 'getStreams' | 'getVideos', cancel: AbortSignal): Promise<unknown> {
+    // A known rate-limit horizon suppresses further provider reads
+    // (including per-tick Get Streams retries) until it passes.
+    if (this.clock !== undefined && this.clock.now() < this.rateLimitedUntil)
+      return Promise.reject(new HelixRateLimitedError(this.rateLimitedUntil));
     return runTwitchOperation(
       async (signal) => {
         if (!this.permitted()) {
@@ -82,7 +104,7 @@ export class HelixClient {
         let result: unknown;
 
         try {
-          result = await this.provider[kind](this.broadcasterId, token, signal);
+          result = await this.callProvider(kind, token, signal);
         } catch (error) {
           if (
             !(error instanceof HelixUnauthorizedError) ||
@@ -93,13 +115,13 @@ export class HelixClient {
             throw error;
           }
 
-          const refreshedToken = await this.refreshAccess(signal);
+          const refreshedToken = await this.refreshAccess(signal, token);
 
           if (refreshedToken === undefined || signal.aborted || !this.permitted()) {
             throw new Error('Helix refresh recovery blocked');
           }
 
-          result = await this.provider[kind](this.broadcasterId, refreshedToken, signal);
+          result = await this.callProvider(kind, refreshedToken, signal);
         }
 
         if (signal.aborted || !this.permitted()) {
@@ -112,6 +134,22 @@ export class HelixClient {
       cancel,
     );
   }
+  private async callProvider(
+    kind: 'getStreams' | 'getVideos',
+    token: string,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    try {
+      return await this.provider[kind](this.broadcasterId, token, signal);
+    } catch (error) {
+      if (error instanceof HelixRateLimitedError && this.clock !== undefined) {
+        const cap = this.clock.now() + MAX_HELIX_RATE_LIMIT_MS;
+        this.rateLimitedUntil = Math.min(Math.max(error.retryAt, this.rateLimitedUntil), cap);
+      }
+      throw error;
+    }
+  }
+
   /** A successful, valid empty response is authoritative absence for this snapshot. */
   async getStreams(signal: AbortSignal): Promise<HelixStream | null> {
     const result = z

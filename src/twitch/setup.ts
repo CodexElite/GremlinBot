@@ -34,8 +34,12 @@ export interface SetupOptions {
   guardDir: string;
   /** True only while the caller holds publisher exclusion. */
   exclusionHeld(): boolean;
-  /** Restore marker or other hard gate; setup refuses while true. */
-  blocked(): boolean;
+  /**
+   * Complete tombstone/privacy health (canPublish): key present, ledger
+   * intact, no unfinished purge, no restore marker. Required to create
+   * or recover a grant; local revocation is never obstructed by it.
+   */
+  privacyHealthy(): boolean;
   present(url: string): void;
   provider?: OAuthProvider;
   transport?: HttpTransport;
@@ -51,10 +55,11 @@ export async function runTwitchSetup(
       message:
         'Publisher exclusion is not held; stop the bot (and any other setup attempt) before running Twitch setup.',
     };
-  if (options.blocked())
+  if (command !== 'revoke' && !options.privacyHealthy())
     return {
       ok: false,
-      message: 'A restore or privacy gate is standing; resolve it before Twitch setup.',
+      message:
+        'Privacy health checks are not passing (tombstone key/ledger, unfinished purge or restore marker); resolve them before authorizing Twitch access.',
     };
   const { TWITCH_CLIENT_ID, TWITCH_CLIENT_SECRET, TWITCH_BROADCASTER_ID, TOKEN_ENCRYPTION_KEY } =
     options.env;
@@ -96,7 +101,10 @@ export async function runTwitchSetup(
       queue = current.catch(() => undefined);
       return current;
     },
-    permitsTwitch: () => options.exclusionHeld() && !options.blocked(),
+    // Revocation must remain possible while privacy health is degraded;
+    // grant creation/recovery rechecks full health after every await.
+    permitsTwitch: () =>
+      options.exclusionHeld() && (command === 'revoke' || options.privacyHealthy()),
   });
 
   if (command === 'revoke') {

@@ -58,6 +58,15 @@ interface AuthOptions {
   exclusive<T>(work: () => Promise<T>): Promise<T>;
   /** Restore, purge and application ownership checks must fail closed. */
   permitsTwitch(): boolean;
+  /**
+   * Commit permission for an already-started rotation, distinct from
+   * the new-work/delivery ban in permitsTwitch: during orderly
+   * shutdown (ownership still held, restore/purge fences passing) an
+   * owned rotation may persist its replacement and finish the guard,
+   * but no credential is delivered to callers. Defaults to
+   * permitsTwitch.
+   */
+  permitsRotationCommit?(): boolean;
 }
 
 type AccessReason = 'reconnect' | 'periodic' | 'unauthorized';
@@ -152,18 +161,22 @@ export class TwitchAuth {
   }
 
   /** Reconnect validates explicitly. Shared provider work has caller-specific delivery. */
-  async access(reason: AccessReason, signal?: AbortSignal): Promise<string | undefined> {
+  async access(
+    reason: AccessReason,
+    signal?: AbortSignal,
+    rejectedToken?: string,
+  ): Promise<string | undefined> {
     if (signal?.aborted || this.revoking || this.revokeRequiresOwner) return undefined;
     const existing = this.pending;
     const pending =
       existing === undefined || existing.controller.signal.aborted
-        ? this.startAccess(reason)
+        ? this.startAccess(reason, rejectedToken)
         : existing;
     const candidate = await this.waitForAccess(pending, signal);
     if (candidate === undefined || !this.allowed(signal)) return undefined;
 
     if (reason !== 'periodic' && pending.reason !== reason && pending.reason !== 'unauthorized') {
-      return this.access(reason, signal);
+      return this.access(reason, signal, rejectedToken);
     }
     const grant = this.options.guard.inspect();
     if (
@@ -179,7 +192,7 @@ export class TwitchAuth {
     return candidate.accessToken;
   }
 
-  private startAccess(reason: AccessReason): PendingAccess {
+  private startAccess(reason: AccessReason, rejectedToken?: string): PendingAccess {
     const controller = new AbortController();
     const pending: PendingAccess = {
       reason,
@@ -192,9 +205,14 @@ export class TwitchAuth {
     };
     pending.result = this.options
       .exclusive(() =>
-        this.readOrRefresh(reason, controller.signal, () => {
-          pending.rotationStarted = true;
-        }),
+        this.readOrRefresh(
+          reason,
+          controller.signal,
+          () => {
+            pending.rotationStarted = true;
+          },
+          rejectedToken,
+        ),
       )
       .catch(() => {
         this.validUntil = 0;
@@ -245,6 +263,25 @@ export class TwitchAuth {
     );
   }
 
+  /**
+   * Whether an owned, already-started rotation may commit. Excludes the
+   * shutdown new-work ban; ownership/restore/purge fences still apply
+   * through the callback. Revocation is handled by the caller branch.
+   */
+  private commitAllowed(cancel?: AbortSignal): boolean {
+    const permit = this.options.permitsRotationCommit ?? this.options.permitsTwitch;
+    return !cancel?.aborted && permit() === true;
+  }
+
+  /**
+   * Drain in-flight credential work (bounded by existing provider
+   * deadlines) so shutdown can release locks/close the DB only after
+   * an owned rotation has committed or failed closed.
+   */
+  async drain(): Promise<void> {
+    await this.pending?.result.catch(() => undefined);
+  }
+
   private async matches(pair: TokenPair, cancel?: AbortSignal): Promise<boolean> {
     const { clock, identity, provider } = this.options;
     if (pair.expiresAt <= clock.now()) return false;
@@ -273,6 +310,7 @@ export class TwitchAuth {
     reason: AccessReason,
     cancel?: AbortSignal,
     onRotationStarted?: () => void,
+    rejectedToken?: string,
   ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store } = this.options;
     const grant = guard.inspect();
@@ -294,7 +332,14 @@ export class TwitchAuth {
       this.phase = 'reauthorize';
       return undefined;
     }
-    const mustRefresh = reason === 'unauthorized' || pair.expiresAt - now <= refreshLead;
+    // A delayed 401 for an already-replaced token must not rotate the
+    // replacement: fall through to normal validation/delivery instead.
+    const rejectedCurrent =
+      reason !== 'unauthorized' ||
+      rejectedToken === undefined ||
+      pair.accessToken === rejectedToken;
+    const mustRefresh =
+      (reason === 'unauthorized' && rejectedCurrent) || pair.expiresAt - now <= refreshLead;
     if (mustRefresh) return this.refresh(pair, generation, cancel, onRotationStarted);
     if (reason === 'reconnect' || this.generation !== generation || now >= this.validUntil) {
       this.phase = 'validating';
@@ -350,11 +395,7 @@ export class TwitchAuth {
       return undefined;
     }
     const record = guard.inspect();
-    if (
-      !this.options.permitsTwitch() ||
-      record.state !== 'refreshing' ||
-      record.generation !== generation
-    )
+    if (!this.commitAllowed() || record.state !== 'refreshing' || record.generation !== generation)
       return undefined;
     // Persist the rotated pair before any further provider call. A crash while
     // the guard says refreshing cannot silently retry the old refresh token.
@@ -367,9 +408,9 @@ export class TwitchAuth {
     }
     try {
       if (
-        !this.allowed(cancel) ||
+        !this.commitAllowed(cancel) ||
         !(await this.matches(replacement, cancel)) ||
-        !this.allowed(cancel)
+        !this.commitAllowed(cancel)
       )
         throw new Error();
     } catch {

@@ -79,6 +79,12 @@ export interface TwitchRuntimeOptions {
   runExclusive<T>(work: () => Promise<T>): Promise<T>;
   /** Ownership/restore base gate; tombstone publish gate is added inside. */
   permitted(): boolean;
+  /**
+   * Base gate for committing an already-started rotation during
+   * shutdown drain (ownership held; shutdown itself does not block).
+   * Defaults to permitted.
+   */
+  commitPermitted?(): boolean;
   /** Injectable transports for tests; production defaults otherwise. */
   transport?: HttpTransport;
   socketFactory?: SocketFactory;
@@ -171,6 +177,10 @@ export function createTwitchRuntime(options: TwitchRuntimeOptions): TwitchRuntim
     options.permitted() &&
     !options.tombstones.restoreMarkerPresent() &&
     options.tombstones.canPublish();
+  const commitPermitted = () =>
+    (options.commitPermitted ?? options.permitted)() &&
+    !options.tombstones.restoreMarkerPresent() &&
+    options.tombstones.canPublish();
 
   const oauth =
     options.providers?.oauth ??
@@ -189,6 +199,7 @@ export function createTwitchRuntime(options: TwitchRuntimeOptions): TwitchRuntim
     provider: oauth,
     exclusive: options.runExclusive,
     permitsTwitch: permitted,
+    permitsRotationCommit: commitPermitted,
   });
   const session = createStreamSession({
     db: options.db,
@@ -211,9 +222,10 @@ export function createTwitchRuntime(options: TwitchRuntimeOptions): TwitchRuntim
       options.providers?.helix ??
       new TwitchHelixAdapter({
         clientId: config.clientId,
+        clock: options.clock,
         ...(options.transport === undefined ? {} : { transport: options.transport }),
       }),
-    access: (reason, signal) => auth.access(reason, signal),
+    access: (reason, signal, rejectedToken) => auth.access(reason, signal, rejectedToken),
   });
 
   let started = false;
@@ -240,6 +252,9 @@ export function createTwitchRuntime(options: TwitchRuntimeOptions): TwitchRuntim
     async stop() {
       started = false;
       await session.eventSub.stop();
+      // Drain an owned credential rotation before the caller releases
+      // locks or closes the database (bounded by provider deadlines).
+      await auth.drain();
     },
   };
 }

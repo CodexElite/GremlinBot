@@ -425,6 +425,9 @@ async function main(): Promise<void> {
       guardDir: backupStatusDir(env.DATABASE_PATH),
       runExclusive: dispatcher.runExclusive.bind(dispatcher),
       permitted: () => instanceLock?.isOwner === true && !shutdownManager.isShuttingDown,
+      // Shutdown bans new Twitch work/delivery, but an owned rotation
+      // may commit while ownership is still held (drained in stop()).
+      commitPermitted: () => instanceLock?.isOwner === true,
       log: (message) => logger.warn(message),
     });
     // Slice 4: attach the admin command context to the client options
