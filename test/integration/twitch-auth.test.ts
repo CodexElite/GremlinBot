@@ -5,11 +5,7 @@ import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  RefreshNotConsumed,
-  TwitchAuth,
-  type SimulatedOAuthProvider,
-} from '../../src/twitch/auth.js';
+import { RefreshNotConsumed, TwitchAuth, type OAuthProvider } from '../../src/twitch/auth.js';
 import {
   CredentialGuard,
   durableGuardFiles,
@@ -60,12 +56,11 @@ function fixture(files?: GuardFiles) {
     throw new Error('Unexpected simulated provider call');
   };
   const provider = {
-    simulated: true as const,
-    exchange: vi.fn<SimulatedOAuthProvider['exchange']>(unexpected),
-    validate: vi.fn<SimulatedOAuthProvider['validate']>(unexpected),
-    refresh: vi.fn<SimulatedOAuthProvider['refresh']>(unexpected),
-    revoke: vi.fn<SimulatedOAuthProvider['revoke']>(unexpected),
-    subscriptionsCleared: vi.fn<SimulatedOAuthProvider['subscriptionsCleared']>(unexpected),
+    exchange: vi.fn<OAuthProvider['exchange']>(unexpected),
+    validate: vi.fn<OAuthProvider['validate']>(unexpected),
+    refresh: vi.fn<OAuthProvider['refresh']>(unexpected),
+    revoke: vi.fn<OAuthProvider['revoke']>(unexpected),
+    subscriptionsCleared: vi.fn<OAuthProvider['subscriptionsCleared']>(unexpected),
   };
   let queue: Promise<unknown> = Promise.resolve();
   const permitsTwitch = vi.fn(() => true);

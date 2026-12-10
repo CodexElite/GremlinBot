@@ -14,9 +14,9 @@ import { OutboxRepository } from '../../src/db/repositories/outbox-repository.js
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
 import { DashboardDispatcher } from '../../src/modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from '../../src/modules/dashboard/lifecycle.js';
-import type { SimulatedEventSubProvider } from '../../src/twitch/eventsub.js';
-import { HelixClient, type SimulatedHelixProvider } from '../../src/twitch/helix.js';
-import { createSimulatedStreamSession } from '../../src/twitch/stream-session.js';
+import type { EventSubProvider } from '../../src/twitch/eventsub.js';
+import { HelixClient, type HelixProvider } from '../../src/twitch/helix.js';
+import { createStreamSession } from '../../src/twitch/stream-session.js';
 import { TwitchStreamState } from '../../src/twitch/stream-state.js';
 import { FakeDashboardGateway } from '../fakes/dashboard-gateway.js';
 import { createTestDb, FIXTURES, makeTestTombstones, testLogger } from '../helpers.js';
@@ -99,11 +99,10 @@ function fixture() {
   let unexpectedArchives = 0;
   close.push(() => expect(unexpectedArchives).toBe(0));
   const provider = {
-    simulated: true as const,
     getStreams: vi
-      .fn<SimulatedHelixProvider['getStreams']>()
+      .fn<HelixProvider['getStreams']>()
       .mockRejectedValue(new Error('Unexpected simulated stream lookup')),
-    getVideos: vi.fn<SimulatedHelixProvider['getVideos']>().mockImplementation(async () => {
+    getVideos: vi.fn<HelixProvider['getVideos']>().mockImplementation(async () => {
       unexpectedArchives += 1;
       throw new Error('Unexpected simulated archive lookup');
     }),
@@ -565,7 +564,7 @@ function expectSubscriptions(...sessionIds: string[]) {
     [id, 'channel.update', '2'],
   ]);
   let observed = 0;
-  const subscribe = vi.fn<SimulatedEventSubProvider['subscribe']>(async (request) => {
+  const subscribe = vi.fn<EventSubProvider['subscribe']>(async (request) => {
     const call = [request.sessionId, request.type, request.version];
     if (
       request.broadcasterId !== broadcaster ||
@@ -586,11 +585,10 @@ function expectSubscriptions(...sessionIds: string[]) {
 it('crosses the real simulated transport barrier and edits the same dashboard with the latest projection', async () => {
   const f = fixture();
   f.provider.getVideos.mockResolvedValueOnce({ data: [] });
-  type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
+  type Handlers = Parameters<EventSubProvider['open']>[1];
   const sockets: Handlers[] = [];
   const subscriptions = expectSubscriptions('session-1', 'session-2');
   const eventSubProvider = {
-    simulated: true as const,
     open: vi.fn((_url: string, handlers: Handlers) => {
       sockets.push(handlers);
       return { close: vi.fn() };
@@ -599,7 +597,7 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   };
   const { store: tombstones, dir } = makeTestTombstones(f.clock);
   close.push(() => rmSync(dir, { recursive: true, force: true }));
-  const session = createSimulatedStreamSession({
+  const session = createStreamSession({
     ...f,
     tombstones,
     broadcasterId: broadcaster,
@@ -776,11 +774,10 @@ it('uses the active EventSub poll to retry lag without reconnecting or duplicati
     .mockResolvedValueOnce({ data: [] })
     .mockResolvedValueOnce({ data: [] })
     .mockResolvedValueOnce(live());
-  type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
+  type Handlers = Parameters<EventSubProvider['open']>[1];
   let handlers!: Handlers;
   const subscriptions = expectSubscriptions('lag-session');
   const eventSubProvider = {
-    simulated: true as const,
     open: vi.fn((_url: string, callbacks: Handlers) => {
       handlers = callbacks;
       return { close: vi.fn() };
@@ -789,7 +786,7 @@ it('uses the active EventSub poll to retry lag without reconnecting or duplicati
   };
   const { store: tombstones, dir } = makeTestTombstones(f.clock);
   close.push(() => rmSync(dir, { recursive: true, force: true }));
-  const session = createSimulatedStreamSession({
+  const session = createStreamSession({
     ...f,
     tombstones,
     broadcasterId: broadcaster,
@@ -1126,7 +1123,6 @@ it.each([undefined, -1, 1.5])(
     expect(f.count('streams')).toBe(0);
 
     const eventSubProvider = {
-      simulated: true as const,
       open: vi.fn(() => {
         throw new Error('Unexpected socket');
       }),
@@ -1134,7 +1130,7 @@ it.each([undefined, -1, 1.5])(
         throw new Error('Unexpected subscription');
       }),
     };
-    const session = createSimulatedStreamSession({
+    const session = createStreamSession({
       ...f,
       broadcasterId: broadcaster,
       tombstones: legacy,

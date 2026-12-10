@@ -37,9 +37,8 @@ export interface HelixArchive {
   title: string;
 }
 
-/** Simulated Helix response boundary. Slice 2 installs no live HTTP adapter. */
-export interface SimulatedHelixProvider {
-  readonly simulated: true;
+/** Helix response transport port. Production adapter: helix-adapter.ts. */
+export interface HelixProvider {
   getStreams(broadcasterId: string, token: string, signal: AbortSignal): Promise<unknown>;
   getVideos(broadcasterId: string, token: string, signal: AbortSignal): Promise<unknown>;
 }
@@ -56,12 +55,10 @@ function durationMs(value: string): number | undefined {
 export class HelixClient {
   constructor(
     readonly broadcasterId: string,
-    private readonly provider: SimulatedHelixProvider,
+    private readonly provider: HelixProvider,
     private readonly access: (signal: AbortSignal) => Promise<string | undefined>,
     private readonly permitted: () => boolean,
-  ) {
-    if (provider.simulated !== true) throw new Error('Only simulated Helix is enabled');
-  }
+  ) {}
 
   private read(kind: 'getStreams' | 'getVideos', cancel: AbortSignal): Promise<unknown> {
     return runTwitchOperation(

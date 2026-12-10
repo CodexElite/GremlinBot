@@ -11,9 +11,8 @@ import {
   type TwitchIdentity,
 } from './token-store.js';
 
-/** Slice 1 accepts only explicitly simulated Twitch provider boundaries. */
-export interface SimulatedOAuthProvider {
-  readonly simulated: true;
+/** OAuth provider transport port. Production adapter: oauth-adapter.ts. */
+export interface OAuthProvider {
   exchange(
     request: { code: string; verifier: string; redirectUri: string },
     signal: AbortSignal,
@@ -54,7 +53,7 @@ interface AuthOptions {
   identity: TwitchIdentity;
   guard: CredentialGuard;
   store: TwitchTokenStore;
-  provider: SimulatedOAuthProvider;
+  provider: OAuthProvider;
   /** Shared exclusion with any setup, restore, or purge entry point. */
   exclusive<T>(work: () => Promise<T>): Promise<T>;
   /** Restore, purge and application ownership checks must fail closed. */
@@ -74,7 +73,7 @@ const refreshLead = 60_000;
 const providerDeadline = 10_000;
 const retryDelay = 30_000;
 
-/** OAuth lifecycle for simulation, with durable credentials and secret-free state only. */
+/** OAuth lifecycle with durable credentials and secret-free state only. */
 export class TwitchAuth {
   private pending: PendingAccess | undefined;
   private validUntil = 0;
@@ -84,10 +83,7 @@ export class TwitchAuth {
   private revoking = false;
   private revokeRequiresOwner = false;
 
-  constructor(private readonly options: AuthOptions) {
-    if (options.provider.simulated !== true)
-      throw new Error('Only simulated Twitch OAuth is enabled');
-  }
+  constructor(private readonly options: AuthOptions) {}
 
   /** Safe for status rendering. */
   get status(): AuthStatus {
@@ -95,7 +91,7 @@ export class TwitchAuth {
   }
 
   /**
-   * Authorize through a local setup session and a simulated provider. Recovery from
+   * Authorize through a local setup session and the provider transport. Recovery from
    * ambiguous evidence requires a separately verified owner action.
    */
   async authorize(

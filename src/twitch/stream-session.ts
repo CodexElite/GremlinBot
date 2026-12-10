@@ -1,6 +1,6 @@
 import type { TombstoneStore } from '../core/tombstones.js';
-import { EventSubClient, type SimulatedEventSubProvider } from './eventsub.js';
-import { HelixClient, type SimulatedHelixProvider } from './helix.js';
+import { EventSubClient, type EventSubProvider } from './eventsub.js';
+import { HelixClient, type HelixProvider } from './helix.js';
 import { TwitchStreamState } from './stream-state.js';
 
 type StateOptions = Omit<
@@ -14,13 +14,13 @@ interface SessionOptions extends StateOptions {
     'privacyGeneration' | 'privacyBoundary' | 'scrubProviderText' | 'canPublish'
   >;
   broadcasterId: string;
-  eventSubProvider: SimulatedEventSubProvider;
-  helixProvider: SimulatedHelixProvider;
+  eventSubProvider: EventSubProvider;
+  helixProvider: HelixProvider;
   access(reason: 'periodic' | 'reconnect', signal: AbortSignal): Promise<string | undefined>;
 }
 
-/** Fixture composition for the existing EventSub lifecycle and dashboard read path. */
-export function createSimulatedStreamSession(options: SessionOptions) {
+/** Composition of the EventSub lifecycle, stream state and dashboard read path. */
+export function createStreamSession(options: SessionOptions) {
   const { broadcasterId, access, clock, tombstones } = options;
   const permitted = () => options.permitted() && tombstones.canPublish();
   const privacyGeneration = () => tombstones.privacyGeneration;
