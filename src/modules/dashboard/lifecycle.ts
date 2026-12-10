@@ -9,6 +9,7 @@ import type { AuditRepository } from '../../db/repositories/audit-repository.js'
 import type { DashboardStateRepository } from '../../db/repositories/dashboard-state-repository.js';
 import type { OutboxRepository } from '../../db/repositories/outbox-repository.js';
 import type { ScheduleInstanceRow } from '../../db/repositories/schedule-instances-repository.js';
+import type { DashboardCleanupLocation, DashboardCleanupStore } from './cleanup-store.js';
 import {
   describeDiscordError,
   isUnknownMessage,
@@ -48,11 +49,11 @@ import {
  *   is validated (bot author + V2 container + marker last, P1-31) —
  *   a stored ID pointing at a stranger's message is never touched
  *   (P1-R12).
- * - A replacement is created ONLY after confirmed deletion or
- *   authoritative absence (fetch 10008, or a completed search
- *   finding no candidate). A failed/ambiguous deletion or an
- *   inconclusive absence check parks needs_review WITHOUT creating
- *   and retains the old identity (P1-22).
+ * - Normal recovery creates only after confirmed deletion or
+ *   authoritative absence. Explicit rebuild preserves replacement-
+ *   first behavior, but durably records all old locations before the
+ *   create can overwrite the active identity; failed cleanup remains
+ *   tracked for rebuild retry and privacy purge.
  * - Tombstone publish gate (Slice 5, P1-24/F-5): the dispatcher
  *   gates every cycle on the tombstone store, AND the lifecycle
  *   re-checks immediately before every Discord publish (edit,
@@ -168,6 +169,9 @@ export interface DashboardLifecycleDeps {
   /** Deletion tombstones (Slice 5, P1-24/F-5): re-checked
    * immediately before every Discord publish. */
   tombstones: TombstoneStore;
+  /** Durable retirement targets; kept outside dashboard_state so
+   * replacement-first rebuilds cannot lose prior-channel locations. */
+  cleanupStore: DashboardCleanupStore;
 }
 
 const CHANNEL_ID_PATTERN = /^\d{16,20}$/;
@@ -1193,7 +1197,9 @@ export class DashboardLifecycle {
    * then create and persist a replacement BEFORE deleting the old
    * copies. A failed/ambiguous create leaves every existing dashboard
    * intact; a cleanup failure leaves the confirmed replacement active
-   * and parks needs_review for an explicit admin retry. Only this
+   * and parks needs_review for an explicit admin retry. Every cleanup
+   * location is durably recorded before creation so a restart or
+   * later-channel retry cannot lose a superseded copy. Only this
    * operation deletes on a search result (P1-32); recovery never
    * auto-deletes on a guess.
    *
@@ -1242,6 +1248,8 @@ export class DashboardLifecycle {
     }
     const state = this.deps.dashboardState.get(this.deps.guildId);
     const toDelete = new Map<string, { channelId: string; id: string }>();
+    const targetKey = (channelId: string, messageId: string): string => `${channelId}:${messageId}`;
+    const validatedTargets = new Set<string>();
     if (state?.message_id !== null && state?.message_id !== undefined) {
       // Fetch + validate the stored message before deleting it
       // (P1-R12): a stored ID pointing at a stranger's message is
@@ -1266,14 +1274,49 @@ export class DashboardLifecycle {
             built,
           );
         }
-        toDelete.set(stored.id, { channelId: stored.channel_id, id: stored.id });
+        const key = targetKey(stored.channel_id, stored.id);
+        toDelete.set(key, { channelId: stored.channel_id, id: stored.id });
+        validatedTargets.add(key);
       }
       // stored === null: already gone (10008) — nothing to delete.
     }
     for (const message of search.messages) {
       if (isDashboardMessage(message, this.deps.gateway.botUserId, configured.channelId)) {
-        toDelete.set(message.id, { channelId: message.channel_id, id: message.id });
+        const key = targetKey(message.channel_id, message.id);
+        toDelete.set(key, { channelId: message.channel_id, id: message.id });
+        validatedTargets.add(key);
       }
+    }
+    let pending: DashboardCleanupLocation[];
+    try {
+      pending = this.deps.cleanupStore.list(this.deps.guildId);
+    } catch (error) {
+      this.deps.logger.error(
+        { error: error instanceof Error ? error.message : 'unknown' },
+        'dashboard rebuild refused because its cleanup inventory is unavailable',
+      );
+      return this.complete(this.needsReview('cleanup-record-failed'), built);
+    }
+    const previouslyPending = new Set<string>();
+    for (const location of pending) {
+      const key = targetKey(location.channelId, location.messageId);
+      previouslyPending.add(key);
+      toDelete.set(key, { channelId: location.channelId, id: location.messageId });
+    }
+    try {
+      this.deps.cleanupStore.record(
+        [...toDelete.values()].map((target) => ({
+          guildId: this.deps.guildId,
+          channelId: target.channelId,
+          messageId: target.id,
+        })),
+      );
+    } catch (error) {
+      this.deps.logger.error(
+        { error: error instanceof Error ? error.message : 'unknown' },
+        'dashboard rebuild could not durably record cleanup locations',
+      );
+      return this.complete(this.needsReview('cleanup-record-failed'), built);
     }
     // P1-R10/R12/R13 follow-up: record the rebuild intent before the
     // replacement create and any cleanup. The durable barrier prevents
@@ -1286,12 +1329,7 @@ export class DashboardLifecycle {
     // is replacing (Discord may deduplicate the POST and return the old
     // message instead of creating a fresh replacement).
     const rebuildNonce = `rebuild:${[...toDelete.keys()].sort().join(',') || 'empty'}`;
-    const created = await this.createFresh(
-      configured.channelId,
-      built,
-      now,
-      rebuildNonce,
-    );
+    const created = await this.createFresh(configured.channelId, built, now, rebuildNonce);
     if (created.outcome !== 'delivered' || created.messageId === undefined) {
       return this.complete(created, built);
     }
@@ -1300,14 +1338,83 @@ export class DashboardLifecycle {
     // Only now remove the older dashboard copies. If cleanup fails,
     // keep the replacement active and park review rather than losing
     // the dashboard or attempting another create automatically.
-    for (const target of toDelete.values()) {
-      if (target.id === created.messageId) continue;
+    for (const [key, target] of toDelete) {
+      const location = {
+        guildId: this.deps.guildId,
+        channelId: target.channelId,
+        messageId: target.id,
+      };
+      if (target.channelId === configured.channelId && target.id === created.messageId) {
+        try {
+          this.deps.cleanupStore.resolve(location);
+        } catch (error) {
+          this.deps.logger.error(
+            { error: error instanceof Error ? error.message : 'unknown' },
+            'dashboard rebuild could not resolve an active cleanup location',
+          );
+          return this.complete(this.needsReview('cleanup-record-failed'), built);
+        }
+        continue;
+      }
+      if (previouslyPending.has(key) && !validatedTargets.has(key)) {
+        let prior: ApiMessageShape | null;
+        try {
+          prior = await this.deps.gateway.fetchMessage(target.channelId, target.id);
+        } catch (error) {
+          this.rethrowIfLockLost(error);
+          if (isUnknownMessage(error)) {
+            try {
+              this.deps.cleanupStore.resolve(location);
+            } catch (resolveError) {
+              this.deps.logger.error(
+                { error: resolveError instanceof Error ? resolveError.message : 'unknown' },
+                'dashboard rebuild could not resolve an absent cleanup location',
+              );
+              return this.complete(this.needsReview('cleanup-record-failed'), built);
+            }
+            continue;
+          }
+          return this.complete(
+            this.needsReview('fetch-failed', { error: describeDiscordError(error) }),
+            built,
+          );
+        }
+        if (prior === null) {
+          try {
+            this.deps.cleanupStore.resolve(location);
+          } catch (error) {
+            this.deps.logger.error(
+              { error: error instanceof Error ? error.message : 'unknown' },
+              'dashboard rebuild could not resolve an absent cleanup location',
+            );
+            return this.complete(this.needsReview('cleanup-record-failed'), built);
+          }
+          continue;
+        }
+        if (!isDashboardMessage(prior, this.deps.gateway.botUserId, target.channelId)) {
+          return this.complete(
+            this.needsReview('identity-mismatch', { messageId: target.id }),
+            built,
+          );
+        }
+      }
       this.verifyEpoch();
       try {
         await this.deps.gateway.deleteMessage(target.channelId, target.id);
       } catch (error) {
         this.rethrowIfLockLost(error);
-        if (isUnknownMessage(error)) continue;
+        if (isUnknownMessage(error)) {
+          try {
+            this.deps.cleanupStore.resolve(location);
+          } catch (resolveError) {
+            this.deps.logger.error(
+              { error: resolveError instanceof Error ? resolveError.message : 'unknown' },
+              'dashboard rebuild could not resolve an absent cleanup location',
+            );
+            return this.complete(this.needsReview('cleanup-record-failed'), built);
+          }
+          continue;
+        }
         return this.complete(
           this.needsReview('delete-failed', {
             error: describeDiscordError(error),
@@ -1315,6 +1422,15 @@ export class DashboardLifecycle {
           }),
           built,
         );
+      }
+      try {
+        this.deps.cleanupStore.resolve(location);
+      } catch (error) {
+        this.deps.logger.error(
+          { error: error instanceof Error ? error.message : 'unknown' },
+          'dashboard rebuild could not resolve a deleted cleanup location',
+        );
+        return this.complete(this.needsReview('cleanup-record-failed'), built);
       }
     }
     this.resolveReviewGate();

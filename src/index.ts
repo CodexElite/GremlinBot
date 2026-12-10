@@ -30,6 +30,7 @@ import { loadTombstoneKeys, TombstoneStore } from './core/tombstones.js';
 import { ConfirmationCodeStore } from './core/confirmation-codes.js';
 import { DashboardDispatcher } from './modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from './modules/dashboard/lifecycle.js';
+import { DashboardCleanupStore } from './modules/dashboard/cleanup-store.js';
 import { PurgeService } from './modules/privacy/purge-service.js';
 import { ManualAnnouncements } from './modules/publications/manual-announcements.js';
 import { AnnouncementDispatcher } from './modules/publications/announcement-dispatcher.js';
@@ -162,6 +163,7 @@ async function main(): Promise<void> {
       keys: loadTombstoneKeys(),
       logger,
     });
+    const dashboardCleanupStore = new DashboardCleanupStore(backupStatusDir(env.DATABASE_PATH));
     if (tombstoneStore.keyState() === 'missing') {
       logger.fatal(
         'DELETION_TOMBSTONE_KEY is not configured; purge and publishing are refused until it is set (see docs/backup-and-restore.md)',
@@ -311,6 +313,7 @@ async function main(): Promise<void> {
       // Slice 5 (P1-24/F-5): the lifecycle re-checks the publish
       // gate immediately before every Discord publish.
       tombstones: tombstoneStore,
+      cleanupStore: dashboardCleanupStore,
       // Step 3: live stream projection when the Twitch runtime is
       // composed and collection is open; null otherwise (late-bound,
       // the runtime is constructed after the dispatcher below).
@@ -330,6 +333,7 @@ async function main(): Promise<void> {
       instances: instancesRepository,
       outbox: outboxRepository,
       dashboardState: dashboardStateRepository,
+      dashboardCleanup: dashboardCleanupStore,
       tombstones: tombstoneStore,
       // Single-use, time-bounded confirmation codes (P1-R24, D-P1-46):
       // the store lives beside the database with the tombstones.

@@ -21,6 +21,10 @@ import type { ScheduleSlotsRepository } from '../../db/repositories/schedule-slo
 import type { ScheduleInstancesRepository } from '../../db/repositories/schedule-instances-repository.js';
 import type { OutboxRepository } from '../../db/repositories/outbox-repository.js';
 import type { DashboardStateRepository } from '../../db/repositories/dashboard-state-repository.js';
+import {
+  type DashboardCleanupLocation,
+  type DashboardCleanupStore,
+} from '../dashboard/cleanup-store.js';
 import { escapeLike, hasExactIdentifierLeaf, scrubIdentifier } from '../../db/json-scrub.js';
 
 /**
@@ -413,6 +417,10 @@ export interface PurgeResult {
   /** Guild purge only: the live dashboard message could not be
    * deleted from Discord and needs manual deletion. */
   dashboardMessageManualDelete?: { channelId: string; messageId: string };
+  /** Tracked dashboard copies still requiring manual deletion. */
+  dashboardCleanupManualDeletes?: DashboardCleanupLocation[];
+  /** The cleanup inventory was unreadable, so completion cannot be claimed. */
+  dashboardCleanupUnavailable?: boolean;
 }
 
 /** One resume/re-application outcome, per tombstone entry. */
@@ -430,6 +438,7 @@ export interface PurgeServiceDeps {
   instances: ScheduleInstancesRepository;
   outbox: OutboxRepository;
   dashboardState: DashboardStateRepository;
+  dashboardCleanup: DashboardCleanupStore;
   tombstones: TombstoneStore;
   /** Single-use, time-bounded confirmation codes (P1-R24, D-P1-46). */
   codes: ConfirmationCodeStore;
@@ -450,7 +459,7 @@ export interface PurgeServiceDeps {
   /** Guild-purge gate (P1-12): read through the settings service, the single read path. */
   isGuildPurgeEnabled: () => boolean;
   /**
-   * Delete the live dashboard message on guild purge. Returns true
+   * Delete a live dashboard message on privacy purge. Returns true
    * when deleted or already gone. Absent when the lifecycle is not
    * wired (tests): the reply then lists manual deletion.
    */
@@ -668,11 +677,11 @@ export class PurgeService {
         'Confirmation does not match this deletion, or it has expired or already been used. Re-run the preview for a fresh code.',
       );
     }
-    return this.deps.runExclusive(() => Promise.resolve(this.executePersonInternal(id, actorId)));
+    return this.deps.runExclusive(() => this.executePersonInternal(id, actorId));
   }
 
   /**
-   * The purge itself (synchronous). Called inside the executor by
+   * The purge itself. Called inside the executor by
    * `executePerson`, and directly by the resume / re-application
    * paths (which already hold the executor or run at startup).
    * Idempotent: a completed entry with a zero verification returns
@@ -682,7 +691,7 @@ export class PurgeService {
    * resolved by verification against any loaded key, never by
    * recomputing under the current key (P1-R20).
    */
-  executePersonInternal(identifier: string, actorId: string): PurgeResult {
+  async executePersonInternal(identifier: string, actorId: string): Promise<PurgeResult> {
     const now = this.deps.clock.now();
     this.assertNoUnverifiableUnfinished();
     const existing = this.resolvePersonEntry(identifier);
@@ -694,7 +703,7 @@ export class PurgeService {
     const entry = existing ?? this.deps.tombstones.getEntry(hash);
     const preCounts = this.verifyPerson(identifier);
     if (entry?.status === 'completed' && this.personTotal(preCounts) === 0) {
-      return {
+      return this.withDashboardCleanup({
         hash,
         completed: true,
         alreadyCompleted: true,
@@ -702,7 +711,7 @@ export class PurgeService {
         remaining: { ...EMPTY_PERSON_COUNTS },
         ageOut,
         dashboardRefreshQueued: false,
-      };
+      });
     }
     // Cross-process exclusion (P1-R23 follow-up, D-P1-56): the
     // purge holds the same lock the backup job holds across its
@@ -747,7 +756,9 @@ export class PurgeService {
           dashboardRefreshQueued: false,
         };
       }
-      return this.executePersonLocked(identifier, actorId, hash, keyVersion, entry, ageOut, now);
+      return await this.withDashboardCleanup(
+        this.executePersonLocked(identifier, actorId, hash, keyVersion, entry, ageOut, now),
+      );
     } finally {
       lock.release();
     }
@@ -974,6 +985,81 @@ export class PurgeService {
       ageOut,
       dashboardRefreshQueued: refreshQueued,
     };
+  }
+
+  private async withDashboardCleanup(result: PurgeResult): Promise<PurgeResult> {
+    let locations: DashboardCleanupLocation[];
+    try {
+      locations = this.deps.dashboardCleanup.list(this.deps.guildId);
+    } catch (error) {
+      this.deps.logger.error(
+        { tombstoneHash: result.hash, error: error instanceof Error ? error.message : 'unknown' },
+        'person purge could not read the dashboard cleanup inventory',
+      );
+      return {
+        ...result,
+        completed: false,
+        alreadyCompleted: false,
+        error: 'dashboard-cleanup-unavailable',
+        dashboardCleanupUnavailable: true,
+      };
+    }
+    const cleanup = await this.cleanupDashboardLocations(locations);
+    if (cleanup.unavailable) {
+      return {
+        ...result,
+        completed: false,
+        alreadyCompleted: false,
+        error: 'dashboard-cleanup-unavailable',
+        dashboardCleanupUnavailable: true,
+        dashboardCleanupManualDeletes: cleanup.unresolved,
+      };
+    }
+    return {
+      ...result,
+      ...(cleanup.unresolved.length === 0
+        ? {}
+        : { dashboardCleanupManualDeletes: cleanup.unresolved }),
+    };
+  }
+
+  private async cleanupDashboardLocations(
+    locations: readonly DashboardCleanupLocation[],
+  ): Promise<{ unresolved: DashboardCleanupLocation[]; unavailable: boolean }> {
+    const unique = [
+      ...new Map(
+        locations.map((location) => [
+          `${location.guildId}:${location.channelId}:${location.messageId}`,
+          location,
+        ]),
+      ).values(),
+    ];
+    try {
+      this.deps.dashboardCleanup.record(unique);
+    } catch (error) {
+      this.deps.logger.error(
+        { error: error instanceof Error ? error.message : 'unknown' },
+        'privacy purge could not durably record dashboard cleanup locations',
+      );
+      return { unresolved: unique, unavailable: true };
+    }
+    const unresolved: DashboardCleanupLocation[] = [];
+    for (const location of unique) {
+      if (!(await this.tryDeleteDashboardMessage(location))) {
+        unresolved.push(location);
+        continue;
+      }
+      try {
+        this.deps.dashboardCleanup.resolve(location);
+      } catch (error) {
+        this.deps.logger.error(
+          { error: error instanceof Error ? error.message : 'unknown' },
+          'privacy purge could not resolve a deleted dashboard cleanup location',
+        );
+        unresolved.push(location);
+      }
+    }
+    return { unresolved, unavailable: false };
   }
 
   /**
@@ -1231,12 +1317,58 @@ export class PurgeService {
       // location and reports it again — the reply must not claim
       // the message is gone when it is not.
       let manualDelete = entry.manualDelete === undefined ? undefined : { ...entry.manualDelete };
+      let locations: DashboardCleanupLocation[];
+      try {
+        locations = this.deps.dashboardCleanup.list(this.deps.guildId);
+      } catch (error) {
+        this.deps.logger.error(
+          { tombstoneHash: hash, error: error instanceof Error ? error.message : 'unknown' },
+          'guild purge could not read the dashboard cleanup inventory',
+        );
+        return {
+          hash,
+          completed: false,
+          alreadyCompleted: false,
+          counts: {},
+          remaining: {},
+          ageOut,
+          error: 'dashboard-cleanup-unavailable',
+          dashboardRefreshQueued: false,
+          dashboardCleanupUnavailable: true,
+          ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
+        };
+      }
       if (manualDelete !== undefined) {
-        const deleted = await this.tryDeleteDashboardMessage(manualDelete);
-        if (deleted) {
-          this.deps.tombstones.updateEntry(hash, { manualDelete: undefined, updatedAt: now });
-          manualDelete = undefined;
-        }
+        locations.push({ guildId: this.deps.guildId, ...manualDelete });
+      }
+      const cleanup = await this.cleanupDashboardLocations(locations);
+      if (cleanup.unavailable) {
+        return {
+          hash,
+          completed: false,
+          alreadyCompleted: false,
+          counts: {},
+          remaining: {},
+          ageOut,
+          error: 'dashboard-cleanup-unavailable',
+          dashboardRefreshQueued: false,
+          dashboardCleanupUnavailable: true,
+          ...(cleanup.unresolved.length === 0
+            ? {}
+            : { dashboardCleanupManualDeletes: cleanup.unresolved }),
+          ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
+        };
+      }
+      const legacyPending =
+        manualDelete !== undefined &&
+        cleanup.unresolved.some(
+          (location) =>
+            location.channelId === manualDelete?.channelId &&
+            location.messageId === manualDelete?.messageId,
+        );
+      if (manualDelete !== undefined && !legacyPending) {
+        this.deps.tombstones.updateEntry(hash, { manualDelete: undefined, updatedAt: now });
+        manualDelete = undefined;
       }
       return {
         hash,
@@ -1246,6 +1378,9 @@ export class PurgeService {
         remaining: {},
         ageOut,
         dashboardRefreshQueued: false,
+        ...(cleanup.unresolved.length === 0
+          ? {}
+          : { dashboardCleanupManualDeletes: cleanup.unresolved }),
         ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
       };
     }
@@ -1373,6 +1508,10 @@ export class PurgeService {
         updatedAt: this.deps.clock.now(),
       });
     };
+    let manualDelete: { channelId: string; messageId: string } | undefined =
+      entry.manualDelete === undefined ? undefined : { ...entry.manualDelete };
+    let manualDeletes: DashboardCleanupLocation[] = [];
+    let cleanupUnavailable = false;
     const failed = (reason: string, remaining: Record<string, number>): PurgeResult => {
       this.deps.tombstones.updateEntry(hash, {
         status: 'failed',
@@ -1393,48 +1532,76 @@ export class PurgeService {
         ageOut,
         error: reason,
         dashboardRefreshQueued: false,
+        ...(manualDeletes.length === 0 ? {} : { dashboardCleanupManualDeletes: manualDeletes }),
+        ...(cleanupUnavailable ? { dashboardCleanupUnavailable: true } : {}),
         ...(manualDelete === undefined ? {} : { dashboardMessageManualDelete: manualDelete }),
       };
     };
 
-    // Step 0 — live dashboard message, best effort, BEFORE the
-    // state row is deleted (the row holds the channel/message IDs).
-    // An outstanding location from an earlier attempt (persisted on
-    // the entry, P1-R22/D-P1-52) is retried first — the state row is
-    // already gone by then, so the entry is the only record of it.
-    let manualDelete: { channelId: string; messageId: string } | undefined =
-      entry.manualDelete === undefined ? undefined : { ...entry.manualDelete };
-    if (manualDelete !== undefined) {
-      const deleted = await this.tryDeleteDashboardMessage(manualDelete);
-      if (deleted) {
-        manualDelete = undefined;
-        this.deps.tombstones.updateEntry(hash, { manualDelete: undefined, updatedAt: now });
-        recordStep('dashboard-message-retry', { deleted: 1, manualDelete: 0 });
-      } else {
-        recordStep('dashboard-message-retry', { deleted: 0, manualDelete: 1 });
-      }
-    } else {
-      const state = this.deps.dashboardState.get(this.deps.guildId);
-      if (state !== undefined && state.channel_id !== null && state.message_id !== null) {
-        const channelId = state.channel_id;
-        const messageId = state.message_id;
-        const deleted = await this.tryDeleteDashboardMessage({ channelId, messageId });
-        if (!deleted) {
-          manualDelete = { channelId, messageId };
-          // Persist the location durably on the entry (P1-R22): the
-          // step-0 comment used to claim this without doing it, and
-          // a crash then lost the location. A resume retries it.
-          this.deps.tombstones.updateEntry(hash, {
-            manualDelete: { ...manualDelete },
-            updatedAt: now,
-          });
-        }
-        recordStep('dashboard-message', {
-          deleted: deleted ? 1 : 0,
-          manualDelete: deleted ? 0 : 1,
-        });
-      }
+    // Step 0 — durably track all dashboard locations BEFORE the
+    // state row is deleted. This includes copies displaced by an
+    // earlier replacement-first rebuild in another channel.
+    let pendingLocations: DashboardCleanupLocation[];
+    try {
+      pendingLocations = this.deps.dashboardCleanup.list(this.deps.guildId);
+    } catch (error) {
+      cleanupUnavailable = true;
+      this.deps.logger.error(
+        { tombstoneHash: hash, error: error instanceof Error ? error.message : 'unknown' },
+        'guild purge could not read the dashboard cleanup inventory',
+      );
+      return failed('dashboard-cleanup-unavailable', this.countGuildRows());
     }
+    const state = this.deps.dashboardState.get(this.deps.guildId);
+    const cleanupTargets = [
+      ...pendingLocations,
+      ...(manualDelete === undefined ? [] : [{ guildId: this.deps.guildId, ...manualDelete }]),
+      ...(state?.channel_id === null ||
+      state?.channel_id === undefined ||
+      state.message_id === null ||
+      state.message_id === undefined
+        ? []
+        : [
+            {
+              guildId: this.deps.guildId,
+              channelId: state.channel_id,
+              messageId: state.message_id,
+            },
+          ]),
+    ];
+    const uniqueTargets = [
+      ...new Map(
+        cleanupTargets.map((location) => [
+          `${location.guildId}:${location.channelId}:${location.messageId}`,
+          location,
+        ]),
+      ).values(),
+    ];
+    const cleanup = await this.cleanupDashboardLocations(uniqueTargets);
+    manualDeletes = cleanup.unresolved;
+    cleanupUnavailable = cleanup.unavailable;
+    if (cleanupUnavailable) {
+      return failed('dashboard-cleanup-unavailable', this.countGuildRows());
+    }
+    const nextManual = manualDeletes[0];
+    if (
+      nextManual === undefined ||
+      manualDelete?.channelId !== nextManual.channelId ||
+      manualDelete?.messageId !== nextManual.messageId
+    ) {
+      manualDelete =
+        nextManual === undefined
+          ? undefined
+          : { channelId: nextManual.channelId, messageId: nextManual.messageId };
+      this.deps.tombstones.updateEntry(hash, {
+        manualDelete,
+        updatedAt: this.deps.clock.now(),
+      });
+    }
+    recordStep('dashboard-messages', {
+      deleted: uniqueTargets.length - manualDeletes.length,
+      manualDelete: manualDeletes.length,
+    });
 
     try {
       const steps: Array<{ name: string; table: string }> = [
@@ -1493,6 +1660,7 @@ export class PurgeService {
       ageOut,
       dashboardRefreshQueued: false,
     };
+    if (manualDeletes.length > 0) result.dashboardCleanupManualDeletes = manualDeletes;
     if (manualDelete !== undefined) result.dashboardMessageManualDelete = manualDelete;
     return result;
   }
@@ -1566,6 +1734,23 @@ export class PurgeService {
         });
         outcome.resumed += 1;
         if (matched === undefined) {
+          let cleanupLocations: DashboardCleanupLocation[];
+          try {
+            cleanupLocations = this.deps.dashboardCleanup.list(this.deps.guildId);
+          } catch {
+            outcome.failed.push({ hash: entry.hash, error: 'dashboard-cleanup-unavailable' });
+            continue;
+          }
+          const cleanup = await this.cleanupDashboardLocations(cleanupLocations);
+          if (cleanup.unavailable || cleanup.unresolved.length > 0) {
+            outcome.failed.push({
+              hash: entry.hash,
+              error: cleanup.unavailable
+                ? 'dashboard-cleanup-unavailable'
+                : 'dashboard-cleanup-unresolved',
+            });
+            continue;
+          }
           // Nothing left to purge: complete the entry. The audit
           // completion entry is deduped by hash, so a purge that
           // crashed after writing it does not write it twice. The
@@ -1589,9 +1774,19 @@ export class PurgeService {
           outcome.completed += 1;
           continue;
         }
-        const result = this.executePersonInternal(matched, 'system');
-        if (result.completed) outcome.completed += 1;
-        else outcome.failed.push({ hash: entry.hash, error: result.error ?? 'PURGE_FAILED' });
+        const result = await this.executePersonInternal(matched, 'system');
+        if (result.completed && result.dashboardCleanupManualDeletes === undefined) {
+          outcome.completed += 1;
+        } else {
+          outcome.failed.push({
+            hash: entry.hash,
+            error:
+              result.error ??
+              (result.dashboardCleanupManualDeletes !== undefined
+                ? 'dashboard-cleanup-unresolved'
+                : 'PURGE_FAILED'),
+          });
+        }
       } catch (error) {
         const reason =
           error instanceof TombstoneKeyError
@@ -1661,9 +1856,19 @@ export class PurgeService {
         // entry when its verification is non-zero.
         if (this.personTotal(this.verifyPerson(matched)) === 0) continue;
         outcome.resumed += 1;
-        const result = this.executePersonInternal(matched, 'system');
-        if (result.completed) outcome.completed += 1;
-        else outcome.failed.push({ hash: entry.hash, error: result.error ?? 'PURGE_FAILED' });
+        const result = await this.executePersonInternal(matched, 'system');
+        if (result.completed && result.dashboardCleanupManualDeletes === undefined) {
+          outcome.completed += 1;
+        } else {
+          outcome.failed.push({
+            hash: entry.hash,
+            error:
+              result.error ??
+              (result.dashboardCleanupManualDeletes !== undefined
+                ? 'dashboard-cleanup-unresolved'
+                : 'PURGE_FAILED'),
+          });
+        }
       } catch (error) {
         const reason =
           error instanceof TombstoneKeyError

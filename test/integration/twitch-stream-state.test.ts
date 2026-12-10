@@ -19,7 +19,13 @@ import { HelixClient, type HelixProvider } from '../../src/twitch/helix.js';
 import { createStreamSession } from '../../src/twitch/stream-session.js';
 import { TwitchStreamState } from '../../src/twitch/stream-state.js';
 import { FakeDashboardGateway } from '../fakes/dashboard-gateway.js';
-import { createTestDb, FIXTURES, makeTestTombstones, testLogger } from '../helpers.js';
+import {
+  createTestDb,
+  FIXTURES,
+  makeTestDashboardCleanup,
+  makeTestTombstones,
+  testLogger,
+} from '../helpers.js';
 
 const epoch = Date.UTC(2026, 11, 7, 17);
 const broadcaster = '170001';
@@ -613,6 +619,7 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
   const fake = new FakeDashboardGateway('999999999999999999');
   fake.discordShapedResponses = true;
   const ds = new DashboardStateRepository(f.db);
+  const cleanupStore = makeTestDashboardCleanup(makeTestTombstones().dir);
   const lifecycle = new DashboardLifecycle({
     gateway: fake,
     dashboardState: ds,
@@ -626,6 +633,7 @@ it('crosses the real simulated transport barrier and edits the same dashboard wi
     guildId: FIXTURES.guildId,
     outbox: f.outbox,
     tombstones,
+    cleanupStore,
   });
   const dispatcher = new DashboardDispatcher({
     lifecycle,

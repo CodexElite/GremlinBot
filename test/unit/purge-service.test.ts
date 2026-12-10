@@ -2,7 +2,13 @@ import { existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'nod
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
+import {
+  createTestDb,
+  makeTestDashboardCleanup,
+  makeTestTombstones,
+  testLogger,
+  FIXTURES,
+} from '../helpers.js';
 import { holdLockFromChild, releaseLockChild, waitUntilLockHeld } from '../helpers.js';
 import { BACKUP_PURGE_LOCK_FILENAME, FileLock } from '../../src/core/file-lock.js';
 import { AuditRepository } from '../../src/db/repositories/audit-repository.js';
@@ -49,6 +55,7 @@ function buildPurgeHarness(
     guildPurgeEnabled?: boolean;
     runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
     backupDir?: (dataDir: string) => string;
+    deleteDashboardMessage?: (channelId: string, messageId: string) => Promise<boolean>;
   } = {},
 ) {
   const db = createTestDb();
@@ -59,6 +66,7 @@ function buildPurgeHarness(
   const outbox = new OutboxRepository(db);
   const dashboardState = new DashboardStateRepository(db);
   const { store: tombstones, dir } = makeTestTombstones();
+  const dashboardCleanup = makeTestDashboardCleanup(dir);
   const purge = new PurgeService({
     db,
     audit,
@@ -66,6 +74,7 @@ function buildPurgeHarness(
     instances,
     outbox,
     dashboardState,
+    dashboardCleanup,
     tombstones,
     slots: new ScheduleSlotsRepository(db),
     codes: new ConfirmationCodeStore({ dir }),
@@ -75,6 +84,9 @@ function buildPurgeHarness(
     guildId: GUILD_ID,
     runExclusive: opts.runExclusive ?? ((fn) => fn()),
     isGuildPurgeEnabled: () => settings.get('guild_purge_enabled') === 'true',
+    ...(opts.deleteDashboardMessage === undefined
+      ? {}
+      : { deleteDashboardMessage: opts.deleteDashboardMessage }),
   } satisfies PurgeServiceDeps);
   if (opts.guildPurgeEnabled === true) {
     settings.set('guild_purge_enabled', 'true', OWNER);
@@ -87,6 +99,7 @@ function buildPurgeHarness(
     instances,
     outbox,
     dashboardState,
+    dashboardCleanup,
     tombstones,
     dir,
     purge,
@@ -211,6 +224,7 @@ function buildGuildHarness(): Harness & {
     guildId: GUILD_ID,
     outbox: h.outbox,
     tombstones: h.tombstones,
+    cleanupStore: h.dashboardCleanup,
   });
   // Re-wire the purge service with the live-message delete.
   const purgeWithDelete = new PurgeService({
@@ -220,6 +234,7 @@ function buildGuildHarness(): Harness & {
     instances: h.instances,
     outbox: h.outbox,
     dashboardState: h.dashboardState,
+    dashboardCleanup: h.dashboardCleanup,
     tombstones: h.tombstones,
     slots: new ScheduleSlotsRepository(h.db),
     codes: new ConfirmationCodeStore({ dir: h.dir }),
@@ -372,6 +387,33 @@ describe('person purge — the R2-006 deletion drill', () => {
     expect(result.completed).toBe(true);
     expect(h.tombstones.getEntry(preview.hash)?.status).toBe('completed');
   });
+
+  it('person purge reports and retries unresolved superseded dashboard messages', async () => {
+    let deletionAllowed = false;
+    const h = buildPurgeHarness({
+      deleteDashboardMessage: async () => deletionAllowed,
+    });
+    seedPersonData(h);
+    const location = {
+      guildId: GUILD_ID,
+      channelId: '777777777777777777',
+      messageId: '888888888888888888',
+    };
+    h.dashboardCleanup.record([location]);
+
+    const preview = h.purge.previewPerson(TARGET);
+    const result = await h.purge.executePerson(TARGET, preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    expect(result.dashboardCleanupManualDeletes).toEqual([location]);
+    expect(h.dashboardCleanup.list(GUILD_ID)).toEqual([location]);
+
+    deletionAllowed = true;
+    const retry = h.purge.previewPerson(TARGET);
+    const retried = await h.purge.executePerson(TARGET, retry.confirmCode, OWNER.id);
+    expect(retried.completed).toBe(true);
+    expect(retried.dashboardCleanupManualDeletes).toBeUndefined();
+    expect(h.dashboardCleanup.list(GUILD_ID)).toEqual([]);
+  });
 });
 
 describe('interrupted-purge recovery (P1-33/34)', () => {
@@ -406,6 +448,7 @@ describe('interrupted-purge recovery (P1-33/34)', () => {
       instances: h.instances,
       outbox: h.outbox,
       dashboardState: h.dashboardState,
+      dashboardCleanup: h.dashboardCleanup,
       tombstones: store2,
       slots: new ScheduleSlotsRepository(h.db),
       codes: new ConfirmationCodeStore({ dir: h.dir }),
@@ -543,6 +586,45 @@ describe('guild purge (P1-12, P1-27)', () => {
     });
   });
 
+  it('guild purge deletes or reports every superseded dashboard location', async () => {
+    const oldMessageId = '888888888888888888';
+    const oldLocation = {
+      guildId: GUILD_ID,
+      channelId: '777777777777777777',
+      messageId: oldMessageId,
+    };
+    let allowOldDelete = false;
+    const gateway = new FakeDashboardGateway(BOT_ID);
+    const h = buildPurgeHarness({
+      guildPurgeEnabled: true,
+      deleteDashboardMessage: async (channelId, messageId) => {
+        if (messageId === oldMessageId) return allowOldDelete;
+        try {
+          await gateway.deleteMessage(channelId, messageId);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
+    seedGuildData(h, gateway);
+    h.dashboardCleanup.record([oldLocation]);
+
+    const preview = h.purge.previewGuild();
+    const result = await h.purge.executeGuild(preview.confirmCode, OWNER.id);
+    expect(result.completed).toBe(true);
+    expect(result.dashboardCleanupManualDeletes).toEqual([oldLocation]);
+    expect(h.dashboardCleanup.list(GUILD_ID)).toEqual([oldLocation]);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(0);
+
+    allowOldDelete = true;
+    const retry = h.purge.previewGuild();
+    const retried = await h.purge.executeGuild(retry.confirmCode, OWNER.id);
+    expect(retried.completed).toBe(true);
+    expect(retried.dashboardCleanupManualDeletes).toBeUndefined();
+    expect(h.dashboardCleanup.list(GUILD_ID)).toEqual([]);
+  });
+
   it('refuses while guild_purge_enabled is off', async () => {
     const h = buildPurgeHarness();
     const preview = h.purge.previewGuild();
@@ -617,6 +699,7 @@ function buildServiceWithKeys(
     instances: h.instances,
     outbox: h.outbox,
     dashboardState: h.dashboardState,
+    dashboardCleanup: h.dashboardCleanup,
     tombstones: store,
     slots: new ScheduleSlotsRepository(h.db),
     codes: new ConfirmationCodeStore({ dir: h.dir }),
@@ -762,7 +845,9 @@ describe('key rotation and loss (P1-R20, D-P1-47)', () => {
     expect(acknowledged.getEntry(hash)?.status).toBe('in-progress');
     // A purge attempt fails closed too: the unverifiable unfinished
     // entry blocks any new purge for the identifier.
-    expect(() => purge2.executePersonInternal(TARGET, OWNER.id)).toThrow(TombstoneKeyError);
+    await expect(purge2.executePersonInternal(TARGET, OWNER.id)).rejects.toBeInstanceOf(
+      TombstoneKeyError,
+    );
   });
 });
 
@@ -1114,6 +1199,7 @@ describe('backup/purge exclusion lock (P1-R23 follow-up, D-P1-56)', () => {
       instances: h.instances,
       outbox: h.outbox,
       dashboardState: h.dashboardState,
+      dashboardCleanup: h.dashboardCleanup,
       tombstones: h.tombstones,
       slots: new ScheduleSlotsRepository(h.db),
       codes: new ConfirmationCodeStore({ dir: h.dir }),

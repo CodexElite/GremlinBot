@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
+import {
+  createTestDb,
+  makeTestDashboardCleanup,
+  makeTestTombstones,
+  testLogger,
+  FIXTURES,
+} from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { LockLostError, NotAuthorizedError } from '../../src/core/errors.js';
 import { SettingsService } from '../../src/config/settings-service.js';
@@ -43,7 +49,8 @@ function buildHarness(opts: { channelConfigured?: boolean; twitchProjection?: bo
   const dashboardState = new DashboardStateRepository(db);
   const outbox = new OutboxRepository(db);
   // Slice 5: one keyed tombstone store for the lifecycle.
-  const { store: tombstones } = makeTestTombstones();
+  const { store: tombstones, dir } = makeTestTombstones();
+  const cleanupStore = makeTestDashboardCleanup(dir);
   const schedule = new ScheduleService(db, {
     slots: new ScheduleSlotsRepository(db),
     instances: new ScheduleInstancesRepository(db),
@@ -55,7 +62,7 @@ function buildHarness(opts: { channelConfigured?: boolean; twitchProjection?: bo
     logger: testLogger,
     guildId: GUILD_ID,
   });
-  const lifecycle = new DashboardLifecycle({
+  const lifecycleDeps = {
     dashboardState,
     audit,
     settings,
@@ -71,7 +78,9 @@ function buildHarness(opts: { channelConfigured?: boolean; twitchProjection?: bo
     // by default — gate-closed behaviour is covered by the Slice 5
     // lifecycle tests at the end of this file.
     tombstones,
-  });
+    cleanupStore,
+  };
+  const lifecycle = new DashboardLifecycle(lifecycleDeps);
   const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
   const member = { id: FIXTURES.memberId, tier: 'member' as const };
   if (opts.channelConfigured !== false) {
@@ -91,6 +100,9 @@ function buildHarness(opts: { channelConfigured?: boolean; twitchProjection?: bo
     member,
     outbox,
     tombstones,
+    cleanupStore,
+    createLifecycle: () =>
+      new DashboardLifecycle({ ...lifecycleDeps, cleanupStore: makeTestDashboardCleanup(dir) }),
   };
 }
 
@@ -350,12 +362,14 @@ describe('dashboard lifecycle — channel change (P1-22)', () => {
 });
 
 describe('dashboard lifecycle — rebuild (P1-32)', () => {
+  const staleMessageId = '666666666666666666';
+
   it('posts and persists a replacement before deleting old dashboard messages', async () => {
     const { lifecycle, gateway, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
       CHANNEL_ID,
-      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+      dashboardMessageShape(staleMessageId, CHANNEL_ID, BOT_ID, {
         timestamp: '2026-12-01T19:00:00.000Z',
       }),
     );
@@ -371,7 +385,7 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(result.outcome).toBe('delivered');
     expect(result.action).toBe('created');
     expect(result.messageId).not.toBe('1000');
-    expect(result.messageId).not.toBe('seed-stale');
+    expect(result.messageId).not.toBe(staleMessageId);
     const sendIndices = gateway.calls
       .map((call, index) => ({ call, index }))
       .filter(({ call }) => call.op === 'send' && call.channelId === CHANNEL_ID)
@@ -388,11 +402,11 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
   });
 
   it('a cleanup failure parks needs_review while the confirmed replacement stays active', async () => {
-    const { lifecycle, gateway, owner, dashboardState } = buildHarness();
+    const { lifecycle, gateway, owner, dashboardState, cleanupStore } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
       CHANNEL_ID,
-      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+      dashboardMessageShape(staleMessageId, CHANNEL_ID, BOT_ID, {
         timestamp: '2026-12-01T19:00:00.000Z',
       }),
     );
@@ -404,6 +418,39 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(gateway.callsOf('send')).toHaveLength(2);
     expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(3);
     expect(dashboardState.get(GUILD_ID)?.message_id).toBe('1001');
+    expect(
+      cleanupStore.list(GUILD_ID).map(({ channelId, messageId }) => ({ channelId, messageId })),
+    ).toEqual([
+      { channelId: CHANNEL_ID, messageId: '1000' },
+      { channelId: CHANNEL_ID, messageId: staleMessageId },
+    ]);
+  });
+
+  it('a rebuild retry cleans a superseded dashboard in its previous channel', async () => {
+    const { lifecycle, gateway, owner, dashboardState, createLifecycle, cleanupStore } =
+      buildHarness();
+    const previousMessageId = '888888888888888888';
+    gateway.seed(
+      OTHER_CHANNEL_ID,
+      dashboardMessageShape(previousMessageId, OTHER_CHANNEL_ID, BOT_ID),
+    );
+    dashboardState.upsert(GUILD_ID, {
+      channelId: OTHER_CHANNEL_ID,
+      messageId: previousMessageId,
+      lastPayloadHash: 'x'.repeat(64),
+      lastRenderedAt: NOW,
+    });
+    gateway.failNext('delete', new Error('network down'));
+
+    const first = await lifecycle.rebuild(owner);
+    expect(first).toEqual({ outcome: 'needs-review', reason: 'delete-failed' });
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(1);
+
+    const restartedLifecycle = createLifecycle();
+    const retry = await restartedLifecycle.rebuild(owner);
+    expect(retry.outcome).toBe('delivered');
+    expect(gateway.messagesIn(OTHER_CHANNEL_ID)).toHaveLength(0);
+    expect(cleanupStore.list(GUILD_ID)).toEqual([]);
   });
 
   it('a failed replacement create preserves every existing dashboard message', async () => {
@@ -411,7 +458,7 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     await lifecycle.ensureDashboard();
     gateway.seed(
       CHANNEL_ID,
-      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+      dashboardMessageShape(staleMessageId, CHANNEL_ID, BOT_ID, {
         timestamp: '2026-12-01T19:00:00.000Z',
       }),
     );
@@ -421,7 +468,7 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(gateway.callsOf('delete')).toHaveLength(0);
     expect(gateway.messagesIn(CHANNEL_ID).map((message) => message.id)).toEqual([
       '1000',
-      'seed-stale',
+      staleMessageId,
     ]);
     expect(dashboardState.get(GUILD_ID)?.message_id).toBe('1000');
   });
@@ -667,11 +714,12 @@ describe('dashboard lifecycle — Issue #9 follow-up (durable recovery intent)',
   });
 
   it('a rebuild partial-deletion failure leaves a barrier; adopt does not clear it, admin rebuild does', async () => {
+    const staleMessageId = '666666666666666666';
     const { lifecycle, gateway, outbox, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
       CHANNEL_ID,
-      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+      dashboardMessageShape(staleMessageId, CHANNEL_ID, BOT_ID, {
         timestamp: '2026-12-01T19:00:00.000Z',
       }),
     );
@@ -690,7 +738,11 @@ describe('dashboard lifecycle — Issue #9 follow-up (durable recovery intent)',
     await gateway.deleteMessage(CHANNEL_ID, '1001');
     await gateway.deleteMessage(CHANNEL_ID, '1000');
     const adopted = await lifecycle.ensureDashboard();
-    expect(adopted).toEqual({ outcome: 'delivered', action: 'adopted', messageId: 'seed-stale' });
+    expect(adopted).toEqual({
+      outcome: 'delivered',
+      action: 'adopted',
+      messageId: staleMessageId,
+    });
     expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
       'rebuild-delete-in-progress',
     ]);
@@ -938,7 +990,8 @@ describe('dashboard lifecycle — tombstone publish gate (Slice 5, P1-24/F-5)', 
   });
 
   it('refuses to publish when the tombstone key is missing', async () => {
-    const { db, settings, schedule, gateway, lock, dashboardState, outbox } = buildHarness();
+    const { db, settings, schedule, gateway, lock, dashboardState, outbox, cleanupStore } =
+      buildHarness();
     const noKey = new TombstoneStore({
       dir: makeTestTombstones().dir,
       keys: { current: undefined, retired: [], lostAcknowledged: false },
@@ -957,6 +1010,7 @@ describe('dashboard lifecycle — tombstone publish gate (Slice 5, P1-24/F-5)', 
       guildId: GUILD_ID,
       outbox,
       tombstones: noKey,
+      cleanupStore,
     });
     const result = await keyless.ensureDashboard();
     expect(result).toEqual({ outcome: 'needs-review', reason: 'tombstone-gate' });
