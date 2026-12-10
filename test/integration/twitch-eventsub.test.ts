@@ -2,10 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   EventSubClient,
   EventSubRateLimited,
-  type SimulatedEventSubProvider,
+  type EventSubProvider,
 } from '../../src/twitch/eventsub.js';
 
-type Handlers = Parameters<SimulatedEventSubProvider['open']>[1];
+type Handlers = Parameters<EventSubProvider['open']>[1];
 const token = 'x'.repeat(59);
 const directed = 'wss://eventsub.wss.twitch.tv/ws?reconnect=fixture';
 function message(type: string, id: string, session?: object) {
@@ -32,7 +32,6 @@ function fixture(onActivePoll?: (signal: AbortSignal) => Promise<void>) {
   const sockets = new Map<string, { handlers: Handlers; close: ReturnType<typeof vi.fn> }>();
   let count = 0;
   const provider = {
-    simulated: true as const,
     open: vi.fn((url: string, handlers: Handlers) => {
       const socket = { handlers, close: vi.fn() };
       sockets.set(`socket-${++count}`, socket);
@@ -40,7 +39,7 @@ function fixture(onActivePoll?: (signal: AbortSignal) => Promise<void>) {
         throw new Error('Unexpected socket URL');
       return socket;
     }),
-    subscribe: vi.fn<SimulatedEventSubProvider['subscribe']>().mockResolvedValue(undefined),
+    subscribe: vi.fn<EventSubProvider['subscribe']>().mockResolvedValue(undefined),
   };
   const access = vi
     .fn<(reason: 'reconnect' | 'periodic', signal: AbortSignal) => Promise<string | undefined>>()

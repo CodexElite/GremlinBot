@@ -25,6 +25,9 @@ const OPTIONAL_EMPTY_AS_UNSET = [
   'TWITCH_CLIENT_ID',
   'TWITCH_CLIENT_SECRET',
   'TWITCH_BROADCASTER_ID',
+  'TWITCH_RUNTIME_ENABLED',
+  'TWITCH_COLLECTION_ENABLED',
+  'TWITCH_GUARD_DIR',
   'TOKEN_ENCRYPTION_KEY',
   'DELETION_TOMBSTONE_KEY',
   'DELETION_TOMBSTONE_RETIRED_KEYS',
@@ -52,6 +55,18 @@ const EnvSchema = z.object({
   TWITCH_CLIENT_ID: z.string().min(1).optional(),
   TWITCH_CLIENT_SECRET: z.string().min(1).optional(),
   TWITCH_BROADCASTER_ID: z.string().regex(/^\d+$/).optional(),
+  /**
+   * Step 3 gates (Issue #41). Strict default-false flags parsed by the
+   * Twitch runtime, not here: absent, empty or malformed means disabled
+   * and must never crash Discord-only operation or be guessed as true.
+   * TWITCH_RUNTIME_ENABLED composes the runtime; TWITCH_COLLECTION_ENABLED
+   * separately permits subscription/socket/reconciliation work. Both are
+   * independent of announcement_collection_enabled.
+   */
+  TWITCH_RUNTIME_ENABLED: z.string().optional(),
+  TWITCH_COLLECTION_ENABLED: z.string().optional(),
+  /** Credential guard/sentinel directory; defaults beside the database. */
+  TWITCH_GUARD_DIR: z.string().min(1).optional(),
   TOKEN_ENCRYPTION_KEY: z
     .string()
     .min(32, 'TOKEN_ENCRYPTION_KEY must be at least 32 characters')

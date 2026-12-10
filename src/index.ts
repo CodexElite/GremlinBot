@@ -36,6 +36,7 @@ import { AnnouncementDispatcher } from './modules/publications/announcement-disp
 import { AnnouncementPoller } from './modules/publications/announcement-poller.js';
 import { pruneRetention } from './modules/privacy/retention.js';
 import { ScheduleService } from './modules/schedule/schedule-service.js';
+import { createTwitchRuntime, type TwitchRuntime } from './twitch/runtime.js';
 
 /**
  * Entry point (Phase 1, Slice 3: schedule domain + dashboard
@@ -72,6 +73,7 @@ async function main(): Promise<void> {
   let health: HealthSignalWriter | undefined;
   let client: ReturnType<typeof createDiscordClient> | undefined;
   let dispatcher: DashboardDispatcher | undefined;
+  let twitchRuntime: TwitchRuntime | undefined;
   let discordConnected = false;
 
   const writeHealth = (fatal = false): void => {
@@ -83,7 +85,12 @@ async function main(): Promise<void> {
       lockOwned: shuttingDown ? false : instanceLock.isOwner,
       lockEpoch: instanceLock.ownershipEpoch ?? null,
       discordConnected: shuttingDown ? false : discordConnected,
-      eventSub: 'not_implemented',
+      eventSub:
+        twitchRuntime === undefined
+          ? 'not_implemented'
+          : twitchRuntime.status().eventSub === 'active'
+            ? 'connected'
+            : 'disconnected',
       fatal: fatal || shuttingDown,
     });
   };
@@ -93,6 +100,9 @@ async function main(): Promise<void> {
     markLost: (reason) => instanceLock?.markLost(reason),
     writeFatalHealth: () => writeHealth(true),
     steps: [
+      // Twitch first: close the EventSub socket and drain transport
+      // work before the dispatcher executor and locks go away.
+      { name: 'twitch-runtime', run: () => twitchRuntime?.stop() },
       { name: 'dashboard-dispatcher', run: () => dispatcher?.stop() },
       { name: 'scheduler', run: () => scheduler?.stop() },
       { name: 'discord-client', run: () => client?.destroy() },
@@ -201,6 +211,14 @@ async function main(): Promise<void> {
       lastDashboardUpdate:
         dashboardStateRepository.get(env.DISCORD_GUILD_ID)?.last_rendered_at ?? null,
       lastEventReceived: null,
+      ...(twitchRuntime === undefined
+        ? {}
+        : {
+            twitch: {
+              auth: twitchRuntime.status().auth,
+              eventSub: twitchRuntime.status().eventSub,
+            },
+          }),
       // P0-R23: the backup job's durable outcome, read fresh on each
       // /status call from the status file beside the database on the
       // data volume — not from the backup directory, so a failed
@@ -293,6 +311,10 @@ async function main(): Promise<void> {
       // Slice 5 (P1-24/F-5): the lifecycle re-checks the publish
       // gate immediately before every Discord publish.
       tombstones: tombstoneStore,
+      // Step 3: live stream projection when the Twitch runtime is
+      // composed and collection is open; null otherwise (late-bound,
+      // the runtime is constructed after the dispatcher below).
+      live: () => twitchRuntime?.readLive() ?? null,
     });
     // Slice 5: the purge service. It serializes through the
     // dispatcher's executor (no dispatch in flight during a purge)
@@ -386,6 +408,27 @@ async function main(): Promise<void> {
         logger.error('announcement dispatcher lost ownership; shutting down');
         void shutdownManager.shutdown('lock-lost', true);
       },
+    });
+    // Step 3 (Issue #41): Twitch runtime composition. Both env gates
+    // are strict default-false; with either closed this is inert or
+    // absent and startup is exactly the pre-Step-3 behavior. Auth
+    // credential work serializes through the shared executor once per
+    // unit; the scheduler tick below stays outside it (see runtime.ts).
+    twitchRuntime = createTwitchRuntime({
+      env,
+      db,
+      settings: settingsService,
+      outbox: outboxRepository,
+      tombstones: tombstoneStore,
+      clock: systemClock,
+      guildId: env.DISCORD_GUILD_ID,
+      guardDir: backupStatusDir(env.DATABASE_PATH),
+      runExclusive: dispatcher.runExclusive.bind(dispatcher),
+      permitted: () => instanceLock?.isOwner === true && !shutdownManager.isShuttingDown,
+      // Shutdown bans new Twitch work/delivery, but an owned rotation
+      // may commit while ownership is still held (drained in stop()).
+      commitPermitted: () => instanceLock?.isOwner === true,
+      log: (message) => logger.warn(message),
     });
     // Slice 4: attach the admin command context to the client options
     // now that the schedule service and dispatcher exist (see the
@@ -514,6 +557,14 @@ async function main(): Promise<void> {
     // with the gate unset (or disabled while queued) this sends
     // nothing — safe disabled startup. Ownership loss is terminal,
     // like the dashboard path.
+    // Step 3: Twitch session tick every 2 s. Deadline evaluation runs
+    // on every tick; background work coalesces inside the client.
+    // Inert unless both Twitch gates are open.
+    scheduler.register({
+      name: 'twitch-session',
+      intervalMs: 2_000,
+      run: () => twitchRuntime?.tick(),
+    });
     scheduler.register({
       name: 'announcement-dispatch',
       intervalMs: 2_000,
@@ -563,6 +614,9 @@ async function main(): Promise<void> {
     // through its shared serialized boundary, never outside it.
     dispatcher.markReady();
     dispatcher.start();
+    // Step 3: collection work starts only after login and dispatcher
+    // readiness, and only when the collection gate is open.
+    twitchRuntime?.start();
     // Slice 3 (P1-18): reattach to the stored dashboard message on
     // startup — never re-post. Non-fatal: a failure here is logged and
     // the poll loop retries on the next cycle.

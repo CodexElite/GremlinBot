@@ -5,11 +5,7 @@ import { get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  RefreshNotConsumed,
-  TwitchAuth,
-  type SimulatedOAuthProvider,
-} from '../../src/twitch/auth.js';
+import { RefreshNotConsumed, TwitchAuth, type OAuthProvider } from '../../src/twitch/auth.js';
 import {
   CredentialGuard,
   durableGuardFiles,
@@ -20,6 +16,7 @@ import {
   listenForOAuth,
   TWITCH_REDIRECT,
 } from '../../src/twitch/oauth-loopback.js';
+import { HelixClient, HelixUnauthorizedError } from '../../src/twitch/helix.js';
 import { TokenCipher, TwitchTokenStore } from '../../src/twitch/token-store.js';
 import { applyRestoreGate } from '../../src/core/restore-gate.js';
 import { createTestDb } from '../helpers.js';
@@ -60,12 +57,11 @@ function fixture(files?: GuardFiles) {
     throw new Error('Unexpected simulated provider call');
   };
   const provider = {
-    simulated: true as const,
-    exchange: vi.fn<SimulatedOAuthProvider['exchange']>(unexpected),
-    validate: vi.fn<SimulatedOAuthProvider['validate']>(unexpected),
-    refresh: vi.fn<SimulatedOAuthProvider['refresh']>(unexpected),
-    revoke: vi.fn<SimulatedOAuthProvider['revoke']>(unexpected),
-    subscriptionsCleared: vi.fn<SimulatedOAuthProvider['subscriptionsCleared']>(unexpected),
+    exchange: vi.fn<OAuthProvider['exchange']>(unexpected),
+    validate: vi.fn<OAuthProvider['validate']>(unexpected),
+    refresh: vi.fn<OAuthProvider['refresh']>(unexpected),
+    revoke: vi.fn<OAuthProvider['revoke']>(unexpected),
+    subscriptionsCleared: vi.fn<OAuthProvider['subscriptionsCleared']>(unexpected),
   };
   let queue: Promise<unknown> = Promise.resolve();
   const permitsTwitch = vi.fn(() => true);
@@ -736,6 +732,110 @@ describe('QA-24-07 through QA-24-09', () => {
     validation.release();
     expect(await pending).toBe(fixturePair.accessToken);
     expect(f.provider.refresh).not.toHaveBeenCalled();
+  });
+
+  it('completes rotation when a notification supersedes the poll that triggered refresh', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    // Background poll: Helix rejects the current token with 401, which
+    // starts a credential rotation that stays in flight until released.
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => (releaseRefresh = resolve));
+    let refreshSignal: AbortSignal | undefined;
+    f.provider.refresh.mockImplementation(async (_token, signal) => {
+      refreshSignal = signal;
+      await refreshGate;
+      return rotated;
+    });
+    f.provider.validate.mockResolvedValue(validatedIdentity);
+    const helixCalls: string[] = [];
+    const helix = new HelixClient(
+      identity.broadcasterId,
+      {
+        getStreams: async (_broadcaster, token) => {
+          helixCalls.push(token);
+          throw new HelixUnauthorizedError();
+        },
+        getVideos: async () => ({ data: [] }),
+      },
+      (signal) => f.auth.access('periodic', signal),
+      () => true,
+      (signal) => f.auth.access('unauthorized', signal),
+    );
+    const poll = new AbortController();
+    const observation = helix.getStreams(poll.signal);
+    await vi.waitFor(() => expect(f.provider.refresh).toHaveBeenCalledOnce());
+    expect(f.guard.inspect()).toMatchObject({ state: 'refreshing', generation });
+
+    // A notification supersedes the background poll mid-rotation. The
+    // canceled observation exits without credentials or a Helix retry,
+    // and must not abort the already-started rotation.
+    poll.abort();
+    await expect(observation).rejects.toThrow();
+    expect(refreshSignal!.aborted).toBe(false);
+    expect(helixCalls).toEqual([fixturePair.accessToken]);
+
+    // Rotation completes safely: replacement persisted, guard active,
+    // and subsequent authorized access uses the replacement token.
+    releaseRefresh();
+    await vi.waitFor(() =>
+      expect(f.guard.inspect()).toMatchObject({ state: 'active', generation }),
+    );
+    expect(f.store.load(generation)).toMatchObject({ accessToken: rotated.accessToken });
+    expect(await f.auth.access('periodic')).toBe(rotated.accessToken);
+    expect(f.provider.refresh).toHaveBeenCalledOnce();
+  });
+
+  it('delayed 401 for a replaced token returns the replacement without rotating again', async () => {
+    const f = fixture();
+    f.grant();
+    f.provider.refresh.mockResolvedValue(rotated);
+    f.provider.validate.mockResolvedValue(validatedIdentity);
+    // First 401 rotates fixturePair -> rotated.
+    expect(await f.auth.access('unauthorized', undefined, fixturePair.accessToken)).toBe(
+      rotated.accessToken,
+    );
+    expect(f.provider.refresh).toHaveBeenCalledOnce();
+    // A delayed 401 naming the old token must not rotate the replacement.
+    expect(await f.auth.access('unauthorized', undefined, fixturePair.accessToken)).toBe(
+      rotated.accessToken,
+    );
+    expect(f.provider.refresh).toHaveBeenCalledOnce();
+  });
+
+  it('shutdown drain commits an owned rotation without delivering credentials', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    let shuttingDown = false;
+    const auth = new TwitchAuth({
+      clock: f.clock,
+      guard: f.guard,
+      identity,
+      provider: f.provider,
+      store: f.store,
+      permitsTwitch: () => !shuttingDown,
+      permitsRotationCommit: () => true,
+      exclusive: (work) => work(),
+    });
+    let releaseRefresh!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseRefresh = resolve));
+    f.provider.refresh.mockImplementation(async () => {
+      await gate;
+      return rotated;
+    });
+    f.provider.validate.mockResolvedValue(validatedIdentity);
+    const request = auth.access('unauthorized', undefined, fixturePair.accessToken);
+    await vi.waitFor(() => expect(f.provider.refresh).toHaveBeenCalledOnce());
+    expect(f.guard.inspect()).toMatchObject({ state: 'refreshing', generation });
+    // Orderly shutdown begins mid-rotation: new work/delivery banned,
+    // but the owned rotation may commit and drain() awaits it.
+    shuttingDown = true;
+    const drained = auth.drain();
+    releaseRefresh();
+    await drained;
+    expect(await request).toBeUndefined();
+    expect(f.guard.inspect()).toMatchObject({ state: 'active', generation });
+    expect(f.store.load(generation)).toMatchObject({ accessToken: rotated.accessToken });
   });
 
   it('keeps the local pair deleted and the same block after failed subscription cleanup', async () => {

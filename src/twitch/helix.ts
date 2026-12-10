@@ -1,6 +1,24 @@
 import { z } from 'zod';
+import type { Clock } from '../core/clock.js';
 import { runTwitchOperation } from './operation.js';
 
+/** Bounded rate-limit horizon: never trust a reset further than this. */
+export const MAX_HELIX_RATE_LIMIT_MS = 15 * 60_000;
+
+/** Provider rate limit with a bounded retry horizon (epoch ms). */
+export class HelixRateLimitedError extends Error {
+  constructor(readonly retryAt: number) {
+    super('Helix rate-limited');
+    this.name = 'HelixRateLimitedError';
+  }
+}
+
+export class HelixUnauthorizedError extends Error {
+  constructor() {
+    super('Helix authorization rejected');
+    this.name = 'HelixUnauthorizedError';
+  }
+}
 const instant = z.iso.datetime().transform((value) => Date.parse(value));
 const streamSchema = z.object({
   id: z.string().min(1).max(128),
@@ -37,9 +55,8 @@ export interface HelixArchive {
   title: string;
 }
 
-/** Simulated Helix response boundary. Slice 2 installs no live HTTP adapter. */
-export interface SimulatedHelixProvider {
-  readonly simulated: true;
+/** Helix response transport port. Production adapter: helix-adapter.ts. */
+export interface HelixProvider {
   getStreams(broadcasterId: string, token: string, signal: AbortSignal): Promise<unknown>;
   getVideos(broadcasterId: string, token: string, signal: AbortSignal): Promise<unknown>;
 }
@@ -56,27 +73,81 @@ function durationMs(value: string): number | undefined {
 export class HelixClient {
   constructor(
     readonly broadcasterId: string,
-    private readonly provider: SimulatedHelixProvider,
+    private readonly provider: HelixProvider,
     private readonly access: (signal: AbortSignal) => Promise<string | undefined>,
     private readonly permitted: () => boolean,
-  ) {
-    if (provider.simulated !== true) throw new Error('Only simulated Helix is enabled');
-  }
+    private readonly refreshAccess?: (
+      signal: AbortSignal,
+      rejectedToken: string,
+    ) => Promise<string | undefined>,
+    private readonly clock?: Clock,
+  ) {}
 
+  private rateLimitedUntil = 0;
   private read(kind: 'getStreams' | 'getVideos', cancel: AbortSignal): Promise<unknown> {
+    // A known rate-limit horizon suppresses further provider reads
+    // (including per-tick Get Streams retries) until it passes.
+    if (this.clock !== undefined && this.clock.now() < this.rateLimitedUntil)
+      return Promise.reject(new HelixRateLimitedError(this.rateLimitedUntil));
     return runTwitchOperation(
       async (signal) => {
-        if (!this.permitted()) throw new Error('Helix observation blocked');
-        const token = await this.access(signal);
-        if (token === undefined || signal.aborted || !this.permitted())
+        if (!this.permitted()) {
           throw new Error('Helix observation blocked');
-        const result = await this.provider[kind](this.broadcasterId, token, signal);
-        if (signal.aborted || !this.permitted()) throw new Error('Helix observation invalidated');
+        }
+
+        const token = await this.access(signal);
+
+        if (token === undefined || signal.aborted || !this.permitted()) {
+          throw new Error('Helix observation blocked');
+        }
+
+        let result: unknown;
+
+        try {
+          result = await this.callProvider(kind, token, signal);
+        } catch (error) {
+          if (
+            !(error instanceof HelixUnauthorizedError) ||
+            this.refreshAccess === undefined ||
+            signal.aborted ||
+            !this.permitted()
+          ) {
+            throw error;
+          }
+
+          const refreshedToken = await this.refreshAccess(signal, token);
+
+          if (refreshedToken === undefined || signal.aborted || !this.permitted()) {
+            throw new Error('Helix refresh recovery blocked');
+          }
+
+          result = await this.callProvider(kind, refreshedToken, signal);
+        }
+
+        if (signal.aborted || !this.permitted()) {
+          throw new Error('Helix observation invalidated');
+        }
+
         return result;
       },
       10_000,
       cancel,
     );
+  }
+  private async callProvider(
+    kind: 'getStreams' | 'getVideos',
+    token: string,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    try {
+      return await this.provider[kind](this.broadcasterId, token, signal);
+    } catch (error) {
+      if (error instanceof HelixRateLimitedError && this.clock !== undefined) {
+        const cap = this.clock.now() + MAX_HELIX_RATE_LIMIT_MS;
+        this.rateLimitedUntil = Math.min(Math.max(error.retryAt, this.rateLimitedUntil), cap);
+      }
+      throw error;
+    }
   }
 
   /** A successful, valid empty response is authoritative absence for this snapshot. */

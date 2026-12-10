@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Clock } from '../core/clock.js';
 import { runTwitchOperation } from './operation.js';
 
-/** Normal bot startup has no Twitch adapter installed under the dummy-only gate. */
+/** Reported in /status when no Twitch runtime is composed (gates closed). */
 export const EVENTSUB_STATE = 'not_implemented' as const;
 const initialEndpoint = 'wss://eventsub.wss.twitch.tv/ws';
 const welcomeTimeout = 10_000;
@@ -22,9 +22,8 @@ interface SocketHandlers {
   close(): Promise<void>;
 }
 
-/** Simulated socket and subscription operations. No live adapter is installed by Slice 1. */
-export interface SimulatedEventSubProvider {
-  readonly simulated: true;
+/** EventSub socket and subscription transport port. Production adapter: eventsub-adapter.ts. */
+export interface EventSubProvider {
   open(url: string, handlers: SocketHandlers): { close(): void };
   subscribe(
     request: {
@@ -51,7 +50,7 @@ const messageEnvelope = z.object({
   metadata: z.object({ message_type: z.string(), message_id: z.string().min(1) }),
 });
 
-/** Simulated provider rate-limit boundary, expressed in the injected clock's epoch. */
+/** Provider rate-limit boundary, expressed in the injected clock's epoch. */
 export class EventSubRateLimited extends Error {
   constructor(readonly retryAt: number) {
     super('Twitch EventSub rate-limited');
@@ -69,7 +68,7 @@ interface Session {
 
 interface EventSubOptions {
   clock: Clock;
-  provider: SimulatedEventSubProvider;
+  provider: EventSubProvider;
   broadcasterId: string;
   access(reason: 'reconnect' | 'periodic', signal: AbortSignal): Promise<string | undefined>;
   /** Use the same restore/purge exclusion as TwitchAuth and recheck after each await. */
@@ -116,10 +115,7 @@ export class EventSubClient {
 
   private background: { controller: AbortController; result: Promise<void> } | undefined;
 
-  constructor(private readonly options: EventSubOptions) {
-    if (options.provider.simulated !== true)
-      throw new Error('Only simulated Twitch EventSub is enabled');
-  }
+  constructor(private readonly options: EventSubOptions) {}
 
   /** Secret-free transport status. */
   get state(): EventSubStatus {

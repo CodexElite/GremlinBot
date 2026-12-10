@@ -11,9 +11,8 @@ import {
   type TwitchIdentity,
 } from './token-store.js';
 
-/** Slice 1 accepts only explicitly simulated Twitch provider boundaries. */
-export interface SimulatedOAuthProvider {
-  readonly simulated: true;
+/** OAuth provider transport port. Production adapter: oauth-adapter.ts. */
+export interface OAuthProvider {
   exchange(
     request: { code: string; verifier: string; redirectUri: string },
     signal: AbortSignal,
@@ -54,11 +53,20 @@ interface AuthOptions {
   identity: TwitchIdentity;
   guard: CredentialGuard;
   store: TwitchTokenStore;
-  provider: SimulatedOAuthProvider;
+  provider: OAuthProvider;
   /** Shared exclusion with any setup, restore, or purge entry point. */
   exclusive<T>(work: () => Promise<T>): Promise<T>;
   /** Restore, purge and application ownership checks must fail closed. */
   permitsTwitch(): boolean;
+  /**
+   * Commit permission for an already-started rotation, distinct from
+   * the new-work/delivery ban in permitsTwitch: during orderly
+   * shutdown (ownership still held, restore/purge fences passing) an
+   * owned rotation may persist its replacement and finish the guard,
+   * but no credential is delivered to callers. Defaults to
+   * permitsTwitch.
+   */
+  permitsRotationCommit?(): boolean;
 }
 
 type AccessReason = 'reconnect' | 'periodic' | 'unauthorized';
@@ -68,13 +76,22 @@ interface PendingAccess {
   controller: AbortController;
   result: Promise<AccessCandidate | undefined>;
   waiters: number;
+  /**
+   * Set once credential rotation has durably begun (guard `refreshing`).
+   * From that point caller cancellation must not abort the shared work:
+   * the provider may already have consumed the refresh token, so
+   * abandoning the exchange would strand the grant. Canceled callers
+   * still exit without credentials; rotation completes under its
+   * existing provider deadline and persists the replacement.
+   */
+  rotationStarted: boolean;
 }
 const hour = 60 * 60_000;
 const refreshLead = 60_000;
 const providerDeadline = 10_000;
 const retryDelay = 30_000;
 
-/** OAuth lifecycle for simulation, with durable credentials and secret-free state only. */
+/** OAuth lifecycle with durable credentials and secret-free state only. */
 export class TwitchAuth {
   private pending: PendingAccess | undefined;
   private validUntil = 0;
@@ -84,10 +101,7 @@ export class TwitchAuth {
   private revoking = false;
   private revokeRequiresOwner = false;
 
-  constructor(private readonly options: AuthOptions) {
-    if (options.provider.simulated !== true)
-      throw new Error('Only simulated Twitch OAuth is enabled');
-  }
+  constructor(private readonly options: AuthOptions) {}
 
   /** Safe for status rendering. */
   get status(): AuthStatus {
@@ -95,7 +109,7 @@ export class TwitchAuth {
   }
 
   /**
-   * Authorize through a local setup session and a simulated provider. Recovery from
+   * Authorize through a local setup session and the provider transport. Recovery from
    * ambiguous evidence requires a separately verified owner action.
    */
   async authorize(
@@ -147,18 +161,22 @@ export class TwitchAuth {
   }
 
   /** Reconnect validates explicitly. Shared provider work has caller-specific delivery. */
-  async access(reason: AccessReason, signal?: AbortSignal): Promise<string | undefined> {
+  async access(
+    reason: AccessReason,
+    signal?: AbortSignal,
+    rejectedToken?: string,
+  ): Promise<string | undefined> {
     if (signal?.aborted || this.revoking || this.revokeRequiresOwner) return undefined;
     const existing = this.pending;
     const pending =
       existing === undefined || existing.controller.signal.aborted
-        ? this.startAccess(reason)
+        ? this.startAccess(reason, rejectedToken)
         : existing;
     const candidate = await this.waitForAccess(pending, signal);
     if (candidate === undefined || !this.allowed(signal)) return undefined;
 
     if (reason !== 'periodic' && pending.reason !== reason && pending.reason !== 'unauthorized') {
-      return this.access(reason, signal);
+      return this.access(reason, signal, rejectedToken);
     }
     const grant = this.options.guard.inspect();
     if (
@@ -174,18 +192,35 @@ export class TwitchAuth {
     return candidate.accessToken;
   }
 
-  private startAccess(reason: AccessReason): PendingAccess {
+  private startAccess(reason: AccessReason, rejectedToken?: string): PendingAccess {
     const controller = new AbortController();
-    const result = this.options
-      .exclusive(() => this.readOrRefresh(reason, controller.signal))
+    const pending: PendingAccess = {
+      reason,
+      controller,
+      // Assigned below; the exclusive callback runs after construction
+      // because the executor queues it behind current work.
+      result: Promise.resolve(undefined),
+      waiters: 0,
+      rotationStarted: false,
+    };
+    pending.result = this.options
+      .exclusive(() =>
+        this.readOrRefresh(
+          reason,
+          controller.signal,
+          () => {
+            pending.rotationStarted = true;
+          },
+          rejectedToken,
+        ),
+      )
       .catch(() => {
         this.validUntil = 0;
         this.phase = 'reauthorize';
         return undefined;
       });
-    const pending = { reason, controller, result, waiters: 0 };
     this.pending = pending;
-    void result.then(() => {
+    void pending.result.then(() => {
       if (this.pending === pending) this.pending = undefined;
     });
     return pending;
@@ -209,8 +244,13 @@ export class TwitchAuth {
       if (cancel !== undefined) signal?.removeEventListener('abort', cancel);
       pending.waiters -= 1;
       // One cancellation must not interrupt another caller. If everyone
-      // leaves, cancel the provider work and retain the existing refresh fence.
-      if (pending.waiters === 0 && this.pending === pending) pending.controller.abort();
+      // leaves before rotation begins, cancel the provider work so an
+      // abandoned queued caller never initiates an unnecessary refresh.
+      // Once rotation has started it is no longer caller-owned: it runs
+      // to its provider deadline and persists the replacement, while
+      // canceled callers have already exited without credentials.
+      if (pending.waiters === 0 && this.pending === pending && !pending.rotationStarted)
+        pending.controller.abort();
     }
   }
 
@@ -221,6 +261,25 @@ export class TwitchAuth {
       !this.revokeRequiresOwner &&
       this.options.permitsTwitch() === true
     );
+  }
+
+  /**
+   * Whether an owned, already-started rotation may commit. Excludes the
+   * shutdown new-work ban; ownership/restore/purge fences still apply
+   * through the callback. Revocation is handled by the caller branch.
+   */
+  private commitAllowed(cancel?: AbortSignal): boolean {
+    const permit = this.options.permitsRotationCommit ?? this.options.permitsTwitch;
+    return !cancel?.aborted && permit() === true;
+  }
+
+  /**
+   * Drain in-flight credential work (bounded by existing provider
+   * deadlines) so shutdown can release locks/close the DB only after
+   * an owned rotation has committed or failed closed.
+   */
+  async drain(): Promise<void> {
+    await this.pending?.result.catch(() => undefined);
   }
 
   private async matches(pair: TokenPair, cancel?: AbortSignal): Promise<boolean> {
@@ -250,6 +309,8 @@ export class TwitchAuth {
   private async readOrRefresh(
     reason: AccessReason,
     cancel?: AbortSignal,
+    onRotationStarted?: () => void,
+    rejectedToken?: string,
   ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store } = this.options;
     const grant = guard.inspect();
@@ -271,8 +332,15 @@ export class TwitchAuth {
       this.phase = 'reauthorize';
       return undefined;
     }
-    const mustRefresh = reason === 'unauthorized' || pair.expiresAt - now <= refreshLead;
-    if (mustRefresh) return this.refresh(pair, generation, cancel);
+    // A delayed 401 for an already-replaced token must not rotate the
+    // replacement: fall through to normal validation/delivery instead.
+    const rejectedCurrent =
+      reason !== 'unauthorized' ||
+      rejectedToken === undefined ||
+      pair.accessToken === rejectedToken;
+    const mustRefresh =
+      (reason === 'unauthorized' && rejectedCurrent) || pair.expiresAt - now <= refreshLead;
+    if (mustRefresh) return this.refresh(pair, generation, cancel, onRotationStarted);
     if (reason === 'reconnect' || this.generation !== generation || now >= this.validUntil) {
       this.phase = 'validating';
       let valid: boolean;
@@ -285,7 +353,7 @@ export class TwitchAuth {
         return undefined;
       }
       if (!this.allowed(cancel)) return undefined;
-      if (!valid) return this.refresh(pair, generation, cancel);
+      if (!valid) return this.refresh(pair, generation, cancel, onRotationStarted);
       this.validUntil = clock.now() + hour;
     }
     const current = guard.inspect();
@@ -298,9 +366,14 @@ export class TwitchAuth {
     pair: TokenPair,
     generation: string,
     cancel?: AbortSignal,
+    onRotationStarted?: () => void,
   ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store, provider } = this.options;
     if (!this.allowed(cancel)) return undefined;
+    // Point of no return: mark rotation before the durable guard
+    // transition so a caller canceling in this window cannot abort the
+    // shared work and strand a possibly-consumed refresh token.
+    onRotationStarted?.();
     guard.beginRefresh(generation);
     this.phase = 'refreshing';
     let replacement: TokenPair;
@@ -322,11 +395,7 @@ export class TwitchAuth {
       return undefined;
     }
     const record = guard.inspect();
-    if (
-      !this.options.permitsTwitch() ||
-      record.state !== 'refreshing' ||
-      record.generation !== generation
-    )
+    if (!this.commitAllowed() || record.state !== 'refreshing' || record.generation !== generation)
       return undefined;
     // Persist the rotated pair before any further provider call. A crash while
     // the guard says refreshing cannot silently retry the old refresh token.
@@ -339,9 +408,9 @@ export class TwitchAuth {
     }
     try {
       if (
-        !this.allowed(cancel) ||
+        !this.commitAllowed(cancel) ||
         !(await this.matches(replacement, cancel)) ||
-        !this.allowed(cancel)
+        !this.commitAllowed(cancel)
       )
         throw new Error();
     } catch {

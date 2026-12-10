@@ -33,7 +33,7 @@ interface StreamStateOptions {
   outbox: OutboxRepository;
   helix: HelixClient;
   guildId: string;
-  /** Same publisher/restore/purge gate used by the simulated composition. */
+  /** Same publisher/restore/purge gate used by the session composition. */
   permitted(): boolean;
   privacyGeneration(): number;
   privacyBoundary(): number | null;
