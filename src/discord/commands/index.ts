@@ -240,6 +240,41 @@ ANNOUNCE_COMMAND.addStringOption((option) =>
     .setMaxLength(2000),
 );
 
+/**
+ * Explicit disposition of parked announcement jobs (P2-D05,
+ * Issue #40). Moderator-or-owner under an open publication gate;
+ * under a restore/purge hard gate the dispatcher itself restricts
+ * recheck to the guild owner and refuses abandonment, so the command
+ * tier here stays moderator and the service re-enforces (P1-28).
+ */
+export const ANNOUNCE_REVIEW_COMMAND = new SlashCommandBuilder()
+  .setName('announce-review')
+  .setDescription('Review a parked announcement job')
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('recheck')
+      .setDescription('Reconcile a parked announcement against channel history')
+      .addIntegerOption((option) =>
+        option
+          .setName('job')
+          .setDescription('Announcement job ID from /status')
+          .setRequired(true)
+          .setMinValue(1),
+      ),
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('abandon')
+      .setDescription('Abandon a parked announcement proven never sent')
+      .addIntegerOption((option) =>
+        option
+          .setName('job')
+          .setDescription('Announcement job ID from /status')
+          .setRequired(true)
+          .setMinValue(1),
+      ),
+  );
+
 /** All admin command definitions, for guild-scoped registration. */
 export const ADMIN_COMMANDS: (SlashCommandBuilder | SlashCommandSubcommandsOnlyBuilder)[] = [
   SCHEDULE_COMMAND,
@@ -248,6 +283,7 @@ export const ADMIN_COMMANDS: (SlashCommandBuilder | SlashCommandSubcommandsOnlyB
   PRIVACY_COMMAND,
   OWNER_COMMAND,
   ANNOUNCE_COMMAND,
+  ANNOUNCE_REVIEW_COMMAND,
 ];
 
 /** Command names the admin router handles. */
@@ -258,4 +294,5 @@ export const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set([
   'privacy',
   'owner',
   'announce',
+  'announce-review',
 ]);

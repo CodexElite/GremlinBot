@@ -11,7 +11,7 @@ import { OutboxRepository } from '../../src/db/repositories/outbox-repository.js
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
 import {
   AnnouncementDispatcher,
-  type SimulatedAnnouncementGateway,
+  type AnnouncementGateway,
 } from '../../src/modules/publications/index.js';
 import { searchAnnouncement } from '../../src/modules/publications/announcement-history.js';
 import { createTestDb, FIXTURES, makeTestTombstones, testLogger } from '../helpers.js';
@@ -80,13 +80,12 @@ function fixture() {
   let unexpected = 0;
   cleanups.push(() => expect(unexpected).toBe(0));
   const gateway = {
-    simulated: true as const,
     botUserId: bot,
-    send: vi.fn<SimulatedAnnouncementGateway['send']>(async () => {
+    send: vi.fn<AnnouncementGateway['send']>(async () => {
       unexpected += 1;
       throw Error('unexpected POST');
     }),
-    history: vi.fn<SimulatedAnnouncementGateway['history']>(async () => {
+    history: vi.fn<AnnouncementGateway['history']>(async () => {
       unexpected += 1;
       throw Error('unexpected history');
     }),

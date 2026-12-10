@@ -42,23 +42,44 @@ const maxAttempts = delays.length + 1;
 const owns = `AND ? = (SELECT owner_instance_id FROM instance_lock WHERE id = 1)
   AND ? = (SELECT ownership_epoch FROM instance_lock WHERE id = 1)`;
 
-type SendResult =
+export type SendResult =
   | { kind: 'accepted'; message: unknown }
   | { kind: 'not-delivered'; permanent?: boolean; retryAfterMs?: number }
   | { kind: 'unknown' };
 
-interface AnnouncementBody {
+export interface AnnouncementBody {
   embeds: [{ title: string; footer: { text: string } }];
   content?: string;
   allowed_mentions: { parse: []; roles?: string[] };
 }
 
-/** Dummy-only publication adapter. One send call makes at most one POST attempt. */
-export interface SimulatedAnnouncementGateway {
-  readonly simulated: true;
+/**
+ * Publication transport port. One send call makes at most one POST
+ * attempt: the adapter must not retry internally, because a transport
+ * retry would bypass the P2-D06 schedule and the fence rechecks around
+ * each external call. Ambiguous outcomes are reported as `unknown` and
+ * reconciled through history, never blindly retried.
+ *
+ * `fence`, when supplied, is invoked by the adapter immediately
+ * before the actual POST / history request, after any preliminary
+ * awaits (destination verification, permission checks). A fence
+ * failure propagates to the caller — it is never classified as a
+ * transport outcome.
+ */
+export interface AnnouncementGateway {
   readonly botUserId: string;
-  send(channel: string, body: AnnouncementBody, signal: AbortSignal): Promise<SendResult>;
-  history(channel: string, before: string | undefined, signal: AbortSignal): Promise<HistoryPage>;
+  send(
+    channel: string,
+    body: AnnouncementBody,
+    signal: AbortSignal,
+    fence?: () => void,
+  ): Promise<SendResult>;
+  history(
+    channel: string,
+    before: string | undefined,
+    signal: AbortSignal,
+    fence?: () => void,
+  ): Promise<HistoryPage>;
 }
 
 interface Options {
@@ -74,7 +95,7 @@ interface Options {
   /** The same serialized executor used by purge and the existing dashboard lifecycle. */
   runExclusive<T>(work: () => Promise<T>): Promise<T>;
   guildId: string;
-  gateway: SimulatedAnnouncementGateway;
+  gateway: AnnouncementGateway;
 }
 
 interface Fence {
@@ -87,22 +108,45 @@ interface Fence {
 
 class PublicationBlocked extends Error {}
 
-/** Fenced announcement dispatch. The normal bot installs no announcement gateway in this slice. */
+/**
+ * Whether the announcement consumer may poll. Collection and consumer
+ * activation are one owner decision for this deployment: the gate
+ * stays unset until the Product Owner approves activation, so a
+ * default startup sends nothing (safe disabled startup, Issue #40).
+ * Disposition is deliberately not gated by this — owner-only
+ * under-gate recovery must work while collection is off.
+ */
+export function announcementDispatchEnabled(settings: Pick<SettingsService, 'get'>): boolean {
+  return settings.get('announcement_collection_enabled') === 'true';
+}
+
+/**
+ * Fenced announcement dispatch. Production composition installs the
+ * Discord transport adapter, but polling stays disabled until the
+ * owner enables announcement collection (Issue #40); disposition
+ * (including owner-only under-gate read-only recovery) is available
+ * regardless, because recovery must work while collection is off.
+ */
 export class AnnouncementDispatcher {
   private stopped = false;
 
   constructor(private readonly options: Options) {
-    if (
-      options.gateway.simulated !== true ||
-      !snowflake.safeParse(options.gateway.botUserId).success
-    )
-      throw new Error('Invalid simulated announcement gateway');
+    if (!snowflake.safeParse(options.gateway.botUserId).success)
+      throw new Error('Invalid announcement gateway');
   }
 
-  /** Claim or reconcile one eligible job under the shared purge exclusion. */
-  poll(signal: AbortSignal): Promise<void> {
+  /**
+   * Claim or reconcile one eligible job under the shared purge exclusion.
+   * `gate`, when supplied, is rechecked inside the executor turn —
+   * after any queue wait — so disabling collection (or losing the
+   * Discord connection) while a poll is queued prevents new claims
+   * and sends. An already-initiated POST is never cancelled by the
+   * gate; it reconciles as an ambiguous outcome instead.
+   */
+  poll(signal: AbortSignal, gate?: () => boolean): Promise<void> {
     return this.options.runExclusive(async () => {
       try {
+        if (gate !== undefined && !gate()) return;
         const fence = this.openFence(signal);
         const now = this.options.clock.now();
         const job = this.options.db
@@ -113,7 +157,7 @@ export class AnnouncementDispatcher {
           )
           .get(now) as OutboxJobRow | undefined;
         if (job === undefined) return;
-        await this.process(job, fence);
+        await this.process(job, fence, gate);
       } catch (error) {
         if (!(error instanceof PublicationBlocked)) throw error;
       }
@@ -123,6 +167,13 @@ export class AnnouncementDispatcher {
   /**
    * An explicit audited disposition can abandon or recheck a parked job.
    * Under restore/purge gates, only the guild owner may use read-only recheck.
+   *
+   * An interrupted `dispatching` row (crash or timeout after the
+   * send-start record committed) is recoverable here too, owner-only
+   * and read-only: recheck adopts exact history evidence, parks
+   * unresolved evidence as `needs_review`, and never posts, clears a
+   * marker, or abandons blindly. This path works while collection is
+   * disabled, when ordinary polling cannot reconcile the row.
    */
   disposition(
     actor: InteractionActor,
@@ -134,9 +185,15 @@ export class AnnouncementDispatcher {
       const tier = resolveActorTier(actor, this.options.settings);
       const underGate = !this.options.tombstones.canPublish();
       const knownGate = this.options.tombstones.hasKnownPublicationGate();
+      const job = this.options.db
+        .prepare(
+          "SELECT * FROM outbox_jobs WHERE id = ? AND kind = 'announce' AND state IN ('needs_review', 'dispatching')",
+        )
+        .get(jobId) as OutboxJobRow | undefined;
       if (
         tier === 'member' ||
-        (underGate && (!knownGate || tier !== 'owner' || action !== 'recheck'))
+        (underGate && (!knownGate || tier !== 'owner' || action !== 'recheck')) ||
+        (job?.state === 'dispatching' && (tier !== 'owner' || action !== 'recheck'))
       ) {
         this.options.audit.record(
           { actorId: actor.userId, action: 'announcement.disposition.denied', detail: {} },
@@ -145,17 +202,27 @@ export class AnnouncementDispatcher {
         throw new NotAuthorizedError();
       }
       const fence = underGate ? this.openReadFence(signal) : this.openFence(signal);
-      const job = this.options.db
-        .prepare(
-          "SELECT * FROM outbox_jobs WHERE id = ? AND kind = 'announce' AND state = 'needs_review'",
-        )
-        .get(jobId) as OutboxJobRow | undefined;
       if (job === undefined) return;
       const payload = this.parse(job);
       const mayAbandon = provenUnsent.safeParse(readJson(job.payload)).success;
+      if (action === 'recheck' && payload === undefined && job.state === 'dispatching') {
+        this.options.db.transaction(() => {
+          this.audit(job.id, actor.userId, 'announcement.disposition', action);
+          this.park(job, fence, 'invalid-reservation');
+        })();
+        return;
+      }
+      // Reassign an interrupted claim to the current epoch before the
+      // read, mirroring poll reconciliation; the conditional
+      // transition preserves the epoch/claim checks on every outcome.
+      let claimed = job;
+      if (action === 'recheck' && job.state === 'dispatching') {
+        this.transition(job, fence, 'dispatching', job.payload);
+        claimed = { ...job, claimed_by: fence.owner, claiming_epoch: fence.epoch };
+      }
       const result =
         action === 'recheck' && payload !== undefined
-          ? await this.search(job, payload, fence)
+          ? await this.search(claimed, payload, fence)
           : undefined;
       this.guard(fence);
       this.options.db.transaction(() => {
@@ -166,11 +233,13 @@ export class AnnouncementDispatcher {
           action === 'abandon' && !mayAbandon ? 'abandon-refused-unresolved' : action,
         );
         if (action === 'abandon' && mayAbandon) this.transition(job, fence, 'dead', job.payload);
-        else if (result?.kind === 'found') this.complete(job, fence, result, true);
+        else if (result?.kind === 'found') this.complete(claimed, fence, result, true);
         else if (result?.kind === 'absent' && payload?.sendStarted === false) {
-          this.retry(job, fence);
+          this.retry(claimed, fence);
           this.audit(job.id, 'system', 'announcement.reconciliation', 'confirmed-missing');
-        } else if (result?.kind === 'uncertain') this.park(job, fence, result.reason);
+        } else if (result?.kind === 'absent' && job.state === 'dispatching')
+          this.park(claimed, fence, 'possible-late-acceptance');
+        else if (result?.kind === 'uncertain') this.park(claimed, fence, result.reason);
       })();
     });
   }
@@ -210,6 +279,17 @@ export class AnnouncementDispatcher {
       throw new PublicationBlocked();
   }
 
+  /**
+   * Reassert ownership, privacy and (for polling) current activation
+   * immediately before an external request, after any preliminary
+   * adapter awaits. Failures propagate — never classified as a
+   * transport outcome.
+   */
+  private fenceCheck(fence: Fence, gate?: () => boolean): void {
+    this.guard(fence);
+    if (gate !== undefined && !gate()) throw new PublicationBlocked();
+  }
+
   private lost(): never {
     this.stopped = true;
     this.options.lock.markLost('announcement-fence-lost');
@@ -239,14 +319,14 @@ export class AnnouncementDispatcher {
     return row === undefined ? undefined : payload.data;
   }
 
-  private async process(job: OutboxJobRow, fence: Fence): Promise<void> {
+  private async process(job: OutboxJobRow, fence: Fence, gate?: () => boolean): Promise<void> {
     const payload = this.parse(job);
     if (payload === undefined) {
       this.park(job, fence, 'invalid-reservation');
       return;
     }
     if (job.state === 'dispatching') {
-      await this.reconcile(job, payload, fence);
+      await this.reconcile(job, payload, fence, gate);
       return;
     }
     if (job.attempts >= maxAttempts) {
@@ -261,8 +341,15 @@ export class AnnouncementDispatcher {
     this.guard(fence);
     let result: SendResult;
     try {
-      result = await this.options.gateway.send(payload.channelId, this.body(payload), fence.signal);
-    } catch {
+      result = await this.options.gateway.send(
+        payload.channelId,
+        this.body(payload),
+        fence.signal,
+        () => this.fenceCheck(fence, gate),
+      );
+    } catch (error) {
+      // Fence failures propagate; they are not transport outcomes.
+      if (error instanceof LockLostError || error instanceof PublicationBlocked) throw error;
       result = { kind: 'unknown' };
     }
     this.guard(fence);
@@ -287,7 +374,7 @@ export class AnnouncementDispatcher {
         return;
       }
     }
-    await this.reconcile(sending, { ...payload, sendStarted: true }, fence);
+    await this.reconcile(sending, { ...payload, sendStarted: true }, fence, gate);
   }
 
   private body(payload: Reservation): AnnouncementBody {
@@ -440,6 +527,7 @@ export class AnnouncementDispatcher {
     job: OutboxJobRow,
     payload: Reservation,
     fence: Fence,
+    gate?: () => boolean,
   ): Promise<HistoryResult> {
     const upper = this.options.clock.now();
     try {
@@ -451,7 +539,12 @@ export class AnnouncementDispatcher {
         upper,
         fetch: async (before) => {
           this.guard(fence);
-          const page = await this.options.gateway.history(payload.channelId, before, fence.signal);
+          const page = await this.options.gateway.history(
+            payload.channelId,
+            before,
+            fence.signal,
+            () => this.fenceCheck(fence, gate),
+          );
           this.guard(fence);
           return page;
         },
@@ -463,11 +556,16 @@ export class AnnouncementDispatcher {
     }
   }
 
-  private async reconcile(job: OutboxJobRow, payload: Reservation, fence: Fence): Promise<void> {
+  private async reconcile(
+    job: OutboxJobRow,
+    payload: Reservation,
+    fence: Fence,
+    gate?: () => boolean,
+  ): Promise<void> {
     // Assign the existing uncertain claim to the current epoch without spending a new send attempt.
     this.transition(job, fence, 'dispatching', job.payload);
     const claimed = { ...job, claimed_by: fence.owner, claiming_epoch: fence.epoch };
-    const result = await this.search(claimed, payload, fence);
+    const result = await this.search(claimed, payload, fence, gate);
     this.options.db.transaction(() => {
       if (result.kind === 'found') this.complete(claimed, fence, result, true);
       else if (result.kind === 'absent' && payload.sendStarted === false) {

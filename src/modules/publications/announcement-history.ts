@@ -29,7 +29,11 @@ export function readPublication(raw: unknown, channel: string, bot: string, mark
   return { kind: 'match', message, threadId: body.data.thread?.id ?? null } as const;
 }
 
-/** Exhaustion requires explicit evidence from the simulated history adapter. */
+/**
+ * One page of channel history. `exhausted` is authoritative completion
+ * evidence from the adapter (a short final page); a full page never
+ * proves absence, however many pages were read.
+ */
 export interface HistoryPage {
   messages: readonly unknown[];
   exhausted: boolean;
