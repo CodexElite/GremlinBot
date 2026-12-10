@@ -18,8 +18,9 @@ import { DASHBOARD_MARKER } from '../../src/discord/components/index.js';
  * API. All other scripted failures throw plain Errors (ambiguous).
  *
  * P1-R13 behaviours modelled here: sends with the same nonce
- * deduplicate (the second send returns the first message, no new
- * message), and searchChannel honours the isAlive callback.
+ * deduplicate even if the original message has since been deleted
+ * (Discord returns the original message for a recent duplicate nonce),
+ * and searchChannel honours the isAlive callback.
  *
  * Issue #14 lesson (P1-R25): by default this fake returns EXACTLY
  * what was sent — the outbound shape. The real Discord API does not:
@@ -232,14 +233,12 @@ export class FakeDashboardGateway implements DashboardGateway {
     this.calls.push({ op: 'send', channelId });
     const failure = this.takeFailure('send');
     if (failure !== undefined) throw failure;
-    // P1-R13 nonce dedup: a retried send with the same nonce returns
-    // the original message while it still exists — no duplicate.
+    // P1-R13 nonce dedup: Discord returns the original message for a
+    // recent duplicate nonce even if that message has since been
+    // deleted. Rebuilds therefore need an operation-scoped nonce.
     if (body.nonce !== undefined) {
       const existingId = this.nonceToId.get(body.nonce);
-      if (existingId !== undefined) {
-        const stillThere = (this.channels.get(channelId) ?? []).some((m) => m.id === existingId);
-        if (stillThere) return { id: existingId, channelId };
-      }
+      if (existingId !== undefined) return { id: existingId, channelId };
     }
     const id = String(this.nextId++);
     const message: ApiMessageShape = {
