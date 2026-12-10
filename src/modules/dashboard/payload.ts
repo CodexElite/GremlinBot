@@ -245,8 +245,13 @@ export function parseOptionalLinkUrl(
  * the same intended post retried reuses it, a different channel or
  * payload gets a different one (a bare payload hash would collide
  * across channels). Capped at 25 characters, Discord's nonce limit. */
-export function createDashboardNonce(channelId: string, hash: string): string {
-  return payloadHash(`dashboard-create:${channelId}:${hash}`).slice(0, 25);
+export function createDashboardNonce(
+  channelId: string,
+  hash: string,
+  discriminator?: string,
+): string {
+  const operation = discriminator === undefined ? '' : `:${discriminator}`;
+  return payloadHash(`dashboard-create:${channelId}:${hash}${operation}`).slice(0, 25);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
