@@ -21,6 +21,7 @@ export interface HttpRequest {
   headers: Record<string, string>;
   body?: string;
   signal: AbortSignal;
+  maxResponseBytes?: number;
 }
 
 export type HttpTransport = (url: string, request: HttpRequest) => Promise<HttpResponse>;
@@ -34,6 +35,7 @@ export const MAX_RESPONSE_BYTES = 64 * 1024;
  * redirects outright.
  */
 export const fetchTransport: HttpTransport = async (url, request) => {
+    const maxResponseBytes = request.maxResponseBytes ?? MAX_RESPONSE_BYTES;
   const response = await fetch(url, {
     method: request.method,
     headers: request.headers,
@@ -42,7 +44,7 @@ export const fetchTransport: HttpTransport = async (url, request) => {
     redirect: 'error',
   });
   const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+  if (Number.isFinite(declared) && declared > maxResponseBytes) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error('Twitch response exceeded the size bound');
   }
@@ -55,7 +57,7 @@ export const fetchTransport: HttpTransport = async (url, request) => {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
+      if (total > maxResponseBytes) {
         await reader.cancel().catch(() => undefined);
         throw new Error('Twitch response exceeded the size bound');
       }
@@ -71,8 +73,13 @@ export const fetchTransport: HttpTransport = async (url, request) => {
 };
 
 /** Parse a bounded JSON body; malformed JSON is a failure, never partial evidence. */
-export function parseJsonBody(text: string): unknown {
-  if (text.length > MAX_RESPONSE_BYTES) throw new Error('Twitch response exceeded the size bound');
+export function parseJsonBody(
+  text: string,
+  maxResponseBytes: number = MAX_RESPONSE_BYTES,
+): unknown {
+  if (new TextEncoder().encode(text).byteLength > maxResponseBytes) {
+    throw new Error('Twitch response exceeded the size bound');
+  }
   try {
     return JSON.parse(text) as unknown;
   } catch {

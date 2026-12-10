@@ -31,7 +31,12 @@ export class TwitchHelixAdapter implements HelixProvider {
     this.transport = options.transport ?? fetchTransport;
   }
 
-  private async read(url: URL, token: string, signal: AbortSignal): Promise<unknown> {
+  private async read(
+    url: URL,
+    token: string,
+    signal: AbortSignal,
+    maxResponseBytes: number = 65_536,
+  ): Promise<unknown> {
     const response = await this.transport(url.href, {
       method: 'GET',
       headers: {
@@ -39,6 +44,7 @@ export class TwitchHelixAdapter implements HelixProvider {
         'Client-Id': this.options.clientId,
       },
       signal,
+      maxResponseBytes,
     });
     if (response.status === 401) throw new HelixUnauthorizedError();
     if (response.status === 429) {
@@ -54,7 +60,7 @@ export class TwitchHelixAdapter implements HelixProvider {
       throw new HelixRateLimitedError(retryAt);
     }
     if (response.status !== 200) throw new Error('Helix request failed');
-    return parseJsonBody(response.text);
+    return parseJsonBody(response.text, maxResponseBytes);
   }
 
   getStreams(broadcasterId: string, token: string, signal: AbortSignal): Promise<unknown> {
@@ -68,6 +74,6 @@ export class TwitchHelixAdapter implements HelixProvider {
     url.searchParams.set('user_id', broadcasterId);
     url.searchParams.set('type', 'archive');
     url.searchParams.set('first', '100');
-    return this.read(url, token, signal);
+    return this.read(url, token, signal, 512 * 1024);;
   }
 }
