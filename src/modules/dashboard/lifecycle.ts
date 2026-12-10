@@ -1271,28 +1271,10 @@ export class DashboardLifecycle {
         toDelete.set(message.id, { channelId: message.channel_id, id: message.id });
       }
     }
-    // P1-R10/R12/R13 follow-up: record the intent BEFORE the first
-    // deletion. A partial deletion failure leaves a durable barrier
-    // (a rebuild has no job to park), so no automatic cycle creates
-    // while the deletion is unresolved — the failure is resolved
-    // only by an explicit admin operation.
+    // P1-R10/R12/R13 follow-up: record the rebuild intent before the
+    // replacement create and any cleanup. The durable barrier prevents
+    // automatic creates until this explicit admin operation resolves.
     this.recordBarrier(REBUILD_BARRIER_REASON);
-    for (const target of toDelete.values()) {
-      this.verifyEpoch();
-      try {
-        await this.deps.gateway.deleteMessage(target.channelId, target.id);
-      } catch (error) {
-        this.rethrowIfLockLost(error);
-        if (isUnknownMessage(error)) continue; // already gone — confirmed absence
-        return this.complete(
-          this.needsReview('delete-failed', {
-            error: describeDiscordError(error),
-            messageId: target.id,
-          }),
-          built,
-        );
-      }
-    }
     // Create and persist the replacement BEFORE deleting any existing
     // dashboard. A failed or ambiguous create must never leave the channel
     // empty. Scope the nonce to this rebuild's pre-existing message set:
