@@ -569,7 +569,7 @@ export class DashboardLifecycle {
     storedChannelId: string | null,
     built: BuiltDashboardPayload,
     now: number,
-    opts: { adminRetry?: boolean | undefined },
+    opts: { adminRetry?: boolean | undefined; nonceDiscriminator?: string | undefined },
   ): Promise<EnsureResult> {
     let stored: ApiMessageShape | null;
     try {
@@ -587,7 +587,10 @@ export class DashboardLifecycle {
       // configured channel. The recreation is self-healing, so it is
       // audited, not silent (P1-R14).
       this.auditSelfHealed({ action: 'stored-message-gone', messageId: storedMessageId });
-      return this.recoverAndCreate(configuredChannelId, built, now, opts);
+      return this.recoverAndCreate(configuredChannelId, built, now, {
+        ...opts,
+        nonceDiscriminator: `missing:${storedMessageId}`,
+      });
     }
     // P1-R12: validate identity BEFORE touching the message — a
     // stored ID pointing at a stranger's message is never edited.
@@ -659,6 +662,7 @@ export class DashboardLifecycle {
         // the configured channel (P1-22).
         return this.recoverAndCreate(args.recoveryChannelId, args.built, args.now, {
           adminRetry: args.adminRetry,
+          nonceDiscriminator: `missing:${args.messageId}`,
         });
       }
       // Ambiguous outcome (P1-23): never blindly retry.
@@ -722,7 +726,7 @@ export class DashboardLifecycle {
       if (opts.adminRetry !== true && this.reviewGateBlocks()) {
         return this.needsReview('review-gate');
       }
-      return this.createFresh(channelId, built, now);
+      return this.createFresh(channelId, built, now, opts.nonceDiscriminator);
     }
     const newest = candidates[0];
     if (newest === undefined) {
