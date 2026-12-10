@@ -393,6 +393,19 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(2);
   });
 
+  it('repeated rebuilds of unchanged content create distinct live messages', async () => {
+    const { lifecycle, gateway, owner, dashboardState } = buildHarness();
+    await lifecycle.ensureDashboard();
+    const first = await lifecycle.rebuild(owner);
+    const second = await lifecycle.rebuild(owner);
+    expect(first.outcome).toBe('delivered');
+    expect(second.outcome).toBe('delivered');
+    expect(first.messageId).not.toBe('1000');
+    expect(second.messageId).not.toBe(first.messageId);
+    expect(gateway.messagesIn(CHANNEL_ID).map((m) => m.id)).toEqual([second.messageId]);
+    expect(dashboardState.get(GUILD_ID)?.message_id).toBe(second.messageId);
+  });
+
   it('a member cannot rebuild', async () => {
     const { lifecycle, member } = buildHarness();
     await expect(lifecycle.rebuild(member)).rejects.toBeInstanceOf(NotAuthorizedError);

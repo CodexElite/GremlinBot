@@ -233,12 +233,11 @@ export class FakeDashboardGateway implements DashboardGateway {
     const failure = this.takeFailure('send');
     if (failure !== undefined) throw failure;
     // P1-R13 nonce dedup: a retried send with the same nonce returns
-    // the original message while it still exists — no duplicate.
+    // the original ID even after deletion (conservative nonce-cache model).
     if (body.nonce !== undefined) {
       const existingId = this.nonceToId.get(body.nonce);
       if (existingId !== undefined) {
-        const stillThere = (this.channels.get(channelId) ?? []).some((m) => m.id === existingId);
-        if (stillThere) return { id: existingId, channelId };
+        return { id: existingId, channelId };
       }
     }
     const id = String(this.nextId++);

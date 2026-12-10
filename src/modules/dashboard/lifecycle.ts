@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { SettingsService } from '../../config/settings-service.js';
 import type { ActorTier } from '../../config/settings.js';
 import type { Clock } from '../../core/clock.js';
@@ -75,7 +76,7 @@ import {
  *   payload hash against the intended one — if they match, the
  *   ambiguous operation DID apply (no-op); if they differ, the edit
  *   genuinely did not land (P1-R13). No exactly-once promise (D-P1-11).
- * - Creates carry a deterministic per-(channel, payload) nonce with
+ * - Creates carry a unique per-create-operation nonce with
  *   enforce_nonce, so a retried send returns the original message
  *   instead of posting twice (P1-R13). The nonce only covers a few
  *   minutes; the recovery search is the backstop for longer windows.
@@ -801,7 +802,7 @@ export class DashboardLifecycle {
 
   /**
    * Post a fresh dashboard message. The create barrier is recorded
-   * BEFORE the send (see `recordBarrier`), and a deterministic nonce
+   * BEFORE the send (see `recordBarrier`), and an operation-specific nonce
    * with `enforce_nonce` is attached — so a retried send returns the
    * original message instead of posting twice. A failed send parks
    * needs-review; the next cycle's recovery search adopts the message
@@ -823,8 +824,7 @@ export class DashboardLifecycle {
     // ambiguous call. If the send fails ambiguously — or the process
     // dies before anything parks a job — the barrier still blocks
     // automatic creates until the outcome is verified or an admin
-    // resolves it. A nonce is not a substitute: it changes with the
-    // payload and expires within minutes.
+    // resolves it. A nonce is not a substitute: it expires within minutes.
     this.recordBarrier(CREATE_BARRIER_REASON);
     let sent: { id: string; channelId: string };
     try {
@@ -833,7 +833,7 @@ export class DashboardLifecycle {
       // instead of creating a duplicate.
       sent = await this.deps.gateway.sendMessage(channelId, {
         ...built.message,
-        nonce: createDashboardNonce(channelId, built.hash),
+        nonce: createDashboardNonce(channelId, built.hash, randomUUID()),
       });
     } catch (error) {
       this.rethrowIfLockLost(error);
