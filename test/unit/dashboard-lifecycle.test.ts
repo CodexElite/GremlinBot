@@ -667,7 +667,7 @@ describe('dashboard lifecycle — Issue #9 follow-up (durable recovery intent)',
   });
 
   it('a rebuild partial-deletion failure leaves a barrier; adopt does not clear it, admin rebuild does', async () => {
-    const { lifecycle, gateway, outbox, owner } = buildHarness();
+    const { lifecycle, gateway, outbox, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
       CHANNEL_ID,
