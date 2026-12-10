@@ -240,11 +240,11 @@ export function parseOptionalLinkUrl(
 
 /** Deterministic create nonce (P1-R13): Discord deduplicates creates
  * by (author, nonce) for a few minutes when enforce_nonce is set, so
- * a retried create returns the original message instead of posting
- * twice. The nonce is derived from the channel AND the payload hash —
- * the same intended post retried reuses it, a different channel or
- * payload gets a different one (a bare payload hash would collide
- * across channels). Capped at 25 characters, Discord's nonce limit. */
+ * a retried send returns the original message instead of posting
+ * twice. The nonce is derived from the channel AND payload hash.
+ * An optional operation discriminator lets intentional rebuilds use
+ * a fresh nonce rather than colliding with the message they replace.
+ * Capped at 25 characters, Discord's nonce limit. */
 export function createDashboardNonce(
   channelId: string,
   hash: string,
