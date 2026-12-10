@@ -211,9 +211,9 @@ const CREATE_BARRIER_REASON = 'create-in-progress';
 
 /**
  * The dashboard lifecycle (see the module header for the safety
- * invariants: epoch fencing, identity validation, confirmed
- * deletion before replacement, bounded recovery, fetched-hash
- * ambiguity handling, create nonces, and the durable review gate).
+ * invariants: epoch fencing, identity validation, replacement-before-
+ * cleanup rebuilds, bounded recovery, fetched-hash ambiguity handling,
+ * operation-scoped create nonces, and the durable review gate).
  * Public entry points are `ensureDashboard` (one render cycle),
  * `reattach` (startup), `changeChannel`, and `rebuild`; every
  * outbound Discord call is preceded immediately by an epoch
@@ -1184,19 +1184,20 @@ export class DashboardLifecycle {
   // ---- Rebuild (P1-32, P1-R12) ----
 
   /**
-   * Explicit rebuild: delete the stored message AND any other
-   * bot-authored dashboard-shaped messages found in the channel —
-   * each deletion confirmed before the replacement is created — then
-   * post fresh. Only this operation deletes on a search result
-   * (P1-32); recovery never auto-deletes on a guess. A deletion
-   * failure parks needs_review with NO create; messages already
-   * deleted stay deleted, and the next rebuild attempt cleans the
-   * rest. While a deletion failure is unresolved, no automatic cycle
-   * creates either (P1-R12 review gate) — the failure is resolved
-   * only by an explicit admin operation.
+   * Explicit rebuild: search and identity-validate the stored message
+   * AND any other bot-authored dashboard-shaped messages in the channel,
+   * then create and persist a replacement BEFORE deleting the old
+   * copies. A failed/ambiguous create leaves every existing dashboard
+   * intact; a cleanup failure leaves the confirmed replacement active
+   * and parks needs_review for an explicit admin retry. Only this
+   * operation deletes on a search result (P1-32); recovery never
+   * auto-deletes on a guess.
    *
-   * The stored message is fetched and identity-validated before
-   * deletion (P1-R12) — rebuild no longer deletes a stored ID blind.
+   * Rebuild creates use a nonce scoped to the pre-existing message set.
+   * This prevents Discord's enforce_nonce deduplication from returning
+   * the just-deleted message when an intentional rebuild reuses the
+   * same channel and payload. The stored message is fetched and
+   * identity-validated before any cleanup (P1-R12).
    */
   async rebuild(actor: unknown): Promise<EnsureResult> {
     this.requireModerator(actor, 'dashboard.rebuild');
