@@ -387,7 +387,7 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(dashboardState.get(GUILD_ID)?.message_id).toBe(result.messageId);
   });
 
-  it('a deletion failure parks needs_review with no create; the old messages remain', async () => {
+  it('a cleanup failure parks needs_review while the confirmed replacement stays active', async () => {
     const { lifecycle, gateway, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
