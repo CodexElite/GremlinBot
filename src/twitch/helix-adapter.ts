@@ -1,4 +1,4 @@
-import type { HelixProvider } from './helix.js';
+import { HelixUnauthorizedError, type HelixProvider } from './helix.js';
 import { fetchTransport, parseJsonBody, type HttpTransport } from './http-transport.js';
 
 /**
@@ -33,6 +33,7 @@ export class TwitchHelixAdapter implements HelixProvider {
       },
       signal,
     });
+    if (response.status === 401) throw new HelixUnauthorizedError();
     if (response.status !== 200) throw new Error('Helix request failed');
     return parseJsonBody(response.text);
   }

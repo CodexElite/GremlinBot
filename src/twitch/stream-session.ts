@@ -16,7 +16,10 @@ interface SessionOptions extends StateOptions {
   broadcasterId: string;
   eventSubProvider: EventSubProvider;
   helixProvider: HelixProvider;
-  access(reason: 'periodic' | 'reconnect', signal: AbortSignal): Promise<string | undefined>;
+  access(
+    reason: 'periodic' | 'reconnect' | 'unauthorized',
+    signal: AbortSignal,
+  ): Promise<string | undefined>;
 }
 
 /** Composition of the EventSub lifecycle, stream state and dashboard read path. */
@@ -30,6 +33,7 @@ export function createStreamSession(options: SessionOptions) {
     options.helixProvider,
     (signal) => access('periodic', signal),
     historyPermitted,
+    (signal) => access('unauthorized', signal),
   );
   const state = new TwitchStreamState({
     ...options,

@@ -108,7 +108,7 @@ export async function runTwitchSetup(
       : {
           ok: false,
           message:
-            'Revocation block is durable and the local pair is deleted, but provider cleanup is unconfirmed. Follow the Slice 1 owner-recovery procedure; a fresh grant via `recover` is required before Twitch can run again.',
+            'Revocation or cleanup could not be confirmed. Keep Twitch stopped until the durable credential block, local token deletion, and provider cleanup have been verified. Follow the Slice 1 owner-recovery procedure before resuming Twitch operations.',
         };
   }
   await auth.authorize(options.present, command === 'recover' ? 'owner-recovery' : 'initial');

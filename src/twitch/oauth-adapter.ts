@@ -20,7 +20,6 @@ import { fetchTransport, parseJsonBody, type HttpTransport } from './http-transp
 const TOKEN_URL = 'https://id.twitch.tv/oauth2/token';
 const REVOKE_URL = 'https://id.twitch.tv/oauth2/revoke';
 const VALIDATE_URL = 'https://id.twitch.tv/oauth2/validate';
-const SUBSCRIPTIONS_URL = 'https://api.twitch.tv/helix/eventsub/subscriptions';
 
 /** Twitch user tokens live ~4 hours; reject absurd lifetimes as malformed. */
 const MAX_EXPIRES_IN_SECONDS = 7 * 24 * 60 * 60;
@@ -38,23 +37,6 @@ const validateWireSchema = z.object({
   client_id: z.string().min(1).max(128),
   user_id: z.string().min(1).max(128),
   scopes: z.array(z.string().max(128)).max(64).optional(),
-});
-
-const appTokenWireSchema = z.object({
-  access_token: z.string().min(1).max(512),
-  expires_in: z.number().int().positive().max(MAX_EXPIRES_IN_SECONDS),
-});
-
-const subscriptionsWireSchema = z.object({
-  data: z
-    .array(
-      z.object({
-        status: z.string().max(64),
-        condition: z.object({ broadcaster_user_id: z.string().max(128).optional() }).loose(),
-      }),
-    )
-    .max(100),
-  pagination: z.object({ cursor: z.string().max(512).optional() }).optional(),
 });
 
 interface OAuthAdapterOptions {
@@ -184,44 +166,11 @@ export class TwitchOAuthAdapter implements OAuthProvider {
   }
 
   /**
-   * Evidence that no enabled EventSub subscription remains for the
-   * broadcaster. The user token is already revoked at this point, so this
-   * uses a short-lived app access token (client credentials, no user
-   * grant, never persisted) to list this client's subscriptions.
-   * WebSocket subscriptions are session-bound and Twitch disables them on
-   * disconnect; only an `enabled` subscription counts as not cleared.
+   * Application-token listings cannot verify WebSocket subscription
+   * cleanup. Require independent owner verification through the
+   * existing Slice 1 recovery procedure.
    */
-  async subscriptionsCleared(signal: AbortSignal): Promise<boolean> {
-    const { status, body } = await this.tokenRequest({ grant_type: 'client_credentials' }, signal);
-    if (status !== 200) return false;
-    const appToken = appTokenWireSchema.safeParse(body);
-    if (!appToken.success) return false;
-    let cursor: string | undefined;
-    // Bounded pagination: an unbounded cursor chain is not evidence.
-    for (let page = 0; page < 10; page += 1) {
-      const url = new URL(SUBSCRIPTIONS_URL);
-      url.searchParams.set('first', '100');
-      if (cursor !== undefined) url.searchParams.set('after', cursor);
-      const response = await this.transport(url.href, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${appToken.data.access_token}`,
-          'Client-Id': this.options.clientId,
-        },
-        signal,
-      });
-      if (response.status !== 200) return false;
-      const parsed = subscriptionsWireSchema.safeParse(parseJsonBody(response.text));
-      if (!parsed.success) return false;
-      const remaining = parsed.data.data.some(
-        (row) =>
-          row.status === 'enabled' &&
-          row.condition.broadcaster_user_id === this.options.broadcasterId,
-      );
-      if (remaining) return false;
-      cursor = parsed.data.pagination?.cursor;
-      if (cursor === undefined || cursor === '') return true;
-    }
-    return false;
+  subscriptionsCleared(_signal: AbortSignal): Promise<boolean> {
+    return Promise.resolve(false);
   }
 }

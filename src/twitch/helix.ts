@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { runTwitchOperation } from './operation.js';
 
+export class HelixUnauthorizedError extends Error {
+  constructor() {
+    super('Helix authorization rejected');
+    this.name = 'HelixUnauthorizedError';
+  }
+}
 const instant = z.iso.datetime().transform((value) => Date.parse(value));
 const streamSchema = z.object({
   id: z.string().min(1).max(128),
@@ -58,24 +64,54 @@ export class HelixClient {
     private readonly provider: HelixProvider,
     private readonly access: (signal: AbortSignal) => Promise<string | undefined>,
     private readonly permitted: () => boolean,
+    private readonly refreshAccess?: (signal: AbortSignal) => Promise<string | undefined>,
   ) {}
-
   private read(kind: 'getStreams' | 'getVideos', cancel: AbortSignal): Promise<unknown> {
     return runTwitchOperation(
       async (signal) => {
-        if (!this.permitted()) throw new Error('Helix observation blocked');
-        const token = await this.access(signal);
-        if (token === undefined || signal.aborted || !this.permitted())
+        if (!this.permitted()) {
           throw new Error('Helix observation blocked');
-        const result = await this.provider[kind](this.broadcasterId, token, signal);
-        if (signal.aborted || !this.permitted()) throw new Error('Helix observation invalidated');
+        }
+
+        const token = await this.access(signal);
+
+        if (token === undefined || signal.aborted || !this.permitted()) {
+          throw new Error('Helix observation blocked');
+        }
+
+        let result: unknown;
+
+        try {
+          result = await this.provider[kind](this.broadcasterId, token, signal);
+        } catch (error) {
+          if (
+            !(error instanceof HelixUnauthorizedError) ||
+            this.refreshAccess === undefined ||
+            signal.aborted ||
+            !this.permitted()
+          ) {
+            throw error;
+          }
+
+          const refreshedToken = await this.refreshAccess(signal);
+
+          if (refreshedToken === undefined || signal.aborted || !this.permitted()) {
+            throw new Error('Helix refresh recovery blocked');
+          }
+
+          result = await this.provider[kind](this.broadcasterId, refreshedToken, signal);
+        }
+
+        if (signal.aborted || !this.permitted()) {
+          throw new Error('Helix observation invalidated');
+        }
+
         return result;
       },
       10_000,
       cancel,
     );
   }
-
   /** A successful, valid empty response is authoritative absence for this snapshot. */
   async getStreams(signal: AbortSignal): Promise<HelixStream | null> {
     const result = z
