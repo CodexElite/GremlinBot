@@ -699,7 +699,7 @@ export class DashboardLifecycle {
     channelId: string,
     built: BuiltDashboardPayload,
     now: number,
-    opts: { adminRetry?: boolean | undefined },
+    opts: { adminRetry?: boolean | undefined; nonceDiscriminator?: string | undefined },
   ): Promise<EnsureResult> {
     this.verifyEpoch();
     const searchable = await this.assertSearchable(channelId);
