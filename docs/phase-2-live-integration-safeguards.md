@@ -198,7 +198,7 @@ Tests use simulated adapters and invented IDs/titles. No Discord or Twitch netwo
 
 ## 5. Operational prerequisites
 
-Before live integration, the owner and Rune must verify:
+Before implementation or live integration, the owner and Rune must verify:
 
 - Linux Docker runtime and the existing `backup-purge.lock` protocol,
 - least-privilege runtime credential delivery and denial for unrelated accounts,
