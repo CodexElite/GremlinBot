@@ -79,17 +79,25 @@ existing safeguard preserved.
    implementation. Complete dummy or real configuration with the flag off
    constructs no Twitch session and makes no provider-shaped calls. With
    the flag on and configuration present (client ID/secret, broadcaster ID,
-   encryption key, guard files), construct the session and wire:
+   encryption key, guard files), the runtime also requires a Twitch collection
+   gate. No Twitch subscription, socket, or reconciliation work may start
+   until that gate is open. Keep it closed until all pre-collection
+   requirements below are met, including independent review of the revised
+   privacy disclosures required by [phase-2-plan.md](phase-2-plan.md).
+   Resolve the gate mechanism in decision 2 before implementation starts.
+   Wire the session with:
    - `permitsTwitch` / `permitted` from ownership, restore/purge gates and
      tombstone publish gate, rechecked after awaits as the components
      already require;
    - the shared serialized executor as the auth/session exclusion boundary,
      acquired once per unit of work — the executor is non-reentrant, so
      nested acquisition is prohibited by construction and covered by test;
-   - a coalesced scheduler poll at an initial two-second cadence driving
-     EventSub/session progress, reusing the existing operation-specific
-     deadlines (provider, welcome, keepalive, reconcile) rather than new
-     timeout values;
+   - a scheduler poll at an initial two-second cadence driving EventSub/session
+     progress. Every tick evaluates the welcome, keepalive, and backoff
+     deadlines, including while prior background work is pending. Coalesce
+     background work without coalescing deadline checks. Keepalive expiry
+     enters the existing backoff path. Reuse the existing operation-specific
+     deadlines, including provider and reconciliation timeouts;
    - dashboard `live` input from the session read path (disconnected
      session cannot report live);
    - `/status` and health from real auth/EventSub status;
@@ -142,11 +150,16 @@ shapes, plus the existing suites unchanged:
   the activation flag off → no session construction, no provider-shaped
   calls, dashboard/status honest; malformed flag values fail closed the
   same way;
+- closed Twitch collection gate (negative control): even with activation and
+  announcement collection enabled, no subscription, socket, or reconciliation
+  work starts;
 - configured startup: guard-blocked, reauthorize-required and ready states;
 - online/offline/channel.update flow into stream state, dashboard live
   input and outbox reservations (dispatch still gated off);
 - reconnect: directed handoff, unplanned loss with backoff, reconciliation
   barrier before notifications, recovered classification;
+- scheduler: each tick evaluates welcome, keepalive, and backoff deadlines
+  with prior background work held pending; keepalive expiry enters backoff;
 - refresh: single-flight, rotation persisted atomically, definitive
   rejection vs. ambiguous failure handling;
 - revoke: durable block before provider call, subscription cleanup
@@ -157,29 +170,39 @@ shapes, plus the existing suites unchanged:
 - Twitch-shaped OAuth fixtures (negative controls): raw wire responses with
   `refresh_token`, `scope`/`scopes` variants and `expires_in` normalize
   correctly under the injected clock; malformed variants fail closed;
-- concurrent setup (negative control): CLI setup attempted while the bot
-  holds publisher exclusion, and two concurrent setup attempts, both fail
-  closed without credential mutation or automatic restart;
-- cancellation: aborted operations leave no partial grant, subscription or
-  reservation state;
+- publisher exclusion (negative control): CLI setup fails while the bot
+  holds publisher exclusion, without credential mutation or automatic restart;
+- concurrent setup: the attempt that acquires exclusion proceeds; the losing
+  attempt fails without mutating credentials. Neither attempt automatically
+  restarts the bot;
+- cancellation: aborted operations leave no partial local subscription or
+  reservation state. If the OAuth exchange outcome is unknown, the staged
+  local grant stays blocked and no token becomes usable, as in
+  [auth.ts](../src/twitch/auth.ts). The owner must verify and resolve the
+  provider-side grant using the [Slice 1 recovery procedure](phase-2-slice-1.md#owner-recovery-after-incomplete-provider-cleanup)
+  before a separately authorized fresh grant can reopen the local guard;
 - negative controls for new crash-window regressions.
 
 Full local gates (tests, typecheck, lint, Prettier, build) plus CI audit and
 Docker evidence, reported with exact results and SHA. CodeRabbit first, Rune
 independent QA, PO merge authority. Merge does not authorize activation.
 
-## Resolved design decisions
+## Design decisions
 
-Resolved by Rune's plan QA (2026-12-10) and Product Owner direction; the
-activation flag remains subject to PO approval of the new configuration:
+Decisions 1 and 3 reflect Rune's plan QA (2026-12-10) and Product Owner
+direction:
 
 1. Setup entry: owner-run CLI only, bot stopped/drained, existing
    cross-process exclusion enforced, no automatic restart.
-2. Activation: explicit strict default-false environment flag, independent
-   of announcement collection; no schema/settings migration.
-3. Cadence: initial two-second coalesced scheduler tick reusing existing
-   operation-specific deadlines; no nested acquisition of the non-reentrant
-   shared executor.
+2. Activation and collection (open): the explicit strict default-false
+   activation flag is subject to Product Owner approval. Resolve how the
+   Twitch collection gate is opened before implementation starts. The gate
+   remains closed until pre-collection requirements are met.
+   `announcement_collection_enabled` gates announcement dispatch separately
+   and cannot open the Twitch gate. No schema/settings migration.
+3. Cadence: initial two-second scheduler tick with coalesced background work
+   and deadline checks on every tick; no nested acquisition of the
+   non-reentrant shared executor.
 
 Before any live use, verify the existing approved OAuth scope set and the
 archive-source disposition recorded in the Phase 2 safeguards, in addition
