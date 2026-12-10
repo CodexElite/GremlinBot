@@ -678,14 +678,16 @@ describe('dashboard lifecycle — Issue #9 follow-up (durable recovery intent)',
     gateway.failNext('delete', new Error('network down'));
     const result = await lifecycle.rebuild(owner);
     expect(result).toEqual({ outcome: 'needs-review', reason: 'delete-failed' });
-    expect(gateway.callsOf('send')).toHaveLength(1);
-    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(2);
+    expect(gateway.callsOf('send')).toHaveLength(2);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(3);
+    expect(dashboardState.get(GUILD_ID)?.message_id).toBe('1001');
     expect(outbox.listNeedsReviewDashboardEdits().map((job) => job.parkedReason)).toEqual([
       'rebuild-delete-in-progress',
     ]);
-    // The stored message vanishes: the next automatic cycle adopts
-    // the seeded stale message, but the failed deletion is still
-    // unresolved — the barrier must survive the adopt.
+    // The confirmed replacement then vanishes. The next automatic
+    // cycle adopts the remaining old dashboard, but the failed cleanup
+    // is still unresolved — the rebuild barrier must survive the adopt.
+    await gateway.deleteMessage(CHANNEL_ID, '1001');
     await gateway.deleteMessage(CHANNEL_ID, '1000');
     const adopted = await lifecycle.ensureDashboard();
     expect(adopted).toEqual({ outcome: 'delivered', action: 'adopted', messageId: 'seed-stale' });
