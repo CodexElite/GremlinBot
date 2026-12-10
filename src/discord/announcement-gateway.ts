@@ -33,11 +33,15 @@ import type { HistoryPage } from '../modules/publications/announcement-history.j
  *
  * History evidence: without Read Message History, Discord can return
  * a permission-filtered empty page that looks like exhaustion. The
- * adapter therefore checks history access before every page read and
- * throws when it is absent, so an empty page never establishes
- * absence or uniqueness on its own. (Access revoked between the
- * check and the read remains a residual risk; the search bounds and
- * exact-match rules still apply.)
+ * adapter therefore checks history access immediately before and
+ * after every page read and throws when either check fails, so a
+ * filtered page never establishes absence or uniqueness on its own
+ * and a short page only proves exhaustion with fresh access evidence
+ * on both sides of the read. (Access revoked and restored within a
+ * single read remains undetectable; search bounds and exact-match
+ * rules still apply.) The access check itself is bounded by the
+ * caller's abort signal, including an uncached channel fetch behind
+ * it.
  *
  * Outcome classification is conservative. Only a Discord response
  * that proves the request was processed and rejected counts as
@@ -72,7 +76,7 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
   private readonly rest: AnnouncementRest;
   private readonly readBotUserId: () => string;
   private readonly guildId: string;
-  private readonly canReadHistory: (channelId: string) => Promise<boolean>;
+  private readonly canReadHistory: (channelId: string, signal: AbortSignal) => Promise<boolean>;
   private readonly verifiedChannels = new Set<string>();
 
   constructor(options: {
@@ -80,7 +84,7 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
     guildId: string;
     botUserId: () => string;
     /** History-access check; absent means history evidence is never trusted. */
-    canReadHistory?: (channelId: string) => Promise<boolean>;
+    canReadHistory?: (channelId: string, signal: AbortSignal) => Promise<boolean>;
     rest?: AnnouncementRest;
   }) {
     this.readBotUserId = options.botUserId;
@@ -95,7 +99,12 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
     return this.readBotUserId();
   }
 
-  async send(channel: string, body: AnnouncementBody, signal: AbortSignal): Promise<SendResult> {
+  async send(
+    channel: string,
+    body: AnnouncementBody,
+    signal: AbortSignal,
+    fence?: () => void,
+  ): Promise<SendResult> {
     try {
       await this.verifyDestination(channel, signal);
     } catch (error) {
@@ -107,6 +116,9 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
       }
       throw error;
     }
+    // Reassert ownership/privacy/activation after the verification
+    // await, immediately before the POST. Fence failures propagate.
+    fence?.();
     try {
       const message = await this.rest.post(Routes.channelMessages(channel), { body, signal });
       return { kind: 'accepted', message };
@@ -119,18 +131,39 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
     channel: string,
     before: string | undefined,
     signal: AbortSignal,
+    fence?: () => void,
   ): Promise<HistoryPage> {
     await this.verifyDestination(channel, signal);
-    if (!(await this.canReadHistory(channel)))
+    if (!(await this.readable(channel, signal)))
       throw new Error('Announcement history access is not readable');
+    fence?.();
     const query = new URLSearchParams({ limit: String(HISTORY_PAGE_SIZE) });
     if (before !== undefined) query.set('before', before);
     const page = await this.rest.get(Routes.channelMessages(channel), { query, signal });
     if (!Array.isArray(page)) throw new Error('Discord history response was not a page');
+    // Fresh access evidence after the read: a page fetched while
+    // access was being revoked may be permission-filtered, so it
+    // cannot prove absence, uniqueness or exhaustion.
+    if (!(await this.readable(channel, signal)))
+      throw new Error('Announcement history access was lost during read');
     // A short page is authoritative exhaustion only with readable
-    // history access (checked above): Discord returns fewer than the
-    // requested limit only when no older messages remain visible.
+    // history access on both sides of the read (checked above).
     return { messages: page, exhausted: page.length < HISTORY_PAGE_SIZE };
+  }
+
+  /** History-access check bounded by the caller's abort deadline. */
+  private async readable(channel: string, signal: AbortSignal): Promise<boolean> {
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new Error('Announcement history access check aborted'));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([this.canReadHistory(channel, signal), aborted]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   private async verifyDestination(channel: string, signal: AbortSignal): Promise<void> {

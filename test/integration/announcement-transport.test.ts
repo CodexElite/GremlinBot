@@ -1,4 +1,5 @@
-import { rmSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DiscordAPIError, RateLimitError } from 'discord.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SettingsService } from '../../src/config/settings-service.js';
@@ -88,11 +89,16 @@ function fixture() {
     }),
   };
   let historyReadable = true;
+  let permissionChecks = 0;
+  let permissionScript: boolean[] | undefined;
   const gateway = new DiscordAnnouncementGateway({
     token: 'x'.repeat(59),
     guildId: FIXTURES.guildId,
     botUserId: () => bot,
-    canReadHistory: async () => historyReadable,
+    canReadHistory: async () => {
+      permissionChecks += 1;
+      return permissionScript?.shift() ?? historyReadable;
+    },
     rest,
   });
   const dispatcher = new AnnouncementDispatcher({
@@ -143,6 +149,11 @@ function fixture() {
     setHistoryReadable: (readable: boolean) => {
       historyReadable = readable;
     },
+    scriptPermission: (...sequence: boolean[]) => {
+      permissionScript = [...sequence];
+    },
+    permissionChecks: () => permissionChecks,
+    tombstoneDir: dir,
     executor,
     tombstones,
     audit,
@@ -418,31 +429,29 @@ it('parks instead of trusting permission-filtered history evidence', async () =>
   expect(f.announcements()).toEqual([expect.objectContaining({ state: 'needs_review' })]);
 });
 
-it('parks when history access is lost after a full page containing a match', async () => {
+it('parks when history access is lost during the second page read', async () => {
   const f = fixture();
   f.settings.set('announcement_collection_enabled', 'true', owner);
   await f.manual.enqueue(owner, '666666666666666666', 'Uniqueness fixture');
   f.rest.post.mockRejectedValueOnce(new Error('socket hang up'));
-  const fullPage = [
-    discordMessage('900000000000000011', 'announce:manual:666666666666666666'),
-    ...Array.from({ length: 99 }, (_, i) =>
-      discordMessage(String(900000000000000100n - BigInt(i)), 'other'),
-    ),
-  ];
-  let reads = 0;
-  f.rest.get.mockImplementation(async (route) => {
-    if (route === `/channels/${channel}`) return { id: channel, guild_id: FIXTURES.guildId };
-    reads += 1;
-    if (reads === 1) {
-      // Access is revoked before the next page: the empty filtered
-      // page that would follow must not prove uniqueness.
-      f.setHistoryReadable(false);
-      return fullPage;
-    }
-    return [];
+  // Descending IDs, newest first, exact match mid-page: uniqueness
+  // requires the second page, so the search must actually reach it.
+  const fullPage = Array.from({ length: 100 }, (_, i) => {
+    const id = String(900000000000000200n - BigInt(i));
+    return discordMessage(
+      id,
+      id === '900000000000000150' ? 'announce:manual:666666666666666666' : 'other',
+    );
   });
+  f.scriptHistory(fullPage, []);
+  // Page 1: readable before and after. Page 2: readable before,
+  // revoked during the read — the empty page proves nothing.
+  f.scriptPermission(true, true, true, false);
   await f.dispatcher.poll(signal());
-  expect(f.announcements()).toEqual([expect.objectContaining({ state: 'needs_review' })]);
+  expect(f.permissionChecks()).toBe(4);
+  const [job] = f.announcements();
+  expect(job?.state).toBe('needs_review');
+  expect(JSON.parse(job?.payload ?? '{}')).toMatchObject({ parkedReason: 'history-unavailable' });
 });
 
 it('coalesces overlapping polls and rechecks the gate inside the executor', async () => {
@@ -572,4 +581,78 @@ it('keeps an unreadable error body ambiguous instead of inferring status', async
   const f = fixture();
   f.rest.post.mockRejectedValueOnce(new SyntaxError('Unexpected end of JSON input'));
   await expect(f.gateway.send(channel, body, signal())).resolves.toEqual({ kind: 'unknown' });
+});
+
+it('reasserts activation immediately before the POST, after destination lookup', async () => {
+  const f = fixture();
+  f.settings.set('announcement_collection_enabled', 'true', owner);
+  await f.manual.enqueue(owner, '131313131313131313', 'Disable-during-lookup fixture');
+  f.rest.get.mockImplementation(async (route) => {
+    if (route === `/channels/${channel}`) {
+      f.settings.set('announcement_collection_enabled', 'false', owner);
+      return { id: channel, guild_id: FIXTURES.guildId };
+    }
+    throw new Error('unexpected history read');
+  });
+  const poller = new AnnouncementPoller({
+    dispatcher: f.dispatcher,
+    settings: f.settings,
+    isConnected: () => true,
+    onLockLost: () => undefined,
+  });
+  await poller.tick();
+  expect(f.rest.post).not.toHaveBeenCalled();
+  // Claim preserved as ambiguous evidence for owner recovery.
+  expect(f.announcements()).toEqual([expect.objectContaining({ state: 'dispatching' })]);
+});
+
+it('propagates ownership loss during destination lookup instead of posting', async () => {
+  const f = fixture();
+  f.settings.set('announcement_collection_enabled', 'true', owner);
+  await f.manual.enqueue(owner, '141414141414141414', 'Ownership fixture');
+  f.rest.get.mockImplementation(async (route) => {
+    if (route === `/channels/${channel}`) {
+      f.lock.release();
+      const replacement = new InstanceLock(f.db, 30, testLogger, f.clock);
+      expect(replacement.acquire()).toBe(true);
+      return { id: channel, guild_id: FIXTURES.guildId };
+    }
+    throw new Error('unexpected history read');
+  });
+  await expect(f.dispatcher.poll(signal())).rejects.toThrow(/ownership lost/i);
+  expect(f.rest.post).not.toHaveBeenCalled();
+});
+
+it('reasserts the privacy gate immediately before the POST', async () => {
+  const f = fixture();
+  f.settings.set('announcement_collection_enabled', 'true', owner);
+  await f.manual.enqueue(owner, '151515151515151515', 'Privacy fixture');
+  f.rest.get.mockImplementation(async (route) => {
+    if (route === `/channels/${channel}`) {
+      writeFileSync(join(f.tombstoneDir, 'restore-pending.json'), '{}');
+      return { id: channel, guild_id: FIXTURES.guildId };
+    }
+    throw new Error('unexpected history read');
+  });
+  await f.dispatcher.poll(signal());
+  expect(f.rest.post).not.toHaveBeenCalled();
+  expect(f.announcements()).toEqual([expect.objectContaining({ state: 'dispatching' })]);
+});
+
+it('bounds a stalled permission lookup by the abort deadline', async () => {
+  const gateway = new DiscordAnnouncementGateway({
+    token: 'x'.repeat(59),
+    guildId: FIXTURES.guildId,
+    botUserId: () => bot,
+    canReadHistory: () => new Promise<boolean>(() => undefined),
+    rest: {
+      post: async () => {
+        throw new Error('unexpected POST');
+      },
+      get: async () => ({ id: channel, guild_id: FIXTURES.guildId }),
+    },
+  });
+  await expect(gateway.history(channel, undefined, AbortSignal.timeout(25))).rejects.toThrow(
+    /aborted/,
+  );
 });

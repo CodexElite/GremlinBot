@@ -59,11 +59,27 @@ export interface AnnouncementBody {
  * retry would bypass the P2-D06 schedule and the fence rechecks around
  * each external call. Ambiguous outcomes are reported as `unknown` and
  * reconciled through history, never blindly retried.
+ *
+ * `fence`, when supplied, is invoked by the adapter immediately
+ * before the actual POST / history request, after any preliminary
+ * awaits (destination verification, permission checks). A fence
+ * failure propagates to the caller — it is never classified as a
+ * transport outcome.
  */
 export interface AnnouncementGateway {
   readonly botUserId: string;
-  send(channel: string, body: AnnouncementBody, signal: AbortSignal): Promise<SendResult>;
-  history(channel: string, before: string | undefined, signal: AbortSignal): Promise<HistoryPage>;
+  send(
+    channel: string,
+    body: AnnouncementBody,
+    signal: AbortSignal,
+    fence?: () => void,
+  ): Promise<SendResult>;
+  history(
+    channel: string,
+    before: string | undefined,
+    signal: AbortSignal,
+    fence?: () => void,
+  ): Promise<HistoryPage>;
 }
 
 interface Options {
@@ -141,7 +157,7 @@ export class AnnouncementDispatcher {
           )
           .get(now) as OutboxJobRow | undefined;
         if (job === undefined) return;
-        await this.process(job, fence);
+        await this.process(job, fence, gate);
       } catch (error) {
         if (!(error instanceof PublicationBlocked)) throw error;
       }
@@ -263,6 +279,17 @@ export class AnnouncementDispatcher {
       throw new PublicationBlocked();
   }
 
+  /**
+   * Reassert ownership, privacy and (for polling) current activation
+   * immediately before an external request, after any preliminary
+   * adapter awaits. Failures propagate — never classified as a
+   * transport outcome.
+   */
+  private fenceCheck(fence: Fence, gate?: () => boolean): void {
+    this.guard(fence);
+    if (gate !== undefined && !gate()) throw new PublicationBlocked();
+  }
+
   private lost(): never {
     this.stopped = true;
     this.options.lock.markLost('announcement-fence-lost');
@@ -292,14 +319,14 @@ export class AnnouncementDispatcher {
     return row === undefined ? undefined : payload.data;
   }
 
-  private async process(job: OutboxJobRow, fence: Fence): Promise<void> {
+  private async process(job: OutboxJobRow, fence: Fence, gate?: () => boolean): Promise<void> {
     const payload = this.parse(job);
     if (payload === undefined) {
       this.park(job, fence, 'invalid-reservation');
       return;
     }
     if (job.state === 'dispatching') {
-      await this.reconcile(job, payload, fence);
+      await this.reconcile(job, payload, fence, gate);
       return;
     }
     if (job.attempts >= maxAttempts) {
@@ -314,8 +341,15 @@ export class AnnouncementDispatcher {
     this.guard(fence);
     let result: SendResult;
     try {
-      result = await this.options.gateway.send(payload.channelId, this.body(payload), fence.signal);
-    } catch {
+      result = await this.options.gateway.send(
+        payload.channelId,
+        this.body(payload),
+        fence.signal,
+        () => this.fenceCheck(fence, gate),
+      );
+    } catch (error) {
+      // Fence failures propagate; they are not transport outcomes.
+      if (error instanceof LockLostError || error instanceof PublicationBlocked) throw error;
       result = { kind: 'unknown' };
     }
     this.guard(fence);
@@ -340,7 +374,7 @@ export class AnnouncementDispatcher {
         return;
       }
     }
-    await this.reconcile(sending, { ...payload, sendStarted: true }, fence);
+    await this.reconcile(sending, { ...payload, sendStarted: true }, fence, gate);
   }
 
   private body(payload: Reservation): AnnouncementBody {
@@ -493,6 +527,7 @@ export class AnnouncementDispatcher {
     job: OutboxJobRow,
     payload: Reservation,
     fence: Fence,
+    gate?: () => boolean,
   ): Promise<HistoryResult> {
     const upper = this.options.clock.now();
     try {
@@ -504,7 +539,12 @@ export class AnnouncementDispatcher {
         upper,
         fetch: async (before) => {
           this.guard(fence);
-          const page = await this.options.gateway.history(payload.channelId, before, fence.signal);
+          const page = await this.options.gateway.history(
+            payload.channelId,
+            before,
+            fence.signal,
+            () => this.fenceCheck(fence, gate),
+          );
           this.guard(fence);
           return page;
         },
@@ -516,11 +556,16 @@ export class AnnouncementDispatcher {
     }
   }
 
-  private async reconcile(job: OutboxJobRow, payload: Reservation, fence: Fence): Promise<void> {
+  private async reconcile(
+    job: OutboxJobRow,
+    payload: Reservation,
+    fence: Fence,
+    gate?: () => boolean,
+  ): Promise<void> {
     // Assign the existing uncertain claim to the current epoch without spending a new send attempt.
     this.transition(job, fence, 'dispatching', job.payload);
     const claimed = { ...job, claimed_by: fence.owner, claiming_epoch: fence.epoch };
-    const result = await this.search(claimed, payload, fence);
+    const result = await this.search(claimed, payload, fence, gate);
     this.options.db.transaction(() => {
       if (result.kind === 'found') this.complete(claimed, fence, result, true);
       else if (result.kind === 'absent' && payload.sendStarted === false) {
