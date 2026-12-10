@@ -8,7 +8,6 @@ import pino from 'pino';
 import { migrate } from '../src/db/migrations/index.js';
 import { loadTombstoneKeys, TombstoneStore } from '../src/core/tombstones.js';
 import { FileLock } from '../src/core/file-lock.js';
-import { DashboardCleanupStore } from '../src/modules/dashboard/cleanup-store.js';
 
 /** Silent logger for tests. */
 export const testLogger = pino({ level: 'silent' });
@@ -57,12 +56,6 @@ export function makeTestTombstones(clock?: Clock): {
       logger: testLogger,
     });
   return { store: reopen(), dir, reopen };
-}
-
-/** Dashboard cleanup store sharing a test data directory. Windows
- * cannot fsync directory handles; Linux tests keep the real sync. */
-export function makeTestDashboardCleanup(dir: string): DashboardCleanupStore {
-  return new DashboardCleanupStore(dir, process.platform === 'win32' ? () => undefined : undefined);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));

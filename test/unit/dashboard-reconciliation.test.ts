@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  createTestDb,
-  makeTestDashboardCleanup,
-  makeTestTombstones,
-  testLogger,
-  FIXTURES,
-} from '../helpers.js';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
@@ -63,8 +57,7 @@ function buildHarness() {
   gateway.discordShapedResponses = true;
   const dashboardState = new DashboardStateRepository(db);
   const outbox = new OutboxRepository(db);
-  const { store: tombstones, dir } = makeTestTombstones();
-  const cleanupStore = makeTestDashboardCleanup(dir);
+  const { store: tombstones } = makeTestTombstones();
   const schedule = new ScheduleService(db, {
     slots: new ScheduleSlotsRepository(db),
     instances: new ScheduleInstancesRepository(db),
@@ -88,7 +81,6 @@ function buildHarness() {
     guildId: GUILD_ID,
     outbox,
     tombstones,
-    cleanupStore,
   });
   const dispatcher = new DashboardDispatcher({
     lifecycle,

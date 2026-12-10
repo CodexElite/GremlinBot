@@ -18,11 +18,6 @@ long it keeps it, who can see it, and how to ask for it to be deleted.
 - **Dashboard state** — the channel and message IDs of the persistent
   dashboard message and a hash of its last render, so the bot can edit
   the same message in place instead of posting a new one.
-- **Dashboard cleanup inventory** — guild, channel, and message IDs for
-  dashboard copies awaiting retirement. Rebuilds replace the live
-  message first to keep the dashboard available; this separate durable
-  inventory is needed so a failed cleanup does not lose older copies,
-  including copies in a previous channel.
 - **Outbox jobs** — pending delivery jobs (for example, a dashboard
   edit waiting to be sent), so nothing is lost if the bot restarts.
 - **Audit log entries** — who did what and when (the actor's Discord
@@ -108,13 +103,6 @@ What deletion covers:
   data after a purge. Until that re-render lands, the visible message
   still shows the pre-purge text; a purge is never reported as
   complete on the strength of the dashboard having updated.
-- **Superseded dashboard messages** — person and guild purges also
-  retry every tracked dashboard copy, including copies left in an older
-  channel by a failed rebuild cleanup. A failed Discord deletion is
-  reported with its channel and message IDs for manual removal; those
-  locations remain recorded across restarts until deletion or verified
-  absence. If the inventory cannot be read, the purge is not reported
-  as successful.
 - **Backups** — a deleted identifier can still exist in a backup taken
   before the purge. Backups are predicted to age out within **7 days**
   of the newest backup that could contain the data, and the purge reply

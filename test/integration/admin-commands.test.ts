@@ -5,13 +5,7 @@ import { MessageFlags } from 'discord.js';
 import { utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi, type Mock } from 'vitest';
-import {
-  createTestDb,
-  makeTestDashboardCleanup,
-  makeTestTombstones,
-  testLogger,
-  FIXTURES,
-} from '../helpers.js';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { SettingsService } from '../../src/config/settings-service.js';
 import { SettingsRepository } from '../../src/db/repositories/settings-repository.js';
@@ -71,7 +65,6 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
   // Slice 5: one keyed tombstone store shared by the lifecycle,
   // the dispatcher, and the purge service.
   const { store: tombstones, dir: tombstoneDir } = makeTestTombstones();
-  const dashboardCleanup = makeTestDashboardCleanup(tombstoneDir);
   const lifecycle = new DashboardLifecycle({
     dashboardState,
     audit,
@@ -84,7 +77,6 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     guildId: GUILD_ID,
     outbox,
     tombstones,
-    cleanupStore: dashboardCleanup,
   });
   const lostCalls: { jobId?: number; reason: string }[] = [];
   const dispatcher = new DashboardDispatcher({
@@ -110,7 +102,6 @@ function buildHarness(opts: { channelConfigured?: boolean } = {}) {
     instances,
     outbox,
     dashboardState,
-    dashboardCleanup,
     tombstones,
     slots: new ScheduleSlotsRepository(db),
     codes: new ConfirmationCodeStore({ dir: tombstoneDir }),

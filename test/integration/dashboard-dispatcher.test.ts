@@ -3,13 +3,7 @@ import { renameSync as nodeRenameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import {
-  createTestDb,
-  makeTestDashboardCleanup,
-  makeTestTombstones,
-  testLogger,
-  FIXTURES,
-} from '../helpers.js';
+import { createTestDb, makeTestTombstones, testLogger, FIXTURES } from '../helpers.js';
 import { InstanceLock } from '../../src/core/instance-lock.js';
 import { loadTombstoneKeys, nodeTombstoneFs, TombstoneStore } from '../../src/core/tombstones.js';
 import type { TombstoneFs } from '../../src/core/tombstones.js';
@@ -65,8 +59,7 @@ function buildHarness(
   // the dispatcher — the publish gate must agree on both sides.
   // Gate-closed behaviour is covered by the Slice 5 tests below.
   // A test may substitute its own gate (P1-R24 recheck test).
-  const { store: realTombstones, dir } = makeTestTombstones();
-  const cleanupStore = makeTestDashboardCleanup(dir);
+  const { store: realTombstones } = makeTestTombstones();
   const tombstones = opts.tombstones ?? realTombstones;
   const lifecycle = new DashboardLifecycle({
     dashboardState,
@@ -80,7 +73,6 @@ function buildHarness(
     guildId: GUILD_ID,
     outbox,
     tombstones,
-    cleanupStore,
   });
   const lostCalls: { jobId?: number; reason: string }[] = [];
   const dispatcher = new DashboardDispatcher({
@@ -120,7 +112,6 @@ function buildHarness(
     owner,
     lostCalls,
     tombstones,
-    cleanupStore,
   };
 }
 
@@ -551,7 +542,6 @@ describe('dashboard dispatcher — Issue #9 follow-up (durable recovery intent)'
       guildId: GUILD_ID,
       outbox,
       tombstones,
-      cleanupStore: makeTestDashboardCleanup(dir),
     });
     const lostCalls2: { jobId?: number; reason: string }[] = [];
     const dispatcher2 = new DashboardDispatcher({

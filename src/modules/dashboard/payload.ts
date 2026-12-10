@@ -240,18 +240,15 @@ export function parseOptionalLinkUrl(
 
 /** Deterministic create nonce (P1-R13): Discord deduplicates creates
  * by (author, nonce) for a few minutes when enforce_nonce is set, so
- * a retried send returns the original message instead of posting
- * twice. The nonce is derived from the channel AND payload hash.
- * An optional operation discriminator lets intentional rebuilds use
- * a fresh nonce rather than colliding with the message they replace.
- * Capped at 25 characters, Discord's nonce limit. */
-export function createDashboardNonce(
-  channelId: string,
-  hash: string,
-  discriminator?: string,
-): string {
-  const operation = discriminator === undefined ? '' : `:${discriminator}`;
-  return payloadHash(`dashboard-create:${channelId}:${hash}${operation}`).slice(0, 25);
+ * a retried create returns the original message instead of posting
+ * twice. The nonce is derived from the channel AND the payload hash —
+ * the same intended post retried reuses it, a different channel or
+ * payload gets a different one (a bare payload hash would collide
+ * across channels). An operation ID separates distinct creates of identical
+ * content. Capped at 25 characters, Discord's nonce limit. */
+export function createDashboardNonce(channelId: string, hash: string, operationId?: string): string {
+  const scope = operationId === undefined ? '' : `:${operationId}`;
+  return payloadHash(`dashboard-create:${channelId}:${hash}${scope}`).slice(0, 25);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

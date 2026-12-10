@@ -65,8 +65,6 @@ const HONEST_LIMITS =
   'which the bot cannot rewrite — and off-host backup copies age out under the operator’s off-host ' +
   'retention, not the bot’s rotation. Neither is promised as deleted.';
 
-const MAX_REPLY_LENGTH = 2000;
-
 function formatCounts(counts: Record<string, number>): string {
   const parts = Object.entries(counts)
     .filter(([, value]) => value > 0)
@@ -74,12 +72,8 @@ function formatCounts(counts: Record<string, number>): string {
   return parts.length > 0 ? parts.join(', ') : 'none';
 }
 
-/**
- * Format a purge result without losing manual cleanup instructions
- * to Discord's reply limit. Overflow locations remain in the durable
- * inventory, which the reply directs the operator to inspect.
- */
-export function formatPurgeResult(result: PurgeResult, kind: 'person' | 'guild'): string {
+/** Shared completion / failure wording for both purge kinds. */
+function describeResult(result: PurgeResult, kind: 'person' | 'guild'): string {
   const lines = [`Tombstone: ${result.hash}`];
   if (result.completed && result.alreadyCompleted) {
     lines.push('This deletion was already completed and verified — nothing further was removed.');
@@ -113,64 +107,13 @@ export function formatPurgeResult(result: PurgeResult, kind: 'person' | 'guild')
       'The guild’s stored data is gone, including all settings — the bot now holds no configuration and must be set up again.',
     );
   }
-  if (result.dashboardCleanupUnavailable) {
+  if (result.dashboardMessageManualDelete !== undefined) {
     lines.push(
-      'The dashboard cleanup inventory is unavailable, so purge completion is NOT verified and no successful purge is reported.',
+      `The live dashboard message could not be deleted from Discord — delete it by hand: channel ${result.dashboardMessageManualDelete.channelId}, message ${result.dashboardMessageManualDelete.messageId}.`,
     );
-  }
-  const manualLocations = [
-    ...(result.dashboardCleanupManualDeletes ?? []),
-    ...(result.dashboardMessageManualDelete === undefined
-      ? []
-      : [{ guildId: '', ...result.dashboardMessageManualDelete }]),
-  ];
-  const uniqueManualLocations = [
-    ...new Map(
-      manualLocations.map((location) => [`${location.channelId}:${location.messageId}`, location]),
-    ).values(),
-  ];
-  if (uniqueManualLocations.length > 0) {
-    const header =
-      `Tracked dashboard cleanup still requires manual removal (${uniqueManualLocations.length} messages). ` +
-      'Delete the listed channel/message IDs:';
-    const details = uniqueManualLocations.map(
-      (location) => `channel ${location.channelId}, message ${location.messageId}`,
-    );
-    const included: string[] = [];
-    for (const detail of details) {
-      const remaining = details.length - included.length - 1;
-      const overflow =
-        remaining > 0
-          ? `\n${remaining} additional locations are retained in dashboard-cleanups.json beside the database; remove each manually.`
-          : '';
-      const candidate = [
-        ...lines,
-        header,
-        ...included,
-        detail,
-        ...(overflow === '' ? [] : [overflow.trimStart()]),
-        HONEST_LIMITS,
-      ].join('\n');
-      if (candidate.length > MAX_REPLY_LENGTH) break;
-      included.push(detail);
-    }
-    const omitted = details.length - included.length;
-    lines.push(header, ...included);
-    if (omitted > 0) {
-      lines.push(
-        `${omitted} additional locations are retained in dashboard-cleanups.json beside the database; remove each manually.`,
-      );
-    }
   }
   lines.push(HONEST_LIMITS);
-  const content = lines.join('\n');
-  if (content.length > MAX_REPLY_LENGTH) {
-    return [
-      `Tombstone: ${result.hash}`,
-      'Dashboard cleanup remains unresolved. Inspect dashboard-cleanups.json beside the database for all locations to remove manually; no successful purge is reported until they are resolved.',
-    ].join('\n');
-  }
-  return content;
+  return lines.join('\n');
 }
 
 /**
@@ -215,7 +158,7 @@ export async function handleOwnerPurgeUser(
     );
   }
   const result = await ctx.purge.executePerson(userId, confirm, actor.id);
-  return formatPurgeResult(result, 'person');
+  return describeResult(result, 'person');
 }
 
 /**
@@ -240,7 +183,7 @@ export async function handleOwnerPurgeGuild(
       );
     }
     const result = await ctx.purge.executeGuild(confirm, actor.id);
-    return formatPurgeResult(result, 'guild');
+    return describeResult(result, 'guild');
   }
   const preview = ctx.purge.previewGuild();
   if (!preview.enabled) {
