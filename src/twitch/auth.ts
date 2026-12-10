@@ -67,6 +67,15 @@ interface PendingAccess {
   controller: AbortController;
   result: Promise<AccessCandidate | undefined>;
   waiters: number;
+  /**
+   * Set once credential rotation has durably begun (guard `refreshing`).
+   * From that point caller cancellation must not abort the shared work:
+   * the provider may already have consumed the refresh token, so
+   * abandoning the exchange would strand the grant. Canceled callers
+   * still exit without credentials; rotation completes under its
+   * existing provider deadline and persists the replacement.
+   */
+  rotationStarted: boolean;
 }
 const hour = 60 * 60_000;
 const refreshLead = 60_000;
@@ -172,16 +181,28 @@ export class TwitchAuth {
 
   private startAccess(reason: AccessReason): PendingAccess {
     const controller = new AbortController();
-    const result = this.options
-      .exclusive(() => this.readOrRefresh(reason, controller.signal))
+    const pending: PendingAccess = {
+      reason,
+      controller,
+      // Assigned below; the exclusive callback runs after construction
+      // because the executor queues it behind current work.
+      result: Promise.resolve(undefined),
+      waiters: 0,
+      rotationStarted: false,
+    };
+    pending.result = this.options
+      .exclusive(() =>
+        this.readOrRefresh(reason, controller.signal, () => {
+          pending.rotationStarted = true;
+        }),
+      )
       .catch(() => {
         this.validUntil = 0;
         this.phase = 'reauthorize';
         return undefined;
       });
-    const pending = { reason, controller, result, waiters: 0 };
     this.pending = pending;
-    void result.then(() => {
+    void pending.result.then(() => {
       if (this.pending === pending) this.pending = undefined;
     });
     return pending;
@@ -205,8 +226,13 @@ export class TwitchAuth {
       if (cancel !== undefined) signal?.removeEventListener('abort', cancel);
       pending.waiters -= 1;
       // One cancellation must not interrupt another caller. If everyone
-      // leaves, cancel the provider work and retain the existing refresh fence.
-      if (pending.waiters === 0 && this.pending === pending) pending.controller.abort();
+      // leaves before rotation begins, cancel the provider work so an
+      // abandoned queued caller never initiates an unnecessary refresh.
+      // Once rotation has started it is no longer caller-owned: it runs
+      // to its provider deadline and persists the replacement, while
+      // canceled callers have already exited without credentials.
+      if (pending.waiters === 0 && this.pending === pending && !pending.rotationStarted)
+        pending.controller.abort();
     }
   }
 
@@ -246,6 +272,7 @@ export class TwitchAuth {
   private async readOrRefresh(
     reason: AccessReason,
     cancel?: AbortSignal,
+    onRotationStarted?: () => void,
   ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store } = this.options;
     const grant = guard.inspect();
@@ -268,7 +295,7 @@ export class TwitchAuth {
       return undefined;
     }
     const mustRefresh = reason === 'unauthorized' || pair.expiresAt - now <= refreshLead;
-    if (mustRefresh) return this.refresh(pair, generation, cancel);
+    if (mustRefresh) return this.refresh(pair, generation, cancel, onRotationStarted);
     if (reason === 'reconnect' || this.generation !== generation || now >= this.validUntil) {
       this.phase = 'validating';
       let valid: boolean;
@@ -281,7 +308,7 @@ export class TwitchAuth {
         return undefined;
       }
       if (!this.allowed(cancel)) return undefined;
-      if (!valid) return this.refresh(pair, generation, cancel);
+      if (!valid) return this.refresh(pair, generation, cancel, onRotationStarted);
       this.validUntil = clock.now() + hour;
     }
     const current = guard.inspect();
@@ -294,9 +321,14 @@ export class TwitchAuth {
     pair: TokenPair,
     generation: string,
     cancel?: AbortSignal,
+    onRotationStarted?: () => void,
   ): Promise<AccessCandidate | undefined> {
     const { clock, guard, store, provider } = this.options;
     if (!this.allowed(cancel)) return undefined;
+    // Point of no return: mark rotation before the durable guard
+    // transition so a caller canceling in this window cannot abort the
+    // shared work and strand a possibly-consumed refresh token.
+    onRotationStarted?.();
     guard.beginRefresh(generation);
     this.phase = 'refreshing';
     let replacement: TokenPair;

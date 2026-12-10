@@ -16,6 +16,7 @@ import {
   listenForOAuth,
   TWITCH_REDIRECT,
 } from '../../src/twitch/oauth-loopback.js';
+import { HelixClient, HelixUnauthorizedError } from '../../src/twitch/helix.js';
 import { TokenCipher, TwitchTokenStore } from '../../src/twitch/token-store.js';
 import { applyRestoreGate } from '../../src/core/restore-gate.js';
 import { createTestDb } from '../helpers.js';
@@ -731,6 +732,58 @@ describe('QA-24-07 through QA-24-09', () => {
     validation.release();
     expect(await pending).toBe(fixturePair.accessToken);
     expect(f.provider.refresh).not.toHaveBeenCalled();
+  });
+
+  it('completes rotation when a notification supersedes the poll that triggered refresh', async () => {
+    const f = fixture();
+    const generation = f.grant();
+    // Background poll: Helix rejects the current token with 401, which
+    // starts a credential rotation that stays in flight until released.
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => (releaseRefresh = resolve));
+    let refreshSignal: AbortSignal | undefined;
+    f.provider.refresh.mockImplementation(async (_token, signal) => {
+      refreshSignal = signal;
+      await refreshGate;
+      return rotated;
+    });
+    f.provider.validate.mockResolvedValue(validatedIdentity);
+    const helixCalls: string[] = [];
+    const helix = new HelixClient(
+      identity.broadcasterId,
+      {
+        getStreams: async (_broadcaster, token) => {
+          helixCalls.push(token);
+          throw new HelixUnauthorizedError();
+        },
+        getVideos: async () => ({ data: [] }),
+      },
+      (signal) => f.auth.access('periodic', signal),
+      () => true,
+      (signal) => f.auth.access('unauthorized', signal),
+    );
+    const poll = new AbortController();
+    const observation = helix.getStreams(poll.signal);
+    await vi.waitFor(() => expect(f.provider.refresh).toHaveBeenCalledOnce());
+    expect(f.guard.inspect()).toMatchObject({ state: 'refreshing', generation });
+
+    // A notification supersedes the background poll mid-rotation. The
+    // canceled observation exits without credentials or a Helix retry,
+    // and must not abort the already-started rotation.
+    poll.abort();
+    await expect(observation).rejects.toThrow();
+    expect(refreshSignal!.aborted).toBe(false);
+    expect(helixCalls).toEqual([fixturePair.accessToken]);
+
+    // Rotation completes safely: replacement persisted, guard active,
+    // and subsequent authorized access uses the replacement token.
+    releaseRefresh();
+    await vi.waitFor(() =>
+      expect(f.guard.inspect()).toMatchObject({ state: 'active', generation }),
+    );
+    expect(f.store.load(generation)).toMatchObject({ accessToken: rotated.accessToken });
+    expect(await f.auth.access('periodic')).toBe(rotated.accessToken);
+    expect(f.provider.refresh).toHaveBeenCalledOnce();
   });
 
   it('keeps the local pair deleted and the same block after failed subscription cleanup', async () => {
