@@ -372,10 +372,16 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(result.action).toBe('created');
     expect(result.messageId).not.toBe('1000');
     expect(result.messageId).not.toBe('seed-stale');
-    const sendIndex = gateway.calls.findIndex((call) => call.op === 'send' && call.channelId === CHANNEL_ID);
-    const deleteIndex = gateway.calls.findIndex((call) => call.op === 'delete' && call.channelId === CHANNEL_ID);
-    expect(sendIndex).toBeGreaterThanOrEqual(0);
-    expect(deleteIndex).toBeGreaterThan(sendIndex);
+    const sendIndices = gateway.calls
+      .map((call, index) => ({ call, index }))
+      .filter(({ call }) => call.op === 'send' && call.channelId === CHANNEL_ID)
+      .map(({ index }) => index);
+    const replacementSendIndex = sendIndices.at(-1);
+    const firstDeleteIndex = gateway.calls.findIndex(
+      (call) => call.op === 'delete' && call.channelId === CHANNEL_ID,
+    );
+    expect(replacementSendIndex).toBeGreaterThanOrEqual(0);
+    expect(firstDeleteIndex).toBeGreaterThan(replacementSendIndex!);
     const remaining = gateway.messagesIn(CHANNEL_ID);
     expect(remaining.map((m) => m.id)).toEqual(['human-1', result.messageId]);
     expect(dashboardState.get(GUILD_ID)?.message_id).toBe(result.messageId);
