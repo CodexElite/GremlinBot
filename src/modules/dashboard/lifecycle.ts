@@ -1283,8 +1283,8 @@ export class DashboardLifecycle {
     // dashboard. A failed or ambiguous create must never leave the channel
     // empty. Scope the nonce to this rebuild's pre-existing message set:
     // an intentional rebuild must not reuse the nonce of the message it
-    // is replacing (Discord may deduplicate that POST to the deleted
-    // message and return an unusable 10008).
+    // is replacing (Discord may deduplicate the POST and return the old
+    // message instead of creating a fresh replacement).
     const rebuildNonce = `rebuild:${[...toDelete.keys()].sort().join(',') || 'empty'}`;
     const created = await this.createFresh(
       configured.channelId,
