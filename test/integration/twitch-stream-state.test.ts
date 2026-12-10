@@ -1279,4 +1279,27 @@ describe('Issue #26 observed classification after transaction failure', () => {
     expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 1 });
     expect(f.announcements()).toEqual([]);
   });
+
+  it('does not extend the original deadline when a retry fails again', async () => {
+    const f = fixture();
+    f.settings.set('late_announce_enabled', 'false', owner);
+    f.provider.getStreams.mockResolvedValue(live());
+    rejectDashboardEnqueue(f);
+    await expect(f.state.ingest(online('no-extension', 'stream-1'), signal())).rejects.toThrow(
+      'fixture dashboard insert',
+    );
+    // A second failure inside the original window must not move the deadline.
+    f.clock.now.mockReturnValue(epoch + 20_000);
+    await expect(f.state.poll(signal())).rejects.toThrow('fixture dashboard insert');
+    expect(f.count('streams')).toBe(0);
+    expect(f.announcements()).toEqual([]);
+    f.db.exec('DROP TRIGGER fixture_reject_dashboard');
+    // Beyond the original 30s deadline the evidence is expired, even though
+    // the retry failed only 10s ago.
+    f.clock.now.mockReturnValue(epoch + 30_001);
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+    await f.state.reconcile(signal());
+    expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 1 });
+    expect(f.announcements()).toEqual([]);
+  });
 });

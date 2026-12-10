@@ -322,16 +322,31 @@ export class TwitchStreamState {
       // slot so a same-process poll or reconnect reconciliation classifies
       // the stream as observed instead of recovered. The evidence is
       // in-memory only: restart loses it, a privacy transition clears it
-      // (syncPrivacy), and the retry window bounds its validity.
+      // (syncPrivacy), and the retry window bounds its validity. Retrying
+      // the same event keeps the original deadline; only a genuinely newer
+      // observation earns a fresh window.
       const now = this.options.clock.now();
       const retry = this.onlineRetry;
-      if (retry === undefined || retry.expires <= now || event.startedAt >= retry.event.startedAt)
+      if (
+        retry !== undefined &&
+        retry.event.streamId === event.streamId &&
+        retry.event.startedAt === event.startedAt &&
+        now < retry.expires
+      ) {
+        retry.due = now + onlineRetryMs;
+        retry.confirmed = true;
+      } else if (
+        retry === undefined ||
+        retry.expires <= now ||
+        event.startedAt >= retry.event.startedAt
+      ) {
         this.onlineRetry = {
           event,
           due: now + onlineRetryMs,
           expires: now + onlineRetryWindow,
           confirmed: true,
         };
+      }
       throw error;
     }
     if (this.onlineRetry?.event.streamId === event.streamId) this.onlineRetry = undefined;
