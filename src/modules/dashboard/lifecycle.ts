@@ -811,6 +811,7 @@ export class DashboardLifecycle {
     channelId: string,
     built: BuiltDashboardPayload,
     now: number,
+    nonceDiscriminator?: string,
   ): Promise<EnsureResult> {
     this.verifyEpoch();
     this.refreshLivePayload(built, now);
@@ -833,7 +834,7 @@ export class DashboardLifecycle {
       // instead of creating a duplicate.
       sent = await this.deps.gateway.sendMessage(channelId, {
         ...built.message,
-        nonce: createDashboardNonce(channelId, built.hash),
+        nonce: createDashboardNonce(channelId, built.hash, nonceDiscriminator),
       });
     } catch (error) {
       this.rethrowIfLockLost(error);
@@ -1291,14 +1292,45 @@ export class DashboardLifecycle {
         );
       }
     }
-    // All deletions confirmed: clear the stored identity, then create.
-    // A partial deletion failure above returns before this point, so
-    // no automatic create can run while one is unresolved (P1-R12) —
-    // and the review gate blocks automatic creates from other cycles
-    // until an admin operation completes.
-    this.clearStoredMessage();
-    const created = await this.createFresh(configured.channelId, built, now);
-    if (created.outcome === 'delivered') this.resolveReviewGate();
+    // Create and persist the replacement BEFORE deleting any existing
+    // dashboard. A failed or ambiguous create must never leave the channel
+    // empty. Scope the nonce to this rebuild's pre-existing message set:
+    // an intentional rebuild must not reuse the nonce of the message it
+    // is replacing (Discord may deduplicate that POST to the deleted
+    // message and return an unusable 10008).
+    const rebuildNonce = `rebuild:${[...toDelete.keys()].sort().join(',') || 'empty'}`;
+    const created = await this.createFresh(
+      configured.channelId,
+      built,
+      now,
+      rebuildNonce,
+    );
+    if (created.outcome !== 'delivered' || created.messageId === undefined) {
+      return this.complete(created, built);
+    }
+
+    // The replacement is now confirmed and its identity persisted.
+    // Only now remove the older dashboard copies. If cleanup fails,
+    // keep the replacement active and park review rather than losing
+    // the dashboard or attempting another create automatically.
+    for (const target of toDelete.values()) {
+      if (target.id === created.messageId) continue;
+      this.verifyEpoch();
+      try {
+        await this.deps.gateway.deleteMessage(target.channelId, target.id);
+      } catch (error) {
+        this.rethrowIfLockLost(error);
+        if (isUnknownMessage(error)) continue;
+        return this.complete(
+          this.needsReview('delete-failed', {
+            error: describeDiscordError(error),
+            messageId: target.id,
+          }),
+          built,
+        );
+      }
+    }
+    this.resolveReviewGate();
     return this.complete(created, built);
   }
 
