@@ -74,6 +74,7 @@ import {
 import { actorFromInteraction, resolveActorTier, tierSatisfies } from './tiers.js';
 import { handleOwnerPurgeGuild, handleOwnerPurgeUser } from './purge-commands.js';
 import type { ManualAnnouncements } from '../publications/manual-announcements.js';
+import type { AnnouncementDispatcher } from '../publications/announcement-dispatcher.js';
 import type { PurgeService } from '../privacy/purge-service.js';
 
 /** Everything a command handler needs; assembled once in `src/index.ts`. */
@@ -89,6 +90,12 @@ export interface AdminCommandContext {
   /** Deletion purges (Slice 5, P1-11): owner-only, via `/owner purge`. */
   purge: PurgeService;
   announcements?: Pick<ManualAnnouncements, 'enqueue'>;
+  /**
+   * Parked announcement disposition (Issue #40). The dispatcher
+   * re-enforces tier and gate rules server-side, including
+   * owner-only read-only recheck under a hard gate.
+   */
+  announcementReview?: Pick<AnnouncementDispatcher, 'disposition'>;
 }
 
 /** The actor shape the services enforce at runtime (P1-28). */
@@ -585,7 +592,11 @@ function requiredTierFor(interaction: ChatInputCommandInteraction): ActorTier {
  */
 function needsDefer(interaction: ChatInputCommandInteraction): boolean {
   try {
-    if (interaction.commandName === 'dashboard' || interaction.commandName === 'announce')
+    if (
+      interaction.commandName === 'dashboard' ||
+      interaction.commandName === 'announce' ||
+      interaction.commandName === 'announce-review'
+    )
       return true;
     // `/owner purge` scans the database, writes a tombstone, and
     // serializes through the dispatcher executor (Slice 5) — well
@@ -815,6 +826,26 @@ async function dispatchCommand(
         interaction.options.getString('message', true),
       );
       return result === 'queued' ? 'Announcement queued.' : 'Announcement already queued.';
+    }
+    case 'announce-review': {
+      if (ctx.announcementReview === undefined)
+        throw new ValidationError('Announcement review is temporarily unavailable.');
+      const subcommand = interaction.options.getSubcommand(true);
+      if (subcommand !== 'recheck' && subcommand !== 'abandon')
+        throw new ValidationError(`Unknown subcommand "${subcommand}".`);
+      const jobId = interaction.options.getInteger('job', true);
+      if (!Number.isSafeInteger(jobId) || jobId < 1)
+        throw new ValidationError('Job ID must be a positive integer.');
+      await ctx.announcementReview.disposition(
+        actorFromInteraction(interaction),
+        jobId,
+        subcommand,
+        new AbortController().signal,
+      );
+      const job = ctx.outbox.getById(jobId);
+      if (job === undefined || job.kind !== 'announce')
+        return `No announcement job #${jobId} was found.`;
+      return `Announcement job #${jobId}: ${job.state.replace('_', ' ')}. See /status for counts.`;
     }
     case 'privacy':
       return handlePrivacy(ctx);

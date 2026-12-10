@@ -42,20 +42,25 @@ const maxAttempts = delays.length + 1;
 const owns = `AND ? = (SELECT owner_instance_id FROM instance_lock WHERE id = 1)
   AND ? = (SELECT ownership_epoch FROM instance_lock WHERE id = 1)`;
 
-type SendResult =
+export type SendResult =
   | { kind: 'accepted'; message: unknown }
   | { kind: 'not-delivered'; permanent?: boolean; retryAfterMs?: number }
   | { kind: 'unknown' };
 
-interface AnnouncementBody {
+export interface AnnouncementBody {
   embeds: [{ title: string; footer: { text: string } }];
   content?: string;
   allowed_mentions: { parse: []; roles?: string[] };
 }
 
-/** Dummy-only publication adapter. One send call makes at most one POST attempt. */
-export interface SimulatedAnnouncementGateway {
-  readonly simulated: true;
+/**
+ * Publication transport port. One send call makes at most one POST
+ * attempt: the adapter must not retry internally, because a transport
+ * retry would bypass the P2-D06 schedule and the fence rechecks around
+ * each external call. Ambiguous outcomes are reported as `unknown` and
+ * reconciled through history, never blindly retried.
+ */
+export interface AnnouncementGateway {
   readonly botUserId: string;
   send(channel: string, body: AnnouncementBody, signal: AbortSignal): Promise<SendResult>;
   history(channel: string, before: string | undefined, signal: AbortSignal): Promise<HistoryPage>;
@@ -74,7 +79,7 @@ interface Options {
   /** The same serialized executor used by purge and the existing dashboard lifecycle. */
   runExclusive<T>(work: () => Promise<T>): Promise<T>;
   guildId: string;
-  gateway: SimulatedAnnouncementGateway;
+  gateway: AnnouncementGateway;
 }
 
 interface Fence {
@@ -87,16 +92,31 @@ interface Fence {
 
 class PublicationBlocked extends Error {}
 
-/** Fenced announcement dispatch. The normal bot installs no announcement gateway in this slice. */
+/**
+ * Whether the announcement consumer may poll. Collection and consumer
+ * activation are one owner decision for this deployment: the gate
+ * stays unset until the Product Owner approves activation, so a
+ * default startup sends nothing (safe disabled startup, Issue #40).
+ * Disposition is deliberately not gated by this — owner-only
+ * under-gate recovery must work while collection is off.
+ */
+export function announcementDispatchEnabled(settings: Pick<SettingsService, 'get'>): boolean {
+  return settings.get('announcement_collection_enabled') === 'true';
+}
+
+/**
+ * Fenced announcement dispatch. Production composition installs the
+ * Discord transport adapter, but polling stays disabled until the
+ * owner enables announcement collection (Issue #40); disposition
+ * (including owner-only under-gate read-only recovery) is available
+ * regardless, because recovery must work while collection is off.
+ */
 export class AnnouncementDispatcher {
   private stopped = false;
 
   constructor(private readonly options: Options) {
-    if (
-      options.gateway.simulated !== true ||
-      !snowflake.safeParse(options.gateway.botUserId).success
-    )
-      throw new Error('Invalid simulated announcement gateway');
+    if (!snowflake.safeParse(options.gateway.botUserId).success)
+      throw new Error('Invalid announcement gateway');
   }
 
   /** Claim or reconcile one eligible job under the shared purge exclusion. */

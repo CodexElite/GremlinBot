@@ -341,6 +341,20 @@ export class OutboxRepository {
     return row.n;
   }
 
+  /**
+   * IDs of parked jobs of a kind, oldest first, bounded. /status
+   * shows these so an operator can address `/announce-review` at a
+   * specific job; IDs only, never payload content.
+   */
+  parkedJobIds(kind: string, limit = 10): number[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id FROM outbox_jobs WHERE kind = ? AND state = 'needs_review' ORDER BY created_at, id LIMIT ?",
+      )
+      .all(kind, limit) as Array<{ id: number }>;
+    return rows.map((row) => row.id);
+  }
+
   /** Read one job by id. Returns undefined when no such job exists. */
   getById(jobId: number): OutboxJobRow | undefined {
     return this.db.prepare('SELECT * FROM outbox_jobs WHERE id = ?').get(jobId) as

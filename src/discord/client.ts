@@ -43,6 +43,8 @@ export interface BotStatus {
     pending: number;
     dispatching: number;
     needsReview: number;
+    /** Parked job IDs (bounded), so /announce-review can address one. */
+    needsReviewIds?: number[];
     dead: number;
     recovery: { delivered: number; missing: number; uncertain: number };
   };
@@ -139,11 +141,16 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     `Tombstone file: ${tombstoneFile} · ${status.tombstones.unfinished} unfinished purge(s)${status.tombstones.unverifiable > 0 ? ` · ${status.tombstones.unverifiable} unverifiable` : ''}${status.tombstones.restorePending ? ' · RESTORE PENDING — publishing refused until tombstones are re-applied' : ''}${status.tombstones.degraded ? ' · DEGRADED — tombstone persistence unverified, publishing refused until the ledger is verified' : ''}`,
   ];
   const announcements = status.announcementJobs;
-  if (announcements !== undefined)
+  if (announcements !== undefined) {
     lines.push(
       `Announcement jobs: ${announcements.pending} pending · ${announcements.dispatching} dispatching · ${announcements.needsReview} need review · ${announcements.dead} dead`,
       `Announcement recovery: ${announcements.recovery.delivered} adopted · ${announcements.recovery.missing} confirmed missing · ${announcements.recovery.uncertain} uncertain`,
     );
+    if (announcements.needsReviewIds !== undefined && announcements.needsReviewIds.length > 0)
+      lines.push(
+        `Parked announcement jobs: ${announcements.needsReviewIds.map((id) => `#${id}`).join(', ')} — use /announce-review`,
+      );
+  }
   if (status.tombstones.twitchHistoryDegraded)
     lines.push('Twitch history: DEGRADED — purge completion evidence unavailable');
   return lines.join('\n');
