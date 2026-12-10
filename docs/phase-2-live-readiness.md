@@ -63,9 +63,14 @@ Preserve the existing safeguards and PR #38 retry bounds.
 The PO approved the readiness assessment in conversation. The six
 architectural decisions recorded in #33/#35 remain binding; see the
 [safeguards design](phase-2-live-integration-safeguards.md).
-No blocker to simulated implementation. Live activation remains blocked
+Existing implementation authorization gates remain in force: under P2-D02,
+Slice 1 requires provider-side verification and explicit PO authorization
+unless the proposed gate amendment is independently reviewed and approved.
+Live activation remains blocked
 until runtime isolation, OAuth path, guild permissions, guard verification
-and privacy approval are demonstrated. No provider calls or real
+and privacy approval are demonstrated. Before collection, verify that retention
+catches up overdue records at startup and that person purge cannot reset the
+approved terminal-failure retention clock. No provider calls or real
 credentials were used in this review. No runtime code changes or fresh
 test results are claimed. Step 2 merge remains subject to Step 1 verification
 and PO approval.
