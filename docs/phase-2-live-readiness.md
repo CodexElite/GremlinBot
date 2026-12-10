@@ -63,9 +63,11 @@ Preserve the existing safeguards and PR #38 retry bounds.
 The PO approved the readiness assessment in conversation. The six
 architectural decisions recorded in #33/#35 remain binding; see the
 [safeguards design](phase-2-live-integration-safeguards.md).
-Existing implementation authorization gates remain in force: under P2-D02,
-Slice 1 requires provider-side verification and explicit PO authorization
-unless the proposed gate amendment is independently reviewed and approved.
+Existing implementation authorization gates remain in force. Under P2-D02,
+provider-side verification is required before Slice 1 unless the proposed
+amendment is independently reviewed and approved by the PO. That amendment
+changes only verification timing. Explicit PO authorization to begin Slice 1
+is required in either case.
 Live activation remains blocked
 until runtime isolation, OAuth path, guild permissions, guard verification
 and privacy approval are demonstrated. Before collection, verify that retention
