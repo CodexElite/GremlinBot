@@ -65,7 +65,8 @@ architectural decisions recorded in #33/#35 remain binding; see the
 [safeguards design](phase-2-live-integration-safeguards.md).
 Existing implementation authorization gates remain in force. Under P2-D02,
 provider-side verification is required before Slice 1 unless the proposed
-amendment is independently reviewed and approved by the PO. That amendment
+amendment receives Rune's independent review and PO approval as required by the
+[Phase 2 plan](phase-2-plan.md). That amendment
 changes only verification timing. Explicit PO authorization to begin Slice 1
 is required in either case.
 Live activation remains blocked
