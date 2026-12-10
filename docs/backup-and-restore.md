@@ -50,9 +50,11 @@ Backups live on the dedicated `bot-backups` volume mounted at
 (R2-008.3). To verify they survive the operations that must never take
 them:
 
-1. `docker compose down` — **without `-v`** (never `down -v`: it
+1. For an existing deployment, follow the external guard below. Never use
+   `docker compose down -v` (it
    deletes the volumes).
-2. `docker compose up --build -d` (image rebuild).
+2. Start only the exact guard-verified image after separate operator approval;
+   do not rebuild it after verification.
 3. Confirm the backups are still in `/backups` (`docker compose exec
 bot ls /backups`) and that a new nightly run appends to the same
    rotation.

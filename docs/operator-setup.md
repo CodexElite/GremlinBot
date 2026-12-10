@@ -150,7 +150,7 @@ schedule is first loaded (`/schedule template add`).
 
 ## 5. Start, stop, and confirm healthy startup
 
-**Docker path (the only accepted runtime for the acceptance run):**
+**Docker path (initial empty-volume setup only; existing deployments use the guard below):**
 
 ```bash
 docker compose up --build -d     # start (detached)
@@ -185,17 +185,18 @@ command is missing in Discord after a start, restart the bot once
 more and check the log for a registration error — do not re-register
 by hand.
 
-**Updating the deployment:** `docker compose down` (without `-v`) and
-then `docker compose up --build -d`. The named volumes
-`gremlinbot_bot-data` and `gremlinbot_bot-backups` survive that
-sequence; the database at `/app/data/saber-lounge.db` and the backups
-in `/backups` are preserved.
+**Updating the deployment:** use the external Linux deployment guard in
+[backup and restore](backup-and-restore.md#deployment-and-snapshot-guard-issue-35-design-implementation)
+before replacing an existing image. Build the exact target before the guard;
+start only the approved image without rebuilding after verification. Preserve
+both named volumes. A blocked guard is not permission to start.
 
 ## 6. Repeat runs
 
 1. `git pull` (or copy the new snapshot) and confirm the baseline
    commit.
-2. `docker compose up --build -d` (rebuilds inside the image).
+2. For an existing deployment, follow the external guard procedure above;
+   do not rebuild or replace the verified target after the guard passes.
 3. Start and run the Part A checks in `test/acceptance.md`.
 4. Never copy a `.env` from another machine, and never reuse the
    SaberLoungeGremlin token.
@@ -208,7 +209,7 @@ in `/backups` are preserved.
   development path only; it does not count as an acceptance run.
 - **Never `docker compose down -v`.** It deletes the data and backup
   volumes — the database, the tombstone file, and every backup. The
-  update sequence is `down` (no `-v`) then `up --build -d`.
+  update sequence is the external Linux guard procedure above.
 - **Never run two instances.** The kernel publisher lock and the DB
   epoch fencing will refuse the second one — that refusal is correct
   behaviour, not a bug. If a start fails with "another bot process
@@ -231,3 +232,11 @@ in `/backups` are preserved.
   live run is complete — but do not claim Phase 1 is accepted:
   formal acceptance and baseline tagging remain pending Rune's
   independent review.
+
+## Phase 2 private live-test preparation
+
+The Product Owner selected the Raspberry Pi as the Linux Docker runtime and
+confirmed that the existing private test guild remains in use. Follow the
+[Step 1 readiness checklist](phase-2-live-readiness.md) before any separately
+approved activation. The Phase 1 PC instructions above are historical context,
+not authorization to deploy Phase 2.
