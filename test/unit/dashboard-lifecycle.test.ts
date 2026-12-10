@@ -350,7 +350,7 @@ describe('dashboard lifecycle — channel change (P1-22)', () => {
 });
 
 describe('dashboard lifecycle — rebuild (P1-32)', () => {
-  it('deletes the stored message and other dashboard-shaped messages, then posts fresh', async () => {
+  it('posts and persists a replacement before deleting old dashboard messages', async () => {
     const { lifecycle, gateway, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
@@ -372,6 +372,10 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     expect(result.action).toBe('created');
     expect(result.messageId).not.toBe('1000');
     expect(result.messageId).not.toBe('seed-stale');
+    const sendIndex = gateway.calls.findIndex((call) => call.op === 'send' && call.channelId === CHANNEL_ID);
+    const deleteIndex = gateway.calls.findIndex((call) => call.op === 'delete' && call.channelId === CHANNEL_ID);
+    expect(sendIndex).toBeGreaterThanOrEqual(0);
+    expect(deleteIndex).toBeGreaterThan(sendIndex);
     const remaining = gateway.messagesIn(CHANNEL_ID);
     expect(remaining.map((m) => m.id)).toEqual(['human-1', result.messageId]);
     expect(dashboardState.get(GUILD_ID)?.message_id).toBe(result.messageId);
@@ -389,8 +393,31 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
     gateway.failNext('delete', new Error('network down'));
     const result = await lifecycle.rebuild(owner);
     expect(result).toEqual({ outcome: 'needs-review', reason: 'delete-failed' });
-    expect(gateway.callsOf('send')).toHaveLength(1);
-    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(2);
+    // The replacement is already active; failed cleanup leaves old
+    // copies visible but never removes the only working dashboard.
+    expect(gateway.callsOf('send')).toHaveLength(2);
+    expect(gateway.messagesIn(CHANNEL_ID)).toHaveLength(3);
+    expect(dashboardState.get(GUILD_ID)?.message_id).toBe('1001');
+  });
+
+  it('a failed replacement create preserves every existing dashboard message', async () => {
+    const { lifecycle, gateway, owner, dashboardState } = buildHarness();
+    await lifecycle.ensureDashboard();
+    gateway.seed(
+      CHANNEL_ID,
+      dashboardMessageShape('seed-stale', CHANNEL_ID, BOT_ID, {
+        timestamp: '2026-12-01T19:00:00.000Z',
+      }),
+    );
+    gateway.failNext('send', new Error('Discord create failed'));
+    const result = await lifecycle.rebuild(owner);
+    expect(result).toEqual({ outcome: 'needs-review', reason: 'create-failed' });
+    expect(gateway.callsOf('delete')).toHaveLength(0);
+    expect(gateway.messagesIn(CHANNEL_ID).map((message) => message.id)).toEqual([
+      '1000',
+      'seed-stale',
+    ]);
+    expect(dashboardState.get(GUILD_ID)?.message_id).toBe('1000');
   });
 
   it('a member cannot rebuild', async () => {
