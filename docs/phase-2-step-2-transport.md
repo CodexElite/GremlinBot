@@ -15,6 +15,17 @@ The fenced outbox, dispatcher, P2-D06 retry policy, bounded history search and o
 
 Preserved unchanged: explicit allowed mentions, pinned destination/marker, P2-D06, ownership/privacy fences, no blind retries, no POST under a hard gate, dashboard behaviour, frozen schema, dependencies and workflows.
 
+## Rune QA corrections
+
+Independent QA required six corrections before approval; all are implemented with regression tests:
+
+1. **Destination authentication.** The adapter verifies the pinned channel belongs to the configured guild before any send or history read, failing closed: foreign channel is permanent proven non-delivery, unverifiable channel is P2-D06 proven non-delivery, history reads throw. Verified channels are cached per process (a channel cannot move guilds; a configuration change pins a new ID and is verified separately).
+2. **Permission-filtered history.** History access is checked before every page read; without Read Message History the read throws, so a filtered empty page never establishes absence or uniqueness — including a match on a full page followed by an inaccessible page, which parks.
+3. **Gate recheck and coalescing.** Polling goes through a single-flight poller; overlapping scheduler ticks coalesce instead of accumulating, and connection + collection are rechecked inside the executor turn, so disabling collection while a poll is queued prevents new claims. Read-only disposition remains available while disabled.
+4. **Bounded transport lifetime.** Poll and disposition carry a 60-second abort timeout, which also caps shutdown drain on the shared executor. A timeout proves nothing about delivery and never marks ownership lost; the durable ambiguous claim is preserved.
+5. **Interrupted-claim recovery.** `/announce-review recheck` also addresses `dispatching` rows, owner-only and read-only, while collection is disabled or a known hard gate stands: exact evidence is adopted, unresolved evidence parks, abandonment is refused, no POST and no marker clearing. `/status` lists interrupted job IDs.
+6. **Unreadable error bodies.** If a 4xx body cannot be parsed, `@discordjs/rest` loses the HTTP status before the adapter sees it; that proven rejection is conservatively treated as ambiguous and reconciles or parks. No status is inferred from generic exceptions.
+
 ## Evidence
 
 Mocked REST responses in Discord's actual shape (`test/integration/announcement-transport.test.ts`): send outcome classification; history paging and exhaustion; manual dispatch delivered once with duplicate suppression; automatic stream dispatch with exact marker and mentions policy; ambiguous outcome adopted via exact history match with a single POST; ambiguous outcome parked when history cannot prove the result; dispatch disabled until collection is enabled; `/announce-review recheck` routing through disposition to adoption. Full suite, typecheck, lint, Prettier and build results are recorded in the PR; audit and Docker gates run in CI.
@@ -24,3 +35,4 @@ Mocked REST responses in Discord's actual shape (`test/integration/announcement-
 - Activation still requires Issue #39 disposition and explicit Product Owner approval; enabling `announcement_collection_enabled` is that approval's mechanism, not a side effect of merging.
 - Automatic reservations still depend on Twitch live wiring, which is a later step; this transport serves manual and already-reserved automatic jobs alike.
 - The bot user ID falls back to the configured client ID before login (the application ID is the bot user ID); after login the live user ID is preferred.
+- History access revoked between the access check and the page read can still produce a filtered page; search bounds and exact-match rules limit the consequence to parking or a uniqueness assumption the evidence cannot fully prove.

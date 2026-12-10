@@ -17,14 +17,39 @@ import type { HistoryPage } from '../modules/publications/announcement-history.j
  * the fence rechecks around each external call stay authoritative.
  * A transport-level retry here would bypass both.
  *
+ * Destination authentication: before any send or history read, the
+ * pinned channel is verified to belong to the configured guild. The
+ * reservation's guild field and the command router's guild check do
+ * not authenticate the destination itself; without this check a
+ * misconfigured channel ID could disclose announcement text in
+ * another guild the bot can post to. Verification fails closed:
+ * a foreign channel is proven non-delivery (permanent — the pinned
+ * destination cannot become correct), an unverifiable channel is
+ * proven non-delivery under P2-D06 backoff, and history reads throw
+ * so the dispatcher parks incomplete evidence. A channel cannot move
+ * between guilds, so verified channels are cached for the process
+ * lifetime; a configuration change pins a different channel ID and
+ * is verified separately.
+ *
+ * History evidence: without Read Message History, Discord can return
+ * a permission-filtered empty page that looks like exhaustion. The
+ * adapter therefore checks history access before every page read and
+ * throws when it is absent, so an empty page never establishes
+ * absence or uniqueness on its own. (Access revoked between the
+ * check and the read remains a residual risk; the search bounds and
+ * exact-match rules still apply.)
+ *
  * Outcome classification is conservative. Only a Discord response
  * that proves the request was processed and rejected counts as
  * proven non-delivery; a rate limit is proven non-delivery with its
  * Retry-After. Server errors, network failures and aborts are
  * ambiguous (`unknown`) and reconcile through history — never a
- * blind retry. History reads throw on any failure; the dispatcher
- * parks the job `needs_review` rather than treating an incomplete
- * read as absence.
+ * blind retry. One documented limitation: if a 4xx response body
+ * cannot be read or parsed, `@discordjs/rest` loses the HTTP status
+ * before this adapter sees the error, so that proven rejection is
+ * conservatively reported `unknown` and reconciles or parks instead
+ * of dead-lettering. No status is ever inferred from a generic
+ * exception.
  *
  * Nothing here logs request bodies or credentials.
  */
@@ -32,17 +57,35 @@ import type { HistoryPage } from '../modules/publications/announcement-history.j
 /** The slice of the REST client this adapter uses; injectable for tests. */
 export interface AnnouncementRest {
   post(route: string, options: { body: unknown; signal: AbortSignal }): Promise<unknown>;
-  get(route: string, options: { query: URLSearchParams; signal: AbortSignal }): Promise<unknown>;
+  get(route: string, options: { query?: URLSearchParams; signal: AbortSignal }): Promise<unknown>;
 }
 
 const HISTORY_PAGE_SIZE = 100;
 
+class DestinationError extends Error {
+  constructor(readonly kind: 'foreign' | 'unverifiable') {
+    super(`Announcement destination ${kind}`);
+  }
+}
+
 export class DiscordAnnouncementGateway implements AnnouncementGateway {
   private readonly rest: AnnouncementRest;
   private readonly readBotUserId: () => string;
+  private readonly guildId: string;
+  private readonly canReadHistory: (channelId: string) => Promise<boolean>;
+  private readonly verifiedChannels = new Set<string>();
 
-  constructor(options: { token: string; botUserId: () => string; rest?: AnnouncementRest }) {
+  constructor(options: {
+    token: string;
+    guildId: string;
+    botUserId: () => string;
+    /** History-access check; absent means history evidence is never trusted. */
+    canReadHistory?: (channelId: string) => Promise<boolean>;
+    rest?: AnnouncementRest;
+  }) {
     this.readBotUserId = options.botUserId;
+    this.guildId = options.guildId;
+    this.canReadHistory = options.canReadHistory ?? (async () => false);
     this.rest =
       options.rest ??
       new REST({ retries: 0, rejectOnRateLimit: () => true }).setToken(options.token);
@@ -53,6 +96,17 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
   }
 
   async send(channel: string, body: AnnouncementBody, signal: AbortSignal): Promise<SendResult> {
+    try {
+      await this.verifyDestination(channel, signal);
+    } catch (error) {
+      if (error instanceof DestinationError) {
+        // The POST was never attempted: non-delivery is proven.
+        return error.kind === 'foreign'
+          ? { kind: 'not-delivered', permanent: true }
+          : { kind: 'not-delivered' };
+      }
+      throw error;
+    }
     try {
       const message = await this.rest.post(Routes.channelMessages(channel), { body, signal });
       return { kind: 'accepted', message };
@@ -66,13 +120,33 @@ export class DiscordAnnouncementGateway implements AnnouncementGateway {
     before: string | undefined,
     signal: AbortSignal,
   ): Promise<HistoryPage> {
+    await this.verifyDestination(channel, signal);
+    if (!(await this.canReadHistory(channel)))
+      throw new Error('Announcement history access is not readable');
     const query = new URLSearchParams({ limit: String(HISTORY_PAGE_SIZE) });
     if (before !== undefined) query.set('before', before);
     const page = await this.rest.get(Routes.channelMessages(channel), { query, signal });
     if (!Array.isArray(page)) throw new Error('Discord history response was not a page');
-    // A short page is authoritative exhaustion: Discord returns fewer
-    // than the requested limit only when no older messages remain.
+    // A short page is authoritative exhaustion only with readable
+    // history access (checked above): Discord returns fewer than the
+    // requested limit only when no older messages remain visible.
     return { messages: page, exhausted: page.length < HISTORY_PAGE_SIZE };
+  }
+
+  private async verifyDestination(channel: string, signal: AbortSignal): Promise<void> {
+    if (this.verifiedChannels.has(channel)) return;
+    let fetched: unknown;
+    try {
+      fetched = await this.rest.get(Routes.channel(channel), { signal });
+    } catch {
+      throw new DestinationError('unverifiable');
+    }
+    const guildId =
+      typeof fetched === 'object' && fetched !== null
+        ? (fetched as { guild_id?: unknown }).guild_id
+        : undefined;
+    if (guildId !== this.guildId) throw new DestinationError('foreign');
+    this.verifiedChannels.add(channel);
   }
 }
 
@@ -92,7 +166,8 @@ function classifySendError(error: unknown): SendResult {
     const permanent = [400, 401, 403, 404].includes(error.status);
     return { kind: 'not-delivered', ...(permanent ? { permanent: true } : {}) };
   }
-  // Network failure, abort, or anything unrecognised: the POST may
-  // have landed. Ambiguous by definition.
+  // Network failure, abort, an unreadable error body (status lost by
+  // the REST layer — see the module limitation), or anything
+  // unrecognised: the POST may have landed. Ambiguous by definition.
   return { kind: 'unknown' };
 }

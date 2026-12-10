@@ -24,7 +24,6 @@ import {
 } from './discord/client.js';
 import { DiscordDashboardGateway } from './discord/gateway.js';
 import { DiscordAnnouncementGateway } from './discord/announcement-gateway.js';
-import { LockLostError } from './core/errors.js';
 import { backupStatusDir, readBackupStatus } from './core/backup.js';
 import { systemClock } from './core/clock.js';
 import { loadTombstoneKeys, TombstoneStore } from './core/tombstones.js';
@@ -33,10 +32,8 @@ import { DashboardDispatcher } from './modules/dashboard/dispatcher.js';
 import { DashboardLifecycle } from './modules/dashboard/lifecycle.js';
 import { PurgeService } from './modules/privacy/purge-service.js';
 import { ManualAnnouncements } from './modules/publications/manual-announcements.js';
-import {
-  AnnouncementDispatcher,
-  announcementDispatchEnabled,
-} from './modules/publications/announcement-dispatcher.js';
+import { AnnouncementDispatcher } from './modules/publications/announcement-dispatcher.js';
+import { AnnouncementPoller } from './modules/publications/announcement-poller.js';
 import { pruneRetention } from './modules/privacy/retention.js';
 import { ScheduleService } from './modules/schedule/schedule-service.js';
 
@@ -216,7 +213,8 @@ async function main(): Promise<void> {
         pending: outboxRepository.countByKindAndState('announce', 'pending'),
         dispatching: outboxRepository.countByKindAndState('announce', 'dispatching'),
         needsReview: outboxRepository.countByKindAndState('announce', 'needs_review'),
-        needsReviewIds: outboxRepository.parkedJobIds('announce'),
+        needsReviewIds: outboxRepository.jobIdsByState('announce', 'needs_review'),
+        dispatchingIds: outboxRepository.jobIdsByState('announce', 'dispatching'),
         dead: outboxRepository.countByKindAndState('announce', 'dead'),
         recovery: auditRepository.announcementReconciliationCounts(),
       },
@@ -278,12 +276,13 @@ async function main(): Promise<void> {
       logger,
       guildId: env.DISCORD_GUILD_ID,
     });
+    const dashboardGateway = new DiscordDashboardGateway(client);
     const lifecycle = new DashboardLifecycle({
       dashboardState: dashboardStateRepository,
       audit: auditRepository,
       settings: settingsService,
       schedule: scheduleService,
-      gateway: new DiscordDashboardGateway(client),
+      gateway: dashboardGateway,
       lock: instanceLock,
       clock: systemClock,
       logger,
@@ -369,10 +368,24 @@ async function main(): Promise<void> {
       guildId: env.DISCORD_GUILD_ID,
       gateway: new DiscordAnnouncementGateway({
         token: env.DISCORD_TOKEN,
+        guildId: env.DISCORD_GUILD_ID,
         // The application ID is the bot user ID; prefer the logged-in
         // user once available so the author check uses live identity.
         botUserId: () => client?.user?.id ?? env.DISCORD_CLIENT_ID,
+        // Permission-filtered empty history must never prove absence:
+        // reuse the dashboard gateway's channel-access resolution.
+        canReadHistory: async (channelId) =>
+          (await dashboardGateway.checkChannelAccess(channelId)).canReadHistory,
       }),
+    });
+    const announcementPoller = new AnnouncementPoller({
+      dispatcher: announcementDispatcher,
+      settings: settingsService,
+      isConnected: () => discordConnected,
+      onLockLost: () => {
+        logger.error('announcement dispatcher lost ownership; shutting down');
+        void shutdownManager.shutdown('lock-lost', true);
+      },
     });
     // Slice 4: attach the admin command context to the client options
     // now that the schedule service and dispatcher exist (see the
@@ -495,26 +508,16 @@ async function main(): Promise<void> {
       intervalMs: 5 * 60 * 1000,
       run: () => dispatcher?.tick(),
     });
-    // Issue #40: announcement dispatch every 2 s, only while the
-    // owner has enabled collection and Discord is connected. With
-    // the gate unset this is a no-op (safe disabled startup).
-    // Ownership loss is terminal, like the dashboard path.
+    // Issue #40: announcement dispatch every 2 s. The poller
+    // coalesces overlapping ticks, bounds transport lifetime, and
+    // rechecks connection + collection inside the executor turn, so
+    // with the gate unset (or disabled while queued) this sends
+    // nothing — safe disabled startup. Ownership loss is terminal,
+    // like the dashboard path.
     scheduler.register({
       name: 'announcement-dispatch',
       intervalMs: 2_000,
-      run: async () => {
-        if (!discordConnected || !announcementDispatchEnabled(settingsService)) return;
-        try {
-          await announcementDispatcher.poll(new AbortController().signal);
-        } catch (error) {
-          if (error instanceof LockLostError) {
-            logger.error('announcement dispatcher lost ownership; shutting down');
-            void shutdownManager.shutdown('lock-lost', true);
-            return;
-          }
-          throw error;
-        }
-      },
+      run: () => announcementPoller.tick(),
     });
     // Slice 5 (P1-14): daily retention pruning — audit log at the
     // owner-configurable window (default 90 days), processed_events

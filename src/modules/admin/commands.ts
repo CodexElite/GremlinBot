@@ -840,7 +840,10 @@ async function dispatchCommand(
         actorFromInteraction(interaction),
         jobId,
         subcommand,
-        new AbortController().signal,
+        // Bounded transport lifetime: a stalled history read aborts
+        // instead of holding the shared executor; the durable claim
+        // is preserved for a later recheck.
+        AbortSignal.timeout(60_000),
       );
       const job = ctx.outbox.getById(jobId);
       if (job === undefined || job.kind !== 'announce')

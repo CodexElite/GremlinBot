@@ -45,6 +45,8 @@ export interface BotStatus {
     needsReview: number;
     /** Parked job IDs (bounded), so /announce-review can address one. */
     needsReviewIds?: number[];
+    /** Interrupted dispatching job IDs (bounded), owner-recoverable. */
+    dispatchingIds?: number[];
     dead: number;
     recovery: { delivered: number; missing: number; uncertain: number };
   };
@@ -149,6 +151,10 @@ export function formatStatus(status: BotStatus, now = Date.now()): string {
     if (announcements.needsReviewIds !== undefined && announcements.needsReviewIds.length > 0)
       lines.push(
         `Parked announcement jobs: ${announcements.needsReviewIds.map((id) => `#${id}`).join(', ')} — use /announce-review`,
+      );
+    if (announcements.dispatchingIds !== undefined && announcements.dispatchingIds.length > 0)
+      lines.push(
+        `Interrupted announcement jobs: ${announcements.dispatchingIds.map((id) => `#${id}`).join(', ')} — owner recovery via /announce-review recheck`,
       );
   }
   if (status.tombstones.twitchHistoryDegraded)
