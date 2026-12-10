@@ -87,7 +87,7 @@ An owner may retain one sanitized external outcome in the domain record when the
 
 The deployment gate is a host/operator procedure, not a source of authority inside the bot. It must block deployment or snapshot restoration of a binary that lacks announcement-unsettled evidence handling whenever the database contains evidence that protocol Slice 3 or later understands.
 
-The guard is evaluated before `docker compose down`, before starting a replacement image, and before copying or restoring a snapshot into the live data volume.
+The external guard controls image replacement and snapshot restoration. It quiesces the bot before the authoritative scan; do not independently start or replace the bot during the protected procedure. Follow the canonical procedure in [backup and restore](backup-and-restore.md#deployment-and-snapshot-guard-issue-35-design-implementation).
 
 The preferred restore sequence is to quiesce the bot first: stop and verify all bot containers/processes stopped, wait for the shared publication/exclusion work to drain, and then acquire the existing `backup-purge.lock` with Linux `flock`. The lock remains held continuously through the authoritative scan, snapshot classification, database replacement, restore-marker handling, integrity verification and final restore verification. It is released only after the restore is complete and no bot process can start. The stopped state prevents an announcement from entering or changing the live database between the scan and replacement.
 
@@ -150,11 +150,11 @@ Manual text is not ordinary free-form audit data. For a definitively failed, unp
 4. the pruning window begins at the terminal decision time, and
 5. a dead job created before no provider was installed or collection was authorized cannot be used to infer an external send.
 
-Proposed bounded disposition: retain the terminal result and stable job identity for 30 days after terminal failure, then prune the manual text/payload while retaining a secret-free terminal status and counts. This is shorter than the 90-day delivered-publication window and must not purge or anonymize anything before the terminal state is authenticated.
+Approved bounded disposition: retain the terminal result and stable job identity for 30 days after terminal failure, then prune the manual text/payload while retaining a secret-free terminal status and counts. This is shorter than the 90-day delivered-publication window and must not purge or anonymize anything before the terminal state is authenticated.
 
-This proposal is not an owner decision already recorded. The owner must approve the 30-day value and any later privacy wording. Alternatives: keep 90-day terminal evidence or rely on generic retention. Neither should be silently selected.
+The Product Owner approved the 30-day value in Issue #33. Privacy wording remains subject to independent review and owner approval.
 
-The 30-day proposal does not apply to `needs_review`, `dispatching`, `pending`, or any delivery evidence that could be ambiguous. Those states remain retained until reconciled or administratively abandoned with existing authorized evidence rules. It also does not apply to person/guild purge obligations or restore markers.
+The 30-day disposition does not apply to `needs_review`, `dispatching`, `pending`, or any delivery evidence that could be ambiguous. Those states remain retained until reconciled or administratively abandoned with existing authorized evidence rules. It also does not apply to person/guild purge obligations or restore markers.
 
 ## 4. Proposed tests
 
@@ -198,7 +198,7 @@ Tests use simulated adapters and invented IDs/titles. No Discord or Twitch netwo
 
 ## 5. Operational prerequisites
 
-Before implementation or live integration, the owner and Rune must verify:
+Before live integration, the owner and Rune must verify:
 
 - Linux Docker runtime and the existing `backup-purge.lock` protocol,
 - least-privilege runtime credential delivery and denial for unrelated accounts,
@@ -214,11 +214,13 @@ The safeguards implemented for Issue #35 are limited to fail-closed deployment
 preflight, owner-only read-only reconciliation under the hard gate, and
 sanitization of definitively failed manual announcements. They do not enable
 live provider integration or replace the separately approved operator
-procedure. The following owner decisions remain open:
+procedure. The six owner decisions were approved and recorded in [Issue #33](https://github.com/CodexElite/GremlinBot/issues/33#issuecomment-7428543553); Issue #35 preserves them within the personal-use scope. They are not reopened:
 
-1. owner-only versus broader moderator authority for under-gate recovery,
-2. 30-day versus another approved disposition window for definitively failed manual text,
-3. whether Discord history recovery alone is sufficient or a future Twitch read is prohibited,
-4. exact external deployment tool ownership, execution account and release approval authority,
-5. acceptable snapshot verification evidence and failure escalation,
-6. whether the unresolved evidence state is preserved indefinitely or a separate approved escalation deadline applies.
+1. Guild-owner-only under-gate recovery.
+2. 30-day disposition for definitively failed manual text.
+3. Discord history only for under-gate recovery.
+4. Product Owner deployment authority through external Linux tooling.
+5. Snapshot integrity, checksum, compatibility and evidence preservation; fail closed.
+6. Unresolved evidence retained until safely reconciled, with no automatic expiration.
+
+Automatic restarts must be prevented throughout protected operations. Operational verification and live activation remain separate prerequisites.
