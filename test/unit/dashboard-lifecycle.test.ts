@@ -382,7 +382,7 @@ describe('dashboard lifecycle — rebuild (P1-32)', () => {
   });
 
   it('a deletion failure parks needs_review with no create; the old messages remain', async () => {
-    const { lifecycle, gateway, owner } = buildHarness();
+    const { lifecycle, gateway, owner, dashboardState } = buildHarness();
     await lifecycle.ensureDashboard();
     gateway.seed(
       CHANNEL_ID,
