@@ -1185,3 +1185,98 @@ it('retains expired withdrawal work until the dashboard enqueue transaction comm
   expect(f.count('processed_events')).toBe(1);
   expect(f.announcements()).toHaveLength(1);
 });
+
+describe('Issue #26 observed classification after transaction failure', () => {
+  const rejectDashboardEnqueue = (f: ReturnType<typeof fixture>) =>
+    f.db
+      .exec(`CREATE TRIGGER fixture_reject_dashboard BEFORE INSERT ON outbox_jobs WHEN NEW.kind = 'dashboard-edit'
+      BEGIN SELECT RAISE(ABORT, 'fixture dashboard insert'); END`);
+
+  it.each(['false', 'true'] as const)(
+    'preserves observed classification through reconnect after enqueue failure (late=%s)',
+    async (late) => {
+      const f = fixture();
+      f.settings.set('late_announce_enabled', late, owner);
+      f.provider.getStreams.mockResolvedValue(live());
+      rejectDashboardEnqueue(f);
+      const incoming = online('observed-then-failed', 'stream-1');
+      await expect(f.state.ingest(incoming, signal())).rejects.toThrow('fixture dashboard insert');
+      // Atomic rollback: no receipt, stream, category, reservation or job.
+      for (const table of [
+        'streams',
+        'processed_events',
+        'stream_category_history',
+        'publications',
+      ] as const)
+        expect(f.count(table)).toBe(0);
+      expect(f.announcements()).toEqual([]);
+      expect(f.state.readLive()).toBeNull();
+      f.db.exec('DROP TRIGGER fixture_reject_dashboard');
+      // Same-process reconnect reconciliation reuses the preserved evidence.
+      f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+      await f.state.reconcile(signal());
+      expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 0 });
+      expect(f.count('publications')).toBe(1);
+      expect(f.announcements()).toEqual([
+        expect.objectContaining({
+          idempotency_key: 'announce:stream:stream-1',
+          payload: expect.stringContaining('"recovered":false'),
+        }),
+      ]);
+      // Redelivery of the same event creates no duplicate reservation.
+      await f.state.ingest(incoming, signal());
+      expect(f.count('publications')).toBe(1);
+      expect(f.announcements()).toHaveLength(1);
+    },
+  );
+
+  it('retries the preserved evidence on poll without reconnecting', async () => {
+    const f = fixture();
+    f.settings.set('late_announce_enabled', 'false', owner);
+    f.provider.getStreams.mockResolvedValue(live());
+    rejectDashboardEnqueue(f);
+    await expect(f.state.ingest(online('poll-retry', 'stream-1'), signal())).rejects.toThrow(
+      'fixture dashboard insert',
+    );
+    f.db.exec('DROP TRIGGER fixture_reject_dashboard');
+    f.clock.now.mockReturnValue(epoch + 2_000);
+    await f.state.poll(signal());
+    expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 0 });
+    expect(f.announcements()).toHaveLength(1);
+    expect(f.announcements()[0]).toMatchObject({
+      payload: expect.stringContaining('"recovered":false'),
+    });
+  });
+
+  it('does not invent observed evidence after a process restart', async () => {
+    const f = fixture();
+    f.settings.set('late_announce_enabled', 'false', owner);
+    f.provider.getStreams.mockResolvedValue(live());
+    rejectDashboardEnqueue(f);
+    await expect(f.state.ingest(online('before-restart', 'stream-1'), signal())).rejects.toThrow(
+      'fixture dashboard insert',
+    );
+    f.db.exec('DROP TRIGGER fixture_reject_dashboard');
+    const restarted = f.createState();
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+    await restarted.reconcile(signal());
+    expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 1 });
+    expect(f.announcements()).toEqual([]);
+  });
+
+  it('expires preserved evidence at the bounded retry window', async () => {
+    const f = fixture();
+    f.settings.set('late_announce_enabled', 'false', owner);
+    f.provider.getStreams.mockResolvedValue(live());
+    rejectDashboardEnqueue(f);
+    await expect(f.state.ingest(online('bounded', 'stream-1'), signal())).rejects.toThrow(
+      'fixture dashboard insert',
+    );
+    f.db.exec('DROP TRIGGER fixture_reject_dashboard');
+    f.clock.now.mockReturnValue(epoch + 30_000);
+    f.provider.getVideos.mockResolvedValueOnce({ data: [] });
+    await f.state.reconcile(signal());
+    expect(f.stream('stream-1')).toMatchObject({ started_at: oldStart, is_recovered: 1 });
+    expect(f.announcements()).toEqual([]);
+  });
+});
