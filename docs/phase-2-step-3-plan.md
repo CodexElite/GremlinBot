@@ -63,32 +63,52 @@ existing safeguard preserved.
    - All adapters take an injectable transport (fetch/WebSocket factory) so
      tests run against dummy fixtures with no network. No adapter logs
      tokens, codes or response bodies.
-3. **Runtime composition** (`src/index.ts`): construct the Twitch session
-   only when Twitch configuration is present (client ID/secret, broadcaster
-   ID, encryption key, guard files); otherwise Twitch stays disabled and
-   Discord/dashboard operation is unchanged. Wire:
+   - **Wire normalization** (CodeRabbit finding): Twitch's raw field names
+     and shapes (`refresh_token`, `scope`/`scopes`, `expires_in`, snake_case
+     payloads) are normalized by the adapter into the existing domain shapes
+     before domain validation — expiry computed from `expires_in` with the
+     injected clock, never wall-clock reads. Domain validation in
+     `auth.ts`/`helix.ts`/`stream-state.ts` is unchanged; malformed wire
+     payloads fail normalization closed and never reach domain code as
+     partial evidence.
+3. **Activation gate and runtime composition** (`src/index.ts`): an
+   explicit, default-off Twitch activation environment flag (strict boolean
+   parsing; absent or malformed means disabled, never a guess), independent
+   of `announcement_collection_enabled` and of configuration presence. This
+   new configuration is subject to Product Owner approval before
+   implementation. Complete dummy or real configuration with the flag off
+   constructs no Twitch session and makes no provider-shaped calls. With
+   the flag on and configuration present (client ID/secret, broadcaster ID,
+   encryption key, guard files), construct the session and wire:
    - `permitsTwitch` / `permitted` from ownership, restore/purge gates and
      tombstone publish gate, rechecked after awaits as the components
      already require;
-   - the shared serialized executor as the auth/session exclusion boundary;
-   - a scheduler poll driving EventSub/session progress with bounded
-     transport lifetime, coalesced like the announcement poller;
+   - the shared serialized executor as the auth/session exclusion boundary,
+     acquired once per unit of work — the executor is non-reentrant, so
+     nested acquisition is prohibited by construction and covered by test;
+   - a coalesced scheduler poll at an initial two-second cadence driving
+     EventSub/session progress, reusing the existing operation-specific
+     deadlines (provider, welcome, keepalive, reconcile) rather than new
+     timeout values;
    - dashboard `live` input from the session read path (disconnected
      session cannot report live);
    - `/status` and health from real auth/EventSub status;
    - shutdown: stop polling, close EventSub, drain through the executor
      before lock release.
-   - Collection and announcement settings stay disabled by default;
-     stream-state reservations still flow only into the fenced outbox, and
-     announcement dispatch remains gated by
-     `announcement_collection_enabled`.
-4. **Owner setup entry.** A separately invoked setup path (not normal
-   startup) for `authorize`/`revoke`, presenting the authorization URL to
-   the owner locally. The long-running bot exposes no OAuth listener. The
-   exact entry shape (script vs. command) is a review decision; the plan
-   proposes an owner-run script beside the existing `src/scripts/` entries,
-   sharing composition guards, because credential handling should not ride
-   the Discord command surface.
+   - Announcement dispatch remains separately gated by
+     `announcement_collection_enabled`; stream-state reservations flow only
+     into the fenced outbox.
+4. **Owner-run CLI setup.** `authorize`/`revoke` run only from an owner-run
+   CLI beside the existing `src/scripts/` entries — never from the Discord
+   command surface, never from normal startup; the long-running bot exposes
+   no OAuth listener. The CLI enforces that the bot is stopped and drained
+   before touching credentials: it must acquire the existing cross-process
+   publisher/deployment exclusion (OS publisher lock and deployment guard)
+   and fails closed if the bot holds it, if exclusion cannot be proven, or
+   if a concurrent setup attempt is in progress. Setup never restarts the
+   bot automatically; restart is a separate owner action. Live setup and
+   live revoke each require separate explicit owner authorization beyond
+   this plan.
 
 ## Safeguards preserved
 
@@ -118,8 +138,10 @@ disposition.
 New integration tests with mocked transports in Twitch's actual response
 shapes, plus the existing suites unchanged:
 
-- disabled startup: no Twitch configuration → no provider construction, no
-  network-shaped calls, dashboard/status honest;
+- disabled activation (negative control): complete dummy configuration with
+  the activation flag off → no session construction, no provider-shaped
+  calls, dashboard/status honest; malformed flag values fail closed the
+  same way;
 - configured startup: guard-blocked, reauthorize-required and ready states;
 - online/offline/channel.update flow into stream state, dashboard live
   input and outbox reservations (dispatch still gated off);
@@ -132,15 +154,33 @@ shapes, plus the existing suites unchanged:
 - failure states: malformed provider payloads never read as offline,
   rate limits honored, timeouts bounded, ownership/privacy loss mid-flight
   fails closed;
+- Twitch-shaped OAuth fixtures (negative controls): raw wire responses with
+  `refresh_token`, `scope`/`scopes` variants and `expires_in` normalize
+  correctly under the injected clock; malformed variants fail closed;
+- concurrent setup (negative control): CLI setup attempted while the bot
+  holds publisher exclusion, and two concurrent setup attempts, both fail
+  closed without credential mutation or automatic restart;
+- cancellation: aborted operations leave no partial grant, subscription or
+  reservation state;
 - negative controls for new crash-window regressions.
 
 Full local gates (tests, typecheck, lint, Prettier, build) plus CI audit and
 Docker evidence, reported with exact results and SHA. CodeRabbit first, Rune
 independent QA, PO merge authority. Merge does not authorize activation.
 
-## Open review decisions
+## Resolved design decisions
 
-1. Setup entry shape: owner-run script (proposed) vs. Discord command.
-2. Whether composition requires an explicit enable setting in addition to
-   present configuration, mirroring `announcement_collection_enabled`.
-3. Poll cadence and transport timeout values for the session scheduler job.
+Resolved by Rune's plan QA (2026-12-10) and Product Owner direction; the
+activation flag remains subject to PO approval of the new configuration:
+
+1. Setup entry: owner-run CLI only, bot stopped/drained, existing
+   cross-process exclusion enforced, no automatic restart.
+2. Activation: explicit strict default-false environment flag, independent
+   of announcement collection; no schema/settings migration.
+3. Cadence: initial two-second coalesced scheduler tick reusing existing
+   operation-specific deadlines; no nested acquisition of the non-reentrant
+   shared executor.
+
+Before any live use, verify the existing approved OAuth scope set and the
+archive-source disposition recorded in the Phase 2 safeguards, in addition
+to the Step 1 owner checklist.
