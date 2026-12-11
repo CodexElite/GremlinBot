@@ -13,9 +13,45 @@ const identity = z.object({
 const metadata = z.object({
   embeds: z.array(z.object({ footer: z.object({ text: z.string() }).optional() })),
   thread: z.object({ id: snowflake }).optional(),
+  flags: z.number().int().optional(),
+  components: z.array(z.unknown()).optional(),
 });
 
-/** Verify the footer and identity in a Discord-shaped message response. */
+// Match only the dedicated disabled footer button, never user-authored text.
+const componentEnvelope = z.object({
+  type: z.number(),
+  components: z.array(z.unknown()).optional(),
+});
+const markerButton = z.object({
+  type: z.literal(2),
+  style: z.literal(2),
+  disabled: z.literal(true),
+  custom_id: z.string(),
+});
+
+function componentMarker(components: unknown[], marker: string): boolean | null {
+  let matched = false;
+  for (const raw of components) {
+    const container = componentEnvelope.safeParse(raw);
+    if (!container.success) return null;
+    if (container.data.type !== 17) continue;
+    if (container.data.components === undefined) return null;
+    for (const child of container.data.components) {
+      const row = componentEnvelope.safeParse(child);
+      if (!row.success) return null;
+      if (row.data.type !== 1) continue;
+      if (row.data.components === undefined) return null;
+      for (const button of row.data.components) {
+        if (!componentEnvelope.safeParse(button).success) return null;
+        const parsed = markerButton.safeParse(button);
+        if (parsed.success && parsed.data.custom_id === marker) matched = true;
+      }
+    }
+  }
+  return matched;
+}
+
+/** Verify legacy footer or Components V2 marker and Discord message identity. */
 export function readPublication(raw: unknown, channel: string, bot: string, marker: string) {
   const envelope = identity.safeParse(raw);
   if (!envelope.success) return { kind: 'unreadable' } as const;
@@ -24,8 +60,15 @@ export function readPublication(raw: unknown, channel: string, bot: string, mark
     return { kind: 'foreign' } as const;
   const body = metadata.safeParse(raw);
   if (!body.success) return { kind: 'unreadable' } as const;
-  if (!body.data.embeds.some(({ footer }) => footer?.text === marker))
-    return { kind: 'different' } as const;
+  const legacyMatch = body.data.embeds.some(({ footer }) => footer?.text === marker);
+  let componentMatch = false;
+  if (((body.data.flags ?? 0) & 32768) !== 0) {
+    if (body.data.components === undefined) return { kind: 'unreadable' } as const;
+    const match = componentMarker(body.data.components, marker);
+    if (match === null) return { kind: 'unreadable' } as const;
+    componentMatch = match;
+  }
+  if (!legacyMatch && !componentMatch) return { kind: 'different' } as const;
   return { kind: 'match', message, threadId: body.data.thread?.id ?? null } as const;
 }
 

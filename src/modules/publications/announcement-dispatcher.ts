@@ -1,3 +1,4 @@
+import { renderManualAnnouncement } from './announcement-presentation.js';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { Clock } from '../../core/clock.js';
@@ -48,7 +49,9 @@ export type SendResult =
   | { kind: 'unknown' };
 
 export interface AnnouncementBody {
-  embeds: [{ title: string; footer: { text: string } }];
+  embeds?: [{ title: string; footer: { text: string } }];
+  flags?: number;
+  components?: unknown[];
   content?: string;
   allowed_mentions: { parse: []; roles?: string[] };
 }
@@ -384,11 +387,13 @@ export class AnnouncementDispatcher {
       const content = tombstones
         .scrubProviderText(payload.manualText)
         .replace(/@(everyone|here)\b/gi, '＠$1');
-      return {
+      return renderManualAnnouncement({
         content,
-        embeds: [{ title: 'Announcement', footer }],
-        allowed_mentions: { parse: [] },
-      };
+        marker: payload.marker,
+        brandingName: tombstones.scrubProviderText(settings.get('branding_name') ?? ''),
+        brandingColor: settings.get('branding_color') ?? null,
+        brandingFooter: tombstones.scrubProviderText(settings.get('branding_footer_text') ?? ''),
+      });
     }
     const body: AnnouncementBody = {
       embeds: [{ title: payload.recovered ? 'Live now (recovered)' : 'Live now', footer }],

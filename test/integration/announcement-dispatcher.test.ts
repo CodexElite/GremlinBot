@@ -27,7 +27,7 @@ const msg = (
   at = base,
   footer = marker,
   author = bot,
-  channelId = channel,
+  channelId: string = channel,
 ) => ({
   id,
   channel_id: channelId,
@@ -469,7 +469,79 @@ it('fences a purge transition during history even if publishing is restored befo
 
 const pageSearch = (fetch: Parameters<typeof searchAnnouncement>[0]['fetch']) =>
   searchAnnouncement({ channel, bot, marker, createdAt: base, upper: base, fetch });
+it.each([false, true])(
+  'rejects malformed V2 button evidence (valid marker present=%s)',
+  async (includeMarker) => {
+    const validMarkerButton = {
+      type: 2,
+      style: 2,
+      disabled: true,
+      custom_id: marker,
+      label: 'Official announcement',
+    };
 
+    const result = await pageSearch(async () => ({
+      messages: [
+        {
+          ...msg(),
+          embeds: [],
+          flags: 32768,
+          components: [
+            {
+              type: 17,
+              components: [
+                {
+                  type: 1,
+                  components: includeMarker ? [null, validMarkerButton] : [null],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      exhausted: true,
+    }));
+
+    expect(result).toEqual({
+      kind: 'uncertain',
+      reason: 'unreadable-metadata',
+    });
+  },
+);
+
+it('ignores a well-formed unrelated V2 button', async () => {
+  const result = await pageSearch(async () => ({
+    messages: [
+      {
+        ...msg(),
+        embeds: [],
+        flags: 32768,
+        components: [
+          {
+            type: 17,
+            components: [
+              {
+                type: 1,
+                components: [
+                  {
+                    type: 2,
+                    style: 2,
+                    disabled: true,
+                    custom_id: 'unrelated',
+                    label: 'Unrelated',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    exhausted: true,
+  }));
+
+  expect(result).toEqual({ kind: 'absent' });
+});
 it('cannot infer uniqueness at the ten page cap but can prove it on page ten', async () => {
   for (const exhaustion of [false, true]) {
     let seen = 0;
@@ -721,7 +793,7 @@ it.each([false, true, undefined, 'false'] as const)(
 it('delivers a manually queued announcement without activating configured ping roles or mass mentions', async () => {
   const f = fixture();
   f.db.exec('DELETE FROM outbox_jobs; DELETE FROM publications');
-  const owner = { id: FIXTURES.ownerId, tier: 'owner' };
+  const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
   f.settings.set('announcements_channel_id', channel, owner);
   f.settings.set('announcement_collection_enabled', 'true', owner);
   f.settings.set('mentions_enabled', 'true', owner);
@@ -746,10 +818,30 @@ it('delivers a manually queued announcement without activating configured ping r
   );
   f.gateway.send.mockImplementationOnce(async (_target, body) => {
     expect(body.allowed_mentions).toEqual({ parse: [] });
-    expect(body.content).not.toMatch(/@(everyone|here)/i);
-    expect(body.content).toHaveLength(2000);
-    expect(body.embeds[0].footer.text).toBe(expected);
-    return { kind: 'accepted', message: msg(undefined, base, expected) };
+    expect(body.content).toBeUndefined();
+    expect(body.embeds).toBeUndefined();
+    expect(body.flags).toBe(32768);
+    const components = body.components as Array<{
+      components: Array<{ content?: string; components?: Array<{ custom_id: string }> }>;
+    }>;
+    const children = components[0]!.components;
+    expect(children[2]!.content).not.toMatch(/@(everyone|here)/i);
+    expect(children[2]!.content).toHaveLength(2000);
+    expect(children[5]!.components?.[0]?.custom_id).toBe(expected);
+    return {
+      kind: 'accepted',
+      message: {
+        ...msg(undefined, base, expected),
+        embeds: [],
+        flags: 32768,
+        components: components.map((container) => ({
+          ...container,
+          type: 17,
+          id: 1,
+          components: container.components.map((child, i) => ({ ...child, id: i + 2 })),
+        })),
+      },
+    };
   });
   await f.makeDispatcher().poll(f.signal);
   expect(f.publication()).toMatchObject({ message_id: msg().id });
@@ -759,7 +851,7 @@ it.each([true, false])(
   'pings only a selected role on the owner allowlist (allowed=%s)',
   async (allows) => {
     const f = fixture();
-    const owner = { id: FIXTURES.ownerId, tier: 'owner' };
+    const owner = { id: FIXTURES.ownerId, tier: 'owner' as const };
     f.settings.set('mentions_enabled', 'true', owner);
     f.settings.set('mention_live_ping_role_id', FIXTURES.roleId, owner);
     f.settings.set(
