@@ -42,6 +42,7 @@ function componentMarker(components: unknown[], marker: string): boolean | null 
       if (row.data.type !== 1) continue;
       if (row.data.components === undefined) return null;
       for (const button of row.data.components) {
+        if (!componentEnvelope.safeParse(button).success) return null;
         const parsed = markerButton.safeParse(button);
         if (parsed.success && parsed.data.custom_id === marker) matched = true;
       }

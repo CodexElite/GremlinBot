@@ -17,7 +17,9 @@ export function renderManualAnnouncement(input: {
 }): AnnouncementBody {
   const safeText = (value: string) => escapeMarkdown(value.replace(/@(everyone|here)\b/gi, '＠$1'));
   const name = safeText(truncateText(input.brandingName.trim() || DEFAULT_BRANDING_NAME, 100));
-  const footer = safeText(truncateText(input.brandingFooter.trim() || 'Community Communications', 500));
+  const footer = safeText(
+    truncateText(input.brandingFooter.trim() || 'Community Communications', 500),
+  );
   return {
     flags: MessageFlags.IsComponentsV2,
     allowed_mentions: { parse: [] },
@@ -34,7 +36,13 @@ export function renderManualAnnouncement(input: {
           {
             type: 1,
             components: [
-              { type: 2, style: 2, label: 'Official announcement', custom_id: input.marker, disabled: true },
+              {
+                type: 2,
+                style: 2,
+                label: 'Official announcement',
+                custom_id: input.marker,
+                disabled: true,
+              },
             ],
           },
         ],
