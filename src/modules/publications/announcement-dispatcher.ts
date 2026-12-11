@@ -391,7 +391,7 @@ export class AnnouncementDispatcher {
         content,
         marker: payload.marker,
         brandingName: tombstones.scrubProviderText(settings.get('branding_name') ?? ''),
-        brandingColor: settings.get('branding_color'),
+        brandingColor: settings.get('branding_color') ?? null,
         brandingFooter: tombstones.scrubProviderText(settings.get('branding_footer_text') ?? ''),
       });
     }
