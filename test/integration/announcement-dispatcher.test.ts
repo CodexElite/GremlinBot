@@ -746,10 +746,30 @@ it('delivers a manually queued announcement without activating configured ping r
   );
   f.gateway.send.mockImplementationOnce(async (_target, body) => {
     expect(body.allowed_mentions).toEqual({ parse: [] });
-    expect(body.content).not.toMatch(/@(everyone|here)/i);
-    expect(body.content).toHaveLength(2000);
-    expect(body.embeds[0].footer.text).toBe(expected);
-    return { kind: 'accepted', message: msg(undefined, base, expected) };
+    expect(body.content).toBeUndefined();
+    expect(body.embeds).toBeUndefined();
+    expect(body.flags).toBe(32768);
+    const components = body.components as Array<{
+      components: Array<{ content?: string; components?: Array<{ custom_id: string }> }>;
+    }>;
+    const children = components[0]!.components;
+    expect(children[2]!.content).not.toMatch(/@(everyone|here)/i);
+    expect(children[2]!.content).toHaveLength(2000);
+    expect(children[5]!.components?.[0]?.custom_id).toBe(expected);
+    return {
+      kind: 'accepted',
+      message: {
+        ...msg(undefined, base, expected),
+        embeds: [],
+        flags: 32768,
+        components: components.map((container) => ({
+          ...container,
+          type: 17,
+          id: 1,
+          components: container.components.map((child, i) => ({ ...child, id: i + 2 })),
+        })),
+      },
+    };
   });
   await f.makeDispatcher().poll(f.signal);
   expect(f.publication()).toMatchObject({ message_id: msg().id });
